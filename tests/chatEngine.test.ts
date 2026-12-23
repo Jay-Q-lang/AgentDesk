@@ -52,7 +52,7 @@ test("parseMentions resolves @豆包, @WorkBuddy, @全体在线 and ignores offl
   assert.deepEqual(parseMentions("@Claude 出来", ["doubao", "workbuddy"]), []);
 });
 
-test("ChatEngine serializes work_chat runs on same workDir and attributes artifacts accurately", async () => {
+test("ChatEngine runs work_chat agents concurrently without queueing and deduplicates artifacts", async () => {
   const timeline: string[] = [];
   const makeMock = (id: AgentId, fileName: string, delayMs: number): CliAdapter => ({
     id,
@@ -68,7 +68,7 @@ test("ChatEngine serializes work_chat runs on same workDir and attributes artifa
   });
 
   const env = setupEnv({
-    doubao: makeMock("doubao", "a.txt", 35),
+    doubao: makeMock("doubao", "a.txt", 45),
     workbuddy: makeMock("workbuddy", "b.txt", 15),
   });
 
@@ -78,15 +78,12 @@ test("ChatEngine serializes work_chat runs on same workDir and attributes artifa
       sourceChannel: "web",
     });
     await res.done;
-    // Must not interleave because both are work_chat sharing the same workDir
-    assert.deepEqual(timeline, ["start:doubao", "end:doubao", "start:workbuddy", "end:workbuddy"]);
+    // Always concurrent: both start immediately and faster agent finishes first
+    assert.deepEqual(timeline.slice(0, 2), ["start:doubao", "start:workbuddy"]);
+    assert.equal(timeline[2], "end:workbuddy");
     const arts = env.db.listArtifacts("hall");
     assert.equal(arts.length, 2);
-    const msgs = env.db.listMessages("hall");
-    const doubaoMsg = msgs.find((m) => m.agentId === "doubao")!;
-    const wbMsg = msgs.find((m) => m.agentId === "workbuddy")!;
-    assert.equal(arts.find((a) => a.name === "a.txt")?.messageId, doubaoMsg.id);
-    assert.equal(arts.find((a) => a.name === "b.txt")?.messageId, wbMsg.id);
+    assert.deepEqual(arts.map((a) => a.name).sort(), ["a.txt", "b.txt"]);
   } finally {
     env.cleanup();
   }

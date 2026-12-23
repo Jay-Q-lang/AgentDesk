@@ -76,6 +76,7 @@ export interface ExecuteAgentTurnOptions {
   moderatorMeta?: ModeratorMessageMeta | null;
   displayTransform?: (raw: string) => string;
   attachmentPaths?: string[];
+  recordedTurnFiles?: Set<string>;
 }
 
 interface ActiveRun {
@@ -92,7 +93,6 @@ export class ChatEngine {
   private readonly uploadsRoot: string;
   private readonly runsDir: string;
   private readonly adapterResolver: (id: AgentId) => CliAdapter | null;
-  private readonly workDirQueues = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, ActiveRun>();
 
   constructor(deps: ChatEngineDeps) {
@@ -106,28 +106,6 @@ export class ChatEngine {
 
   private agentDisplayName(id: AgentId): string {
     return this.powerGate.getAgent(id).name;
-  }
-
-  private enqueueWorkDir<T>(workDir: string, fn: () => Promise<T>): Promise<T> {
-    const key = path.resolve(workDir).toLowerCase();
-    const prev = this.workDirQueues.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((r) => {
-      release = r;
-    });
-    const tail = prev.then(() => next);
-    this.workDirQueues.set(key, tail);
-
-    return prev.then(async () => {
-      try {
-        return await fn();
-      } finally {
-        release();
-        if (this.workDirQueues.get(key) === tail) {
-          this.workDirQueues.delete(key);
-        }
-      }
-    });
   }
 
   buildContextPrompt(
@@ -236,7 +214,7 @@ export class ChatEngine {
       model: agentCfg.model ?? null,
       effort: agentCfg.effort ?? null,
       capability,
-      status: capability === "work_chat" ? "queued" : "running",
+      status: "running",
       content: "",
       thinking: "",
       quoteMessageId: options.quoteMessageId ?? null,
@@ -387,11 +365,16 @@ export class ChatEngine {
       })!;
       this.events.publish({ type: "task.upsert", task: updatedTask });
 
-      // Diff workDir ONLY for work_chat runs (serialized per workDir -> accurate attribution)
+      // Diff workDir for work_chat runs, deduplicating files already claimed by sibling concurrent runs
       if (beforeSnap && capability === "work_chat") {
         const afterSnap = snapshotWorkDir(conv.workDir);
         const changed = diffWorkDir(beforeSnap, afterSnap);
         for (const f of changed) {
+          const dedupKey = `${f.path.toLowerCase()}|${f.size}`;
+          if (options.recordedTurnFiles) {
+            if (options.recordedTurnFiles.has(dedupKey)) continue;
+            options.recordedTurnFiles.add(dedupKey);
+          }
           const art = this.db.insertArtifact({
             conversationId: conv.id,
             messageId: finalMsg.id,
@@ -412,7 +395,8 @@ export class ChatEngine {
       return finalMsg;
     };
 
-    return capability === "work_chat" ? this.enqueueWorkDir(conv.workDir, runBody) : runBody();
+    // Always run concurrently — zero serial waiting!
+    return runBody();
   }
 
   async sendUserMessage(
@@ -468,12 +452,12 @@ export class ChatEngine {
       }
     }
 
+    const recordedTurnFiles = new Set<string>();
     const promises = targets.map((agentId) => {
       const agent = this.powerGate.assertCallable(agentId);
       return this.executeAgentTurn({
         conversationId: conv.id,
         agentId,
-        // Build lazily inside runBody so queued work_chat agents see prior agents' fresh replies!
         prompt: () => {
           const freshConv = this.db.getConversation(conv.id)!;
           return this.buildContextPrompt(freshConv, agentId, agent.capability, {
@@ -486,6 +470,7 @@ export class ChatEngine {
         },
         quoteMessageId: input.quoteMessageId,
         attachmentPaths,
+        recordedTurnFiles,
       });
     });
 

@@ -76,29 +76,31 @@ test("Review #1 & #2: DEFAULT_WORK_DIR excludes data/hub and conversation workDi
   }
 });
 
-test("Review #3: Turning off a queued work_chat agent prevents it from spawning after first agent finishes", async () => {
+test("Review #3: Powering off a running work_chat agent aborts it immediately", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-sec3-"));
   const workDir = path.join(dir, "workspace");
   fs.mkdirSync(workDir, { recursive: true });
 
-  let wbSpawned = false;
-  let releaseDoubao!: () => void;
-  const doubaoGate = new Promise<void>((r) => { releaseDoubao = r; });
+  let wbAborted = false;
+  let wbStartedResolve!: () => void;
+  const wbStarted = new Promise<void>((r) => { wbStartedResolve = r; });
 
-  const mockDoubao: CliAdapter = {
-    id: "doubao",
-    listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-    run: async ({ onEvent }) => {
-      await doubaoGate;
-      onEvent({ type: "done", finalText: "doubao done" });
-    },
-  };
   const mockWb: CliAdapter = {
     id: "workbuddy",
     listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-    run: async ({ onEvent }) => {
-      wbSpawned = true;
-      onEvent({ type: "done", finalText: "wb should not run" });
+    run: async ({ signal, onEvent }) => {
+      wbStartedResolve();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          onEvent({ type: "done", finalText: "should have aborted" });
+          resolve();
+        }, 5000);
+        signal.addEventListener("abort", () => {
+          wbAborted = true;
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
     },
   };
 
@@ -106,17 +108,17 @@ test("Review #3: Turning off a queued work_chat agent prevents it from spawning 
     dataDir: path.join(dir, "data"),
     defaultWorkDir: workDir,
     webDistDir: path.join(dir, "web"),
-    adapterResolver: (id) => (id === "doubao" ? mockDoubao : id === "workbuddy" ? mockWb : null),
+    adapterResolver: (id) => (id === "workbuddy" ? mockWb : null),
   });
-  hub.powerGate.setPower("doubao", "on");
   hub.powerGate.setPower("workbuddy", "on");
   try {
-    const res = await hub.chatEngine.sendUserMessage("hall", { text: "@全体在线 干活" });
-    // Power off workbuddy while it is still queued behind doubao
+    const res = await hub.chatEngine.sendUserMessage("hall", { text: "@WorkBuddy 干活" });
+    await wbStarted;
     hub.powerGate.setPower("workbuddy", "off", () => hub.chatEngine.abortAgent("workbuddy"));
-    releaseDoubao();
     await res.done;
-    assert.equal(wbSpawned, false);
+    assert.equal(wbAborted, true);
+    const msgs = hub.db.listMessages("hall");
+    assert.equal(msgs.some((m) => m.agentId === "workbuddy" && m.status === "stopped"), true);
   } finally {
     await hub.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -246,7 +248,7 @@ test("Review #11: DoubaoAdapter does not retry after tool_use step was already e
   assert.equal(attempts, 1);
 });
 
-test("Review #16: Second queued work_chat agent sees first agent's newly written reply and user message is not duplicated", async () => {
+test("Review #16: Latest user message is not duplicated in concurrent agent prompts", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-sec16-"));
   const workDir = path.join(dir, "workspace");
   fs.mkdirSync(workDir, { recursive: true });
@@ -272,11 +274,10 @@ test("Review #16: Second queued work_chat agent sees first agent's newly written
   try {
     const res = await hub.chatEngine.sendUserMessage("hall", { text: "@全体在线 唯一测试句XYZ" });
     await res.done;
-    // Latest user message should appear once (under 请回复最新消息), not duplicated in 群聊上下文
     const countInDoubao = (prompts.doubao.match(/唯一测试句XYZ/g) ?? []).length;
+    const countInWb = (prompts.workbuddy.match(/唯一测试句XYZ/g) ?? []).length;
     assert.equal(countInDoubao, 1);
-    // WorkBuddy ran second on same workDir, so its lazily-built prompt MUST see Doubao's reply!
-    assert.equal(prompts.workbuddy.includes("豆包产出了脚本V1"), true);
+    assert.equal(countInWb, 1);
   } finally {
     await hub.close();
     fs.rmSync(dir, { recursive: true, force: true });
