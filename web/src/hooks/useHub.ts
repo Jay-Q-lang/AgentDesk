@@ -10,6 +10,7 @@ import type {
   Message,
   ModelListResult,
   ModeratorStatus,
+  OrchestrationRun,
   TaskRun,
 } from "../../../server/types";
 import { api, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
@@ -43,6 +44,7 @@ export function useHub() {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [tasks, setTasks] = useState<TaskRun[]>([]);
+  const [orchestrations, setOrchestrations] = useState<OrchestrationRun[]>([]);
   const [moderatorStatus, setModeratorStatus] = useState<ModeratorStatus>({
     conversationId: "hall",
     running: false,
@@ -66,6 +68,7 @@ export function useHub() {
       setArtifacts(detail.artifacts);
       setMemories(detail.memories);
       setTasks(detail.tasks);
+      setOrchestrations(detail.orchestrations ?? []);
       setModeratorStatus(detail.moderatorStatus);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "加载会话失败");
@@ -211,6 +214,17 @@ export function useHub() {
       } else if (parsed.type === "moderator.status") {
         if (parsed.status.conversationId !== activeIdRef.current) return;
         setModeratorStatus(parsed.status);
+      } else if (parsed.type === "orchestration.upsert") {
+        if (parsed.orchestration.conversationId !== activeIdRef.current) return;
+        setOrchestrations((prev) => {
+          const idx = prev.findIndex((o) => o.id === parsed.orchestration.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = parsed.orchestration;
+            return copy;
+          }
+          return [...prev, parsed.orchestration];
+        });
       }
     };
     return () => es.close();
@@ -271,6 +285,7 @@ export function useHub() {
     setArtifacts,
     memories,
     tasks,
+    orchestrations,
     moderatorStatus,
     toast,
     showToast,

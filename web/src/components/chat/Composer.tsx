@@ -1,14 +1,42 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Paperclip, SendHorizontal, Slash, Square, X, Zap } from "lucide-react";
-import type { AgentConfig, Artifact, Message, ModeratorStatus } from "../../../../server/types";
+import {
+  AtSign,
+  ChevronDown,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Paperclip,
+  SendHorizontal,
+  Slash,
+  Square,
+  Wrench,
+  X,
+  Zap,
+} from "lucide-react";
+import type {
+  AgentConfig,
+  AgentId,
+  Artifact,
+  Message,
+  ModelListResult,
+  ModeratorStatus,
+} from "../../../../server/types";
 import type { LocalSkill } from "../../api/client";
+import { ModelPickerPopover } from "../ModelPickerPopover";
+import { AgentBrandIcon } from "../PowerPopover";
 import { ArtifactFileIcon } from "./MessageBubble";
 import { buildMentionOptions, MentionMenu, type MentionOption } from "./MentionMenu";
 import { filterSlashItems, SlashMenu, type SlashItem } from "./SlashMenu";
 
+export type ComposerMode = "chat" | "orchestrate" | "debate";
+
 export function Composer({
   agents,
+  modelsByAgent,
   skills,
+  mode,
+  onModeChange,
+  sendShortcut,
   quoteMessage,
   onClearQuote,
   pendingUploads,
@@ -18,12 +46,21 @@ export function Composer({
   onSelectSkill,
   moderatorStatus,
   onSend,
+  onStartOrchestration,
+  onStartDebate,
   onInterject,
   onStopModerator,
   onExecuteCommand,
+  onLoadModels,
+  onChangeModel,
+  onToggleFavorite,
 }: {
   agents: AgentConfig[];
+  modelsByAgent: Partial<Record<AgentId, ModelListResult>>;
   skills: LocalSkill[];
+  mode: ComposerMode;
+  onModeChange: (m: ComposerMode) => void;
+  sendShortcut: "enter" | "ctrl_enter";
   quoteMessage: Message | null;
   onClearQuote: () => void;
   pendingUploads: Artifact[];
@@ -33,26 +70,38 @@ export function Composer({
   onSelectSkill: (skill: LocalSkill | null) => void;
   moderatorStatus: ModeratorStatus;
   onSend: (text: string) => Promise<void>;
+  onStartOrchestration: (goal: string) => Promise<void>;
+  onStartDebate: (topic: string) => Promise<void>;
   onInterject: (text: string, mode: "gentle" | "force") => Promise<void>;
   onStopModerator: () => void;
   onExecuteCommand: (cmdId: string, argText: string) => void;
+  onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
+  onChangeModel: (id: AgentId, model: string, effort?: string) => void;
+  onToggleFavorite: (id: AgentId, modelId: string) => void;
 }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [slashForced, setSlashForced] = useState(false);
+  const [mentionForced, setMentionForced] = useState(false);
   const [menuIdx, setMenuIdx] = useState(0);
+  const [expandedEditor, setExpandedEditor] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+
+  const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
+  const [pickerAgentId, setPickerAgentId] = useState<AgentId>("doubao");
+  const activePickerAgent = onlineAgents.find((a) => a.id === pickerAgentId) ?? onlineAgents[0] ?? agents[0];
+
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // Auto-grow textarea cleanly
+  // Spacious auto-growing textarea (3 lines default, up to 260px!)
   useEffect(() => {
     const el = areaRef.current;
-    if (!el) return;
+    if (!el || expandedEditor) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
-  }, [text]);
+    el.style.height = `${Math.max(76, Math.min(el.scrollHeight, 260))}px`;
+  }, [text, expandedEditor]);
 
-  // Detect active `/` or `@` trigger
   const slashMatch = useMemo(() => {
     if (slashForced) return text.startsWith("/") ? text : "/";
     if (/^\/[^\s]*$/.test(text)) return text;
@@ -61,9 +110,10 @@ export function Composer({
 
   const mentionMatch = useMemo(() => {
     if (slashMatch !== null) return null;
+    if (mentionForced) return "";
     const m = /(?:^|\s)@([^\s@]*)$/.exec(text);
     return m ? m[1] : null;
-  }, [text, slashMatch]);
+  }, [text, slashMatch, mentionForced]);
 
   const slashItems = useMemo(
     () => (slashMatch !== null ? filterSlashItems(slashMatch, skills) : []),
@@ -96,7 +146,8 @@ export function Composer({
   };
 
   const handlePickMention = (opt: MentionOption) => {
-    setText((prev) => prev.replace(/@([^\s@]*)$/, opt.token));
+    setMentionForced(false);
+    setText((prev) => (/@([^\s@]*)$/.test(prev) ? prev.replace(/@([^\s@]*)$/, opt.token) : `${prev}${prev && !prev.endsWith(" ") ? " " : ""}${opt.token}`));
     areaRef.current?.focus();
   };
 
@@ -105,7 +156,6 @@ export function Composer({
     if (!trimmed && pendingUploads.length === 0) return;
     if (sending) return;
 
-    // Handle inline slash commands like `/记忆 xxx`, `/ip`, `/互评`, `/话题 标题`
     if (trimmed.startsWith("/")) {
       const [cmd, ...rest] = trimmed.split(/\s+/);
       const arg = rest.join(" ").trim();
@@ -129,9 +179,15 @@ export function Composer({
 
     setSending(true);
     setSlashForced(false);
+    setMentionForced(false);
+    setExpandedEditor(false);
     try {
       if (moderatorStatus.running) {
         await onInterject(trimmed, forceInterject ? "force" : "gentle");
+      } else if (mode === "orchestrate") {
+        await onStartOrchestration(trimmed);
+      } else if (mode === "debate") {
+        await onStartDebate(trimmed);
       } else {
         await onSend(trimmed);
       }
@@ -185,15 +241,21 @@ export function Composer({
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        setMentionForced(false);
         setText((prev) => prev.replace(/@([^\s@]*)$/, ""));
         return;
       }
     }
 
     const isTouch = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isTouch) {
-      e.preventDefault();
-      void submit(false);
+    if (!isTouch && e.key === "Enter") {
+      if (sendShortcut === "ctrl_enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void submit(false);
+      } else if (sendShortcut === "enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        void submit(false);
+      }
     }
   };
 
@@ -207,96 +269,61 @@ export function Composer({
     }
   };
 
-  return (
+  const placeholder = moderatorStatus.running
+    ? "直接输入插话内容（发送=温和插话，点闪电=立即打断当前发言）..."
+    : mode === "orchestrate"
+      ? "描述你的完整任务需求，主理人将自动拆解分工、划定文件边界并并发执行..."
+      : mode === "debate"
+        ? "输入讨论议题，主理人将组织在线 AI 多轮深度辩论并自动收尾总结..."
+        : "输入消息或长需求（打 / 呼出技能与命令，打 @ 点名在线 AI，支持粘贴截图）...";
+
+  const composerCard = (
     <div
-      className="shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6"
-      style={{ background: "var(--hub-bg)" }}
+      className={`flex flex-col rounded-2xl border transition-shadow focus-within:ring-2 focus-within:ring-[var(--hub-accent-soft)] ${
+        expandedEditor ? "h-full" : ""
+      }`}
+      style={{
+        borderColor: moderatorStatus.running || mode !== "chat" ? "var(--hub-accent)" : "var(--hub-border)",
+        background: "var(--hub-surface)",
+        boxShadow: "var(--hub-shadow-card)",
+      }}
     >
-      <div className="relative mx-auto w-full max-w-4xl">
-        {/* Telegram-style popups above input (Desktop & Mobile unified!) */}
-        {slashItems.length > 0 && (
-          <SlashMenu items={slashItems} selectedIndex={menuIdx} onSelect={handlePickSlash} />
-        )}
-        {mentionOptions.length > 0 && (
-          <MentionMenu options={mentionOptions} selectedIndex={menuIdx} onSelect={handlePickMention} />
-        )}
-
-        {/* Active Moderator status bar */}
-        {moderatorStatus.running && (
-          <div
-            className="mb-1.5 flex items-center justify-between rounded-xl px-3 py-1.5 text-xs"
-            style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
-          >
-            <span className="flex items-center gap-2 font-medium">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-current" />
-              主理人自主讨论中（第 {moderatorStatus.round}/{moderatorStatus.maxRounds} 轮）· 输入即可随时插话
-            </span>
-            <button
-              type="button"
-              onClick={onStopModerator}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:bg-black/5"
-              style={{ color: "var(--hub-danger)" }}
-            >
-              <Square size={10} fill="currentColor" />
-              停止
-            </button>
-          </div>
-        )}
-
-        {/* Quote preview strip */}
-        {quoteMessage && (
-          <div
-            className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs"
-            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
-          >
-            <span className="truncate" style={{ color: "var(--hub-text-secondary)" }}>
-              引用：{quoteMessage.content.slice(0, 90)}
-            </span>
-            <button type="button" onClick={onClearQuote} style={{ color: "var(--hub-text-muted)" }}>
-              <X size={13} />
-            </button>
-          </div>
-        )}
-
-        {/* Active Skill badge + pending uploads */}
-        {(activeSkill || pendingUploads.length > 0) && (
-          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-            {activeSkill && (
-              <span
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
-              >
-                技能：/{activeSkill.name}
-                <button type="button" onClick={() => onSelectSkill(null)}>
-                  <X size={11} />
-                </button>
-              </span>
-            )}
-            {pendingUploads.map((up) => (
-              <span
-                key={up.id}
-                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px]"
-                style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
-              >
-                <ArtifactFileIcon name={up.name} size={12} />
-                <span className="max-w-[140px] truncate">{up.name}</span>
-                <button type="button" onClick={() => onRemoveUpload(up.id)} style={{ color: "var(--hub-text-muted)" }}>
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Minimal Telegram-style capsule bar */}
-        <div
-          className="flex items-end gap-1.5 rounded-2xl border p-1.5 transition-shadow focus-within:ring-2 focus-within:ring-[var(--hub-accent-soft)]"
-          style={{
-            borderColor: moderatorStatus.running ? "var(--hub-accent)" : "var(--hub-border)",
-            background: "var(--hub-surface)",
-            boxShadow: "var(--hub-shadow-card)",
+      {/* Upper Layer: Spacious multi-line editor + top-right expand toggle */}
+      <div className={`relative flex ${expandedEditor ? "min-h-0 flex-1" : ""}`}>
+        <textarea
+          ref={areaRef}
+          rows={expandedEditor ? 14 : 3}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (!e.target.value.startsWith("/")) setSlashForced(false);
           }}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          placeholder={placeholder}
+          className={`w-full resize-none bg-transparent px-4 pt-3 pb-2 pr-24 text-[15px] leading-relaxed outline-none placeholder:text-[var(--hub-text-muted)] md:text-[14px] ${
+            expandedEditor ? "h-full" : "min-h-[76px]"
+          }`}
+        />
+        <button
+          type="button"
+          onClick={() => setExpandedEditor((v) => !v)}
+          title={expandedEditor ? "收起编辑器" : "放大长文编辑"}
+          className="absolute right-3 top-2.5 inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors hover:bg-[var(--hub-surface-hover)]"
+          style={{ borderColor: "var(--hub-border-subtle)", color: "var(--hub-text-muted)", background: "var(--hub-surface-soft)" }}
         >
+          {expandedEditor ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+          <span className="hidden sm:inline">{expandedEditor ? "收起" : "放大编辑"}</span>
+        </button>
+      </div>
+
+      {/* Lower Layer: Integrated Command Toolbar */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 border-t px-2.5 py-2"
+        style={{ borderColor: "var(--hub-border-subtle)" }}
+      >
+        {/* Left: Attach + Slash + Mention + 3-Segment Mode Switcher */}
+        <div className="flex flex-wrap items-center gap-1">
           <input
             ref={fileRef}
             type="file"
@@ -310,59 +337,124 @@ export function Composer({
           <button
             type="button"
             onClick={() => fileRef.current?.click()}
-            title="上传文件或截图"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{ color: "var(--hub-text-secondary)" }}
+            title="上传附件或截图"
           >
-            <Paperclip size={16} />
+            <Paperclip size={14} />
+            <span className="hidden sm:inline">附件</span>
           </button>
 
           <button
             type="button"
             onClick={() => {
+              setMentionForced(false);
               setSlashForced((v) => !v);
-              if (!slashForced && !text) setText("/");
               areaRef.current?.focus();
             }}
-            title="打开命令与本地技能菜单 (/)"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{
               color: slashForced || slashMatch !== null ? "var(--hub-accent)" : "var(--hub-text-secondary)",
               background: slashForced || slashMatch !== null ? "var(--hub-accent-soft)" : "transparent",
             }}
+            title="命令与本地技能 (/)"
           >
-            <Slash size={15} />
+            <Slash size={13} />
+            <span className="hidden sm:inline">技能</span>
           </button>
 
-          <textarea
-            ref={areaRef}
-            rows={1}
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              if (!e.target.value.startsWith("/")) setSlashForced(false);
+          <button
+            type="button"
+            onClick={() => {
+              setSlashForced(false);
+              setMentionForced((v) => !v);
+              areaRef.current?.focus();
             }}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={
-              moderatorStatus.running
-                ? "直接输入插话内容（回车温和插话，点闪电立即打断）..."
-                : "输入消息，打 / 呼出技能与命令，打 @ 点名在线 AI..."
-            }
-            className="max-h-36 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 text-[15px] leading-6 outline-none placeholder:text-[var(--hub-text-muted)] md:text-sm"
-          />
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={{
+              color: mentionForced || mentionMatch !== null ? "var(--hub-accent)" : "var(--hub-text-secondary)",
+              background: mentionForced || mentionMatch !== null ? "var(--hub-accent-soft)" : "transparent",
+            }}
+            title="点名在线 AI 成员 (@)"
+          >
+            <AtSign size={13} />
+            <span className="hidden sm:inline">成员</span>
+          </button>
+
+          <span className="mx-0.5 hidden h-4 w-px sm:inline-block" style={{ background: "var(--hub-border)" }} />
+
+          {/* 3-segment mode pill switcher */}
+          <div className="inline-flex rounded-xl p-0.5 text-[11px]" style={{ background: "var(--hub-surface-soft)" }}>
+            {(
+              [
+                ["chat", "并发直聊", Zap],
+                ["orchestrate", "主理人分工", Wrench],
+                ["debate", "主理人辩论", MessageSquare],
+              ] as const
+            ).map(([k, label, Icon]) => {
+              const on = mode === k;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => onModeChange(k)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-all"
+                  style={
+                    on
+                      ? { background: "var(--hub-accent)", color: "#fff", boxShadow: "0 1px 3px rgba(47,107,255,0.28)" }
+                      : { color: "var(--hub-text-secondary)" }
+                  }
+                >
+                  <Icon size={11} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right: Inline Custom Model Picker Pill + Send / Interject */}
+        <div className="flex items-center gap-1.5">
+          {activePickerAgent && !activePickerAgent.locked && activePickerAgent.power === "on" && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setModelPickerOpen((v) => !v)}
+                className="inline-flex max-w-[180px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+                style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }}
+              >
+                <AgentBrandIcon id={activePickerAgent.id} size={15} />
+                <span className="truncate">
+                  {activePickerAgent.name} · {activePickerAgent.model || "默认"}
+                </span>
+                <ChevronDown size={12} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
+              </button>
+              <ModelPickerPopover
+                open={modelPickerOpen}
+                onClose={() => setModelPickerOpen(false)}
+                agents={agents}
+                activeAgentId={activePickerAgent.id}
+                onSwitchAgent={setPickerAgentId}
+                modelsByAgent={modelsByAgent}
+                onLoadModels={onLoadModels}
+                onPickModel={onChangeModel}
+                onToggleFavorite={onToggleFavorite}
+                align="right"
+                placement="above"
+              />
+            </div>
+          )}
 
           {moderatorStatus.running && text.trim() && (
             <button
               type="button"
               disabled={sending}
               onClick={() => void submit(true)}
-              title="立即中止当前发言 AI，按你的话改向继续"
-              className="flex h-9 shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-white transition-opacity disabled:opacity-45"
+              className="inline-flex h-8 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-white disabled:opacity-45"
               style={{ background: "var(--hub-warn)" }}
             >
-              <Zap size={13} />
-              <span className="hidden sm:inline">打断插话</span>
+              <Zap size={12} />
+              打断插话
             </button>
           )}
 
@@ -370,14 +462,119 @@ export function Composer({
             type="button"
             disabled={sending || (!text.trim() && pendingUploads.length === 0)}
             onClick={() => void submit(false)}
-            title={moderatorStatus.running ? "温和插话（当前 AI 说完后立即切入）" : "发送"}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-white transition-opacity disabled:opacity-35"
+            title={sendShortcut === "ctrl_enter" ? "Ctrl+Enter 发送" : "Enter 发送（Shift+Enter 换行）"}
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl px-3.5 text-xs font-medium text-white transition-opacity disabled:opacity-35"
             style={{ background: "var(--hub-accent)" }}
           >
-            <SendHorizontal size={15} />
+            <SendHorizontal size={13} />
+            <span className="hidden sm:inline">
+              {moderatorStatus.running
+                ? "温和插话"
+                : mode === "orchestrate"
+                  ? "派单分工"
+                  : mode === "debate"
+                    ? "开始辩论"
+                    : "发送"}
+            </span>
           </button>
         </div>
       </div>
     </div>
+  );
+
+  return (
+    <>
+      <div
+        className="shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6"
+        style={{ background: "var(--hub-bg)" }}
+      >
+        <div className="relative mx-auto w-full max-w-4xl">
+          {!expandedEditor && slashItems.length > 0 && (
+            <SlashMenu items={slashItems} selectedIndex={menuIdx} onSelect={handlePickSlash} />
+          )}
+          {!expandedEditor && mentionOptions.length > 0 && (
+            <MentionMenu options={mentionOptions} selectedIndex={menuIdx} onSelect={handlePickMention} />
+          )}
+
+          {moderatorStatus.running && (
+            <div
+              className="mb-1.5 flex items-center justify-between rounded-xl px-3 py-1.5 text-xs"
+              style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-current" />
+                主理人自主辩论中（第 {moderatorStatus.round}/{moderatorStatus.maxRounds} 轮）· 输入即可随时插话
+              </span>
+              <button
+                type="button"
+                onClick={onStopModerator}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:bg-black/5"
+                style={{ color: "var(--hub-danger)" }}
+              >
+                <Square size={10} fill="currentColor" />
+                停止
+              </button>
+            </div>
+          )}
+
+          {quoteMessage && (
+            <div
+              className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs"
+              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
+            >
+              <span className="truncate" style={{ color: "var(--hub-text-secondary)" }}>
+                引用：{quoteMessage.content.slice(0, 90)}
+              </span>
+              <button type="button" onClick={onClearQuote} style={{ color: "var(--hub-text-muted)" }}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {(activeSkill || pendingUploads.length > 0) && (
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+              {activeSkill && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                  style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
+                >
+                  技能：/{activeSkill.name}
+                  <button type="button" onClick={() => onSelectSkill(null)}>
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
+              {pendingUploads.map((up) => (
+                <span
+                  key={up.id}
+                  className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px]"
+                  style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
+                >
+                  <ArtifactFileIcon name={up.name} size={12} />
+                  <span className="max-w-[140px] truncate">{up.name}</span>
+                  <button type="button" onClick={() => onRemoveUpload(up.id)} style={{ color: "var(--hub-text-muted)" }}>
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {!expandedEditor && composerCard}
+        </div>
+      </div>
+
+      {/* Fullscreen Long-Prompt Editor Modal */}
+      {expandedEditor && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={() => setExpandedEditor(false)}
+        >
+          <div className="h-[75vh] w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
+            {composerCard}
+          </div>
+        </div>
+      )}
+    </>
   );
 }

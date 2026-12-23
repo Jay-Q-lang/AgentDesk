@@ -18,6 +18,10 @@ import type {
   MessageUsage,
   ModeratorConfig,
   ModeratorMessageMeta,
+  OrchestrationPhase,
+  OrchestrationRun,
+  OrchestrationSubtask,
+  OrchestrationVerdict,
   SourceChannel,
   TaskRun,
 } from "./types.ts";
@@ -193,6 +197,23 @@ export class HubDb {
         title TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS orchestrations (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL DEFAULT 1,
+        phase TEXT NOT NULL,
+        facilitator_id TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        require_approval INTEGER NOT NULL DEFAULT 0,
+        subtasks_json TEXT NOT NULL DEFAULT '[]',
+        verdict_json TEXT,
+        error_text TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_orchestrations_conv ON orchestrations(conversation_id, created_at);
     `);
   }
 
@@ -585,5 +606,98 @@ export class HubDb {
       title: String(row.title),
       createdAt: String(row.created_at),
     };
+  }
+
+  private mapOrchestration(row: Record<string, unknown>): OrchestrationRun {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      round: Number(row.round ?? 1),
+      phase: String(row.phase) as OrchestrationPhase,
+      facilitatorId: String(row.facilitator_id) as AgentId,
+      goal: String(row.goal ?? ""),
+      requireApproval: Boolean(row.require_approval),
+      subtasks: parseJson<OrchestrationSubtask[]>(row.subtasks_json, []),
+      verdict: parseJson<OrchestrationVerdict | null>(row.verdict_json, null),
+      errorText: row.error_text ? String(row.error_text) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  insertOrchestration(input: {
+    id?: string;
+    conversationId: string;
+    round?: number;
+    phase: OrchestrationPhase;
+    facilitatorId: AgentId;
+    goal: string;
+    requireApproval: boolean;
+    subtasks?: OrchestrationSubtask[];
+  }): OrchestrationRun {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO orchestrations
+         (id, conversation_id, round, phase, facilitator_id, goal, require_approval, subtasks_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.conversationId,
+        input.round ?? 1,
+        input.phase,
+        input.facilitatorId,
+        input.goal,
+        input.requireApproval ? 1 : 0,
+        JSON.stringify(input.subtasks ?? []),
+        ts,
+        ts
+      );
+    return this.getOrchestration(id)!;
+  }
+
+  getOrchestration(id: string): OrchestrationRun | null {
+    const row = this.db.prepare("SELECT * FROM orchestrations WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapOrchestration(row) : null;
+  }
+
+  listOrchestrations(conversationId: string): OrchestrationRun[] {
+    const rows = this.db
+      .prepare("SELECT * FROM orchestrations WHERE conversation_id = ? ORDER BY created_at ASC")
+      .all(conversationId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapOrchestration(r));
+  }
+
+  updateOrchestration(
+    id: string,
+    patch: Partial<{
+      round: number;
+      phase: OrchestrationPhase;
+      subtasks: OrchestrationSubtask[];
+      verdict: OrchestrationVerdict | null;
+      errorText: string | null;
+    }>
+  ): OrchestrationRun | null {
+    const cur = this.getOrchestration(id);
+    if (!cur) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE orchestrations
+         SET round = ?, phase = ?, subtasks_json = ?, verdict_json = ?, error_text = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.round ?? cur.round,
+        patch.phase ?? cur.phase,
+        JSON.stringify(patch.subtasks ?? cur.subtasks),
+        patch.verdict !== undefined ? (patch.verdict ? JSON.stringify(patch.verdict) : null) : cur.verdict ? JSON.stringify(cur.verdict) : null,
+        patch.errorText !== undefined ? patch.errorText : cur.errorText ?? null,
+        ts,
+        id
+      );
+    return this.getOrchestration(id);
   }
 }

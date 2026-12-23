@@ -10,6 +10,8 @@ export type AgentPowerState = "off" | "on";
 
 export type SourceChannel = "web" | "mobile" | "feishu" | "qq" | "wechat";
 
+export type AgentRolePreset = "executor" | "critic" | "thinker";
+
 export interface AgentConfig {
   id: AgentId;
   name: string;
@@ -19,6 +21,15 @@ export interface AgentConfig {
   power: AgentPowerState;
   model?: string;
   effort?: string;
+  defaultRole?: AgentRolePreset;
+  favoriteModels?: string[];
+}
+
+export interface OrchestrationDefaults {
+  defaultFacilitator: AgentId;
+  requireApprovalBeforeDispatch: boolean;
+  defaultMaxRounds: number;
+  sendShortcut: "enter" | "ctrl_enter";
 }
 
 export interface HubConfig {
@@ -28,6 +39,7 @@ export interface HubConfig {
   workDirWhitelist: string[];
   safeSkillDirs: string[];
   powerOffAllOnBoot: boolean;
+  orchestration: OrchestrationDefaults;
   accessPin: string;
   pinHash: string;
   pinSalt: string;
@@ -181,6 +193,53 @@ export interface ModeratorStatus {
   pendingInterject?: boolean;
 }
 
+export type OrchestrationPhase =
+  | "decomposing"
+  | "awaiting_approval"
+  | "executing"
+  | "reviewing"
+  | "concluded"
+  | "stopped"
+  | "error";
+
+export interface OrchestrationSubtask {
+  id: string;
+  agentId: AgentId;
+  role: AgentRolePreset;
+  capability: AgentCapability;
+  title: string;
+  instructions: string;
+  ownedPaths: string[];
+  status: "pending" | "running" | "done" | "error" | "stopped";
+  messageId?: string | null;
+  summary?: string | null;
+  artifactIds: string[];
+  conflictPaths: string[];
+  durationMs?: number | null;
+  locked?: boolean;
+}
+
+export interface OrchestrationVerdict {
+  summary: string;
+  lockedItems: string[];
+  reworkItems: Array<{ subtaskId?: string; agentId?: AgentId; reason: string }>;
+}
+
+export interface OrchestrationRun {
+  id: string;
+  conversationId: string;
+  round: number;
+  phase: OrchestrationPhase;
+  facilitatorId: AgentId;
+  goal: string;
+  requireApproval: boolean;
+  subtasks: OrchestrationSubtask[];
+  verdict?: OrchestrationVerdict | null;
+  errorText?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type HubEvent =
   | { type: "conversation.upsert"; conversation: Conversation }
   | { type: "conversation.delete"; conversationId: string }
@@ -192,4 +251,5 @@ export type HubEvent =
   | { type: "memory.changed"; conversationId?: string | null }
   | { type: "task.upsert"; task: TaskRun }
   | { type: "agents.changed"; agents: AgentConfig[] }
-  | { type: "moderator.status"; status: ModeratorStatus };
+  | { type: "moderator.status"; status: ModeratorStatus }
+  | { type: "orchestration.upsert"; orchestration: OrchestrationRun };

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Globe, Lock, RefreshCw, ShieldAlert, X, Zap } from "lucide-react";
+import { ChevronDown, Globe, Lock, ShieldAlert, X, Zap } from "lucide-react";
 import type {
   AgentCapability,
   AgentConfig,
@@ -8,6 +8,7 @@ import type {
   EgressIpInfo,
   ModelListResult,
 } from "../../../server/types";
+import { ModelPickerPopover } from "./ModelPickerPopover";
 
 export function AgentBrandIcon({ id, size = 24 }: { id: AgentId; size?: number }) {
   if (id === "doubao") {
@@ -44,6 +45,7 @@ export function PowerPopover({
   onTogglePower,
   onChangeCapability,
   onChangeModel,
+  onToggleFavorite,
   onLoadModels,
 }: {
   open: boolean;
@@ -56,13 +58,17 @@ export function PowerPopover({
   onTogglePower: (id: AgentId, power: AgentPowerState) => void;
   onChangeCapability: (id: AgentId, cap: AgentCapability) => void;
   onChangeModel: (id: AgentId, model: string, effort?: string) => void;
-  onLoadModels: (id: AgentId, refresh?: boolean) => void;
+  onToggleFavorite: (id: AgentId, modelId: string) => void;
+  onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [loadingId, setLoadingId] = useState<AgentId | null>(null);
+  const [modelPickerFor, setModelPickerFor] = useState<AgentId | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setModelPickerFor(null);
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -82,15 +88,6 @@ export function PowerPopover({
   const workers = agents.filter((a) => !a.locked);
   const locked = agents.filter((a) => a.locked);
 
-  const ensureModels = async (id: AgentId, refresh = false) => {
-    setLoadingId(id);
-    try {
-      await Promise.resolve(onLoadModels(id, refresh));
-    } finally {
-      setLoadingId(null);
-    }
-  };
-
   const panelBody = (
     <div className="space-y-3 p-3.5">
       <div className="flex items-center justify-between">
@@ -108,19 +105,16 @@ export function PowerPopover({
         </button>
       </div>
 
-      {/* Domestic active group */}
       <div className="space-y-2">
         <div className="text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
-          国内已登录 CLI（按需手动启停 · 支持切纯 Chat / Work+Chat）
+          国内已登录 CLI（手动启停 · 支持切纯 Chat / Work+Chat）
         </div>
         {workers.map((agent) => {
           const isOn = agent.power === "on";
-          const modelList = modelsByAgent[agent.id]?.models ?? [];
-          const selectedModelObj = modelList.find((m) => m.id === agent.model);
           return (
             <div
               key={agent.id}
-              className="rounded-xl border p-2.5 transition-colors"
+              className="relative rounded-xl border p-2.5 transition-colors"
               style={{
                 borderColor: isOn ? "var(--hub-border)" : "var(--hub-border-subtle)",
                 background: isOn ? "var(--hub-surface)" : "var(--hub-surface-soft)",
@@ -160,13 +154,9 @@ export function PowerPopover({
                 </button>
               </div>
 
-              {/* Capability toggle + model selector when ON */}
               {isOn && (
                 <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                  <div
-                    className="inline-flex rounded-lg p-0.5 text-[11px]"
-                    style={{ background: "var(--hub-surface-soft)" }}
-                  >
+                  <div className="inline-flex rounded-lg p-0.5 text-[11px]" style={{ background: "var(--hub-surface-soft)" }}>
                     <button
                       type="button"
                       onClick={() => onChangeCapability(agent.id, "work_chat")}
@@ -193,49 +183,33 @@ export function PowerPopover({
                     </button>
                   </div>
 
-                  <div className="flex min-w-0 flex-1 items-center gap-1">
-                    <select
-                      value={agent.model ?? ""}
-                      onFocus={() => {
-                        if (modelList.length === 0) void ensureModels(agent.id);
-                      }}
-                      onChange={(e) => onChangeModel(agent.id, e.target.value, agent.effort)}
-                      className="min-w-0 flex-1 truncate rounded-lg border px-2 py-1 text-[11px] outline-none"
-                      style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
-                    >
-                      <option value="">默认模型{modelList.length === 0 ? "（点击加载）" : ""}</option>
-                      {modelList.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
+                  {/* Custom Model Picker button (no native <select>!) */}
+                  <div className="relative min-w-0 flex-1">
                     <button
                       type="button"
-                      onClick={() => void ensureModels(agent.id, true)}
-                      title="刷新模型列表"
-                      className="rounded-lg p-1 hover:bg-[var(--hub-surface-hover)]"
-                      style={{ color: "var(--hub-text-muted)" }}
-                    >
-                      <RefreshCw size={12} className={loadingId === agent.id ? "animate-spin" : ""} />
-                    </button>
-                  </div>
-
-                  {selectedModelObj?.efforts && selectedModelObj.efforts.length > 0 && (
-                    <select
-                      value={agent.effort ?? ""}
-                      onChange={(e) => onChangeModel(agent.id, agent.model ?? "", e.target.value)}
-                      className="rounded-lg border px-1.5 py-1 text-[11px] outline-none"
+                      onClick={() => setModelPickerFor((cur) => (cur === agent.id ? null : agent.id))}
+                      className="flex w-full items-center justify-between gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
                       style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
                     >
-                      <option value="">默认强度</option>
-                      {selectedModelObj.efforts.map((ef) => (
-                        <option key={ef} value={ef}>
-                          {ef}
-                        </option>
-                      ))}
-                    </select>
-                  )}
+                      <span className="truncate">
+                        {agent.model || "默认模型"}
+                        {agent.effort ? ` · ${agent.effort}` : ""}
+                      </span>
+                      <ChevronDown size={12} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
+                    </button>
+                    <ModelPickerPopover
+                      open={modelPickerFor === agent.id}
+                      onClose={() => setModelPickerFor(null)}
+                      agents={agents}
+                      activeAgentId={agent.id}
+                      modelsByAgent={modelsByAgent}
+                      onLoadModels={onLoadModels}
+                      onPickModel={(aid, m, ef) => onChangeModel(aid, m, ef)}
+                      onToggleFavorite={onToggleFavorite}
+                      align="right"
+                      placement="below"
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -243,7 +217,6 @@ export function PowerPopover({
         })}
       </div>
 
-      {/* Foreign locked group */}
       <div className="space-y-1.5 border-t pt-2.5" style={{ borderColor: "var(--hub-border-subtle)" }}>
         <div className="flex items-center gap-1 text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
           <Lock size={11} />
@@ -275,7 +248,6 @@ export function PowerPopover({
         ))}
       </div>
 
-      {/* Manual egress IP check */}
       <div className="border-t pt-2.5" style={{ borderColor: "var(--hub-border-subtle)" }}>
         <button
           type="button"
@@ -306,16 +278,13 @@ export function PowerPopover({
 
   return (
     <>
-      {/* Desktop popover */}
       <div
         ref={ref}
-        className="absolute right-3 top-13 z-40 hidden w-[336px] rounded-2xl md:block"
+        className="absolute right-3 top-13 z-40 hidden w-[356px] rounded-2xl md:block"
         style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
       >
         {panelBody}
       </div>
-
-      {/* Mobile bottom sheet */}
       <div className="fixed inset-0 z-50 flex flex-col justify-end md:hidden">
         <div className="flex-1 bg-black/35 backdrop-blur-[1px]" onClick={onClose} />
         <div

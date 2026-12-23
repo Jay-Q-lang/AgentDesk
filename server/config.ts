@@ -40,6 +40,8 @@ export function defaultAgents(): Record<AgentId, AgentConfig> {
       capability: "work_chat",
       locked: false,
       power: "off",
+      defaultRole: "executor",
+      favoriteModels: [],
     },
     workbuddy: {
       id: "workbuddy",
@@ -48,6 +50,8 @@ export function defaultAgents(): Record<AgentId, AgentConfig> {
       capability: "work_chat",
       locked: false,
       power: "off",
+      defaultRole: "critic",
+      favoriteModels: ["hy4flash-free"],
     },
     claude: {
       id: "claude",
@@ -86,6 +90,12 @@ export function defaultConfig(): HubConfig {
     workDirWhitelist: [DEFAULT_WORK_DIR, "D:\\work"],
     safeSkillDirs: [...DEFAULT_SAFE_SKILL_DIRS],
     powerOffAllOnBoot: false,
+    orchestration: {
+      defaultFacilitator: "doubao",
+      requireApprovalBeforeDispatch: false,
+      defaultMaxRounds: 5,
+      sendShortcut: "enter",
+    },
     accessPin,
     pinSalt,
     pinHash: hashPin(accessPin, pinSalt),
@@ -154,6 +164,10 @@ export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined):
   if (!Array.isArray(merged.safeSkillDirs)) {
     merged.safeSkillDirs = [...DEFAULT_SAFE_SKILL_DIRS];
   }
+  merged.orchestration = {
+    ...base.orchestration,
+    ...(raw?.orchestration ?? {}),
+  };
 
   return merged;
 }

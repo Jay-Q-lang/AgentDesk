@@ -1,11 +1,14 @@
-import { useEffect, useRef } from "react";
-import { GitBranch, Sparkles, Zap } from "lucide-react";
-import type { AgentConfig, Artifact, Conversation, Message } from "../../../../server/types";
+import { useEffect, useMemo, useRef } from "react";
+import { GitBranch, MessageSquare, Sparkles, Wrench, Zap } from "lucide-react";
+import type { AgentConfig, Artifact, Conversation, Message, OrchestrationRun } from "../../../../server/types";
+import type { ComposerMode } from "./Composer";
 import { MessageBubble } from "./MessageBubble";
+import { OrchestrationCard } from "./OrchestrationCard";
 
 export function ChatArea({
   conversation,
   messages,
+  orchestrations,
   artifacts,
   agents,
   onQuote,
@@ -16,9 +19,14 @@ export function ChatArea({
   onPreviewArtifact,
   onOpenPower,
   onJumpToConversation,
+  onApproveOrchestration,
+  onReworkOrchestration,
+  onStopOrchestration,
+  onPickQuickMode,
 }: {
   conversation: Conversation | null;
   messages: Message[];
+  orchestrations: OrchestrationRun[];
   artifacts: Artifact[];
   agents: AgentConfig[];
   onQuote: (msg: Message) => void;
@@ -29,20 +37,32 @@ export function ChatArea({
   onPreviewArtifact: (art: Artifact) => void;
   onOpenPower: () => void;
   onJumpToConversation: (id: string) => void;
+  onApproveOrchestration: (orchId: string) => void;
+  onReworkOrchestration: (orchId: string, subtaskId: string, note?: string) => void;
+  onStopOrchestration: (orchId: string) => void;
+  onPickQuickMode: (mode: ComposerMode) => void;
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const onlineCount = agents.filter((a) => !a.locked && a.power === "on").length;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, messages[messages.length - 1]?.content.length]);
+  }, [messages.length, orchestrations.length, messages[messages.length - 1]?.content.length]);
 
-  const msgMap = new Map(messages.map((m) => [m.id, m]));
+  const msgMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
+
+  // Merge messages and Grok-style Orchestration Cards cleanly in chronological order
+  const timeline = useMemo(() => {
+    const items: Array<{ kind: "msg"; at: string; msg: Message } | { kind: "orch"; at: string; run: OrchestrationRun }> = [
+      ...messages.map((msg) => ({ kind: "msg" as const, at: msg.createdAt, msg })),
+      ...orchestrations.map((run) => ({ kind: "orch" as const, at: run.createdAt, run })),
+    ];
+    return items.sort((a, b) => a.at.localeCompare(b.at));
+  }, [messages, orchestrations]);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-6">
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
-        {/* Branch heritage summary card */}
         {conversation?.branchSummary && (
           <div
             className="rounded-2xl border p-3.5 text-xs"
@@ -74,17 +94,18 @@ export function ChatArea({
           </div>
         )}
 
-        {/* Empty state */}
-        {messages.length === 0 && (
-          <div className="my-12 flex flex-col items-center text-center">
+        {/* Flagship empty state with scenario quick-mode cards */}
+        {timeline.length === 0 && (
+          <div className="my-8 flex flex-col items-center text-center">
             <img src="/brands/hub-icon.svg" alt="" className="mb-3 h-12 w-12 rounded-2xl shadow-sm" />
-            <h2 className="text-base font-semibold">
+            <h2 className="text-[17px] font-semibold tracking-tight">
               {conversation?.isHall ? "日常协作大厅" : conversation?.title ?? "新话题"}
             </h2>
-            <p className="mt-1 max-w-md text-xs leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
-              输入 <code className="rounded bg-[var(--hub-surface-soft)] px-1">@</code> 点名在线 AI，输入{" "}
-              <code className="rounded bg-[var(--hub-surface-soft)] px-1">/</code> 唤出快捷命令与本地技能，或点击顶部「主理人」让 AI 自主多轮讨论。
+            <p className="mt-1 max-w-lg text-xs leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
+              多 AI 并发协作指挥台 · 打 <code className="rounded bg-[var(--hub-surface-soft)] px-1">/</code> 调本地技能，打{" "}
+              <code className="rounded bg-[var(--hub-surface-soft)] px-1">@</code> 点名成员，或切换下方模式让主理人拆单并发干活。
             </p>
+
             {onlineCount === 0 ? (
               <button
                 type="button"
@@ -93,7 +114,7 @@ export function ChatArea({
                 style={{ background: "var(--hub-accent)" }}
               >
                 <Zap size={13} />
-                先点此启动豆包 / WorkBuddy
+                点击启动豆包 / WorkBuddy 电源
               </button>
             ) : (
               <div
@@ -101,21 +122,78 @@ export function ChatArea({
                 style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
               >
                 <Sparkles size={12} />
-                当前已有 {onlineCount} 位 AI 在线就绪
+                当前已有 {onlineCount} 位 AI 通电在线
               </div>
             )}
+
+            <div className="mt-6 grid w-full max-w-2xl grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
+              {[
+                {
+                  mode: "chat" as const,
+                  icon: Zap,
+                  color: "var(--hub-accent)",
+                  title: "并发直聊",
+                  desc: "多 AI 同时并发回复，适合快速对比思路与日常提问",
+                },
+                {
+                  mode: "orchestrate" as const,
+                  icon: Wrench,
+                  color: "var(--hub-emerald)",
+                  title: "主理人分工并发",
+                  desc: "Grok 式拆子任务 + 文件边界防冲突 + 定向局部返工",
+                },
+                {
+                  mode: "debate" as const,
+                  icon: MessageSquare,
+                  color: "#D97706",
+                  title: "主理人多轮辩论",
+                  desc: "AI 自主多轮交叉质疑与收尾，期间你随时可插话改向",
+                },
+              ].map((card) => {
+                const Icon = card.icon;
+                return (
+                  <button
+                    key={card.mode}
+                    type="button"
+                    onClick={() => onPickQuickMode(card.mode)}
+                    className="rounded-2xl border p-3.5 transition-all hover:-translate-y-0.5 hover:border-[var(--hub-accent)]"
+                    style={{
+                      borderColor: "var(--hub-border)",
+                      background: "var(--hub-surface)",
+                      boxShadow: "var(--hub-shadow-card)",
+                    }}
+                  >
+                    <Icon size={16} style={{ color: card.color }} />
+                    <div className="mt-2 text-[13px] font-semibold">{card.title}</div>
+                    <div className="mt-1 text-[11px] leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
+                      {card.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
-        {/* Messages */}
-        {messages.map((msg) => {
-          const msgArts = artifacts.filter((a) => a.messageId === msg.id);
-          return (
+        {/* Chronological stream of Messages & Grok Orchestration Cards */}
+        {timeline.map((entry) =>
+          entry.kind === "orch" ? (
+            <OrchestrationCard
+              key={`orch-${entry.run.id}`}
+              run={entry.run}
+              agents={agents}
+              artifacts={artifacts}
+              onApprove={onApproveOrchestration}
+              onRework={onReworkOrchestration}
+              onStop={onStopOrchestration}
+              onPreviewArtifact={onPreviewArtifact}
+            />
+          ) : (
             <MessageBubble
-              key={msg.id}
-              message={msg}
-              quotedMessage={msg.quoteMessageId ? msgMap.get(msg.quoteMessageId) : undefined}
-              artifacts={msgArts}
+              key={entry.msg.id}
+              message={entry.msg}
+              quotedMessage={entry.msg.quoteMessageId ? msgMap.get(entry.msg.quoteMessageId) : undefined}
+              artifacts={artifacts.filter((a) => a.messageId === entry.msg.id)}
               agents={agents}
               isHall={Boolean(conversation?.isHall)}
               onQuote={onQuote}
@@ -125,8 +203,8 @@ export function ChatArea({
               onStop={onStop}
               onPreviewArtifact={onPreviewArtifact}
             />
-          );
-        })}
+          )
+        )}
 
         <div ref={bottomRef} className="h-2" />
       </div>

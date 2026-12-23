@@ -20,9 +20,17 @@ import { HubDb } from "./db.ts";
 import { EventBus } from "./events.ts";
 import { ModeratorEngine } from "./moderator.ts";
 import { discoverNetworkUrls } from "./network.ts";
+import { LeadOrchestrator } from "./orchestrator.ts";
 import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
 import { scanLocalSkills } from "./skills.ts";
-import type { AgentCapability, AgentId, AgentPowerState, ModeratorConfig } from "./types.ts";
+import type {
+  AgentCapability,
+  AgentId,
+  AgentPowerState,
+  AgentRolePreset,
+  ModeratorConfig,
+  OrchestrationDefaults,
+} from "./types.ts";
 
 const MAX_BODY_BYTES = 18 * 1024 * 1024; // 18MB (covers ~12MB base64 file uploads)
 
@@ -165,6 +173,7 @@ export function createHubServer(options: HubServerOptions = {}) {
     adapterResolver,
   });
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
+  const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine });
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
@@ -263,6 +272,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           workDirWhitelist: cfg.workDirWhitelist,
           safeSkillDirs: cfg.safeSkillDirs,
           powerOffAllOnBoot: cfg.powerOffAllOnBoot,
+          orchestration: cfg.orchestration,
           accessPin: direct ? cfg.accessPin : undefined,
           directLoopback: direct,
         });
@@ -274,11 +284,29 @@ export function createHubServer(options: HubServerOptions = {}) {
           defaultWorkDir?: string;
           safeSkillDirs?: string[];
           powerOffAllOnBoot?: boolean;
+          orchestration?: Partial<OrchestrationDefaults>;
           newPin?: string;
         }>(req);
         let next = { ...powerGate.getConfig() };
         if (body.theme === "light" || body.theme === "dark") next.theme = body.theme;
         if (typeof body.powerOffAllOnBoot === "boolean") next.powerOffAllOnBoot = body.powerOffAllOnBoot;
+        if (body.orchestration && typeof body.orchestration === "object") {
+          next.orchestration = {
+            ...next.orchestration,
+            ...(body.orchestration.defaultFacilitator && isAgentId(body.orchestration.defaultFacilitator)
+              ? { defaultFacilitator: body.orchestration.defaultFacilitator }
+              : {}),
+            ...(typeof body.orchestration.requireApprovalBeforeDispatch === "boolean"
+              ? { requireApprovalBeforeDispatch: body.orchestration.requireApprovalBeforeDispatch }
+              : {}),
+            ...(typeof body.orchestration.defaultMaxRounds === "number"
+              ? { defaultMaxRounds: Math.max(1, Math.min(12, Math.round(body.orchestration.defaultMaxRounds))) }
+              : {}),
+            ...(body.orchestration.sendShortcut === "enter" || body.orchestration.sendShortcut === "ctrl_enter"
+              ? { sendShortcut: body.orchestration.sendShortcut }
+              : {}),
+          };
+        }
         if (typeof body.defaultWorkDir === "string" && body.defaultWorkDir.trim()) {
           if (!isDirectLoopback(req)) {
             sendJson(res, 403, { error: "修改默认工作目录仅允许本机操作" });
@@ -360,12 +388,24 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 404, { error: "未知的 AI 成员" });
           return;
         }
-        const body = await readJson<{ capability?: AgentCapability; model?: string; effort?: string }>(req);
+        const body = await readJson<{
+          capability?: AgentCapability;
+          model?: string;
+          effort?: string;
+          defaultRole?: AgentRolePreset;
+          toggleFavoriteModel?: string;
+        }>(req);
         if (body.capability === "work_chat" || body.capability === "chat_only") {
           powerGate.setCapability(id, body.capability);
         }
         if (body.model !== undefined || body.effort !== undefined) {
           powerGate.setModel(id, body.model, body.effort);
+        }
+        if (body.defaultRole === "executor" || body.defaultRole === "critic" || body.defaultRole === "thinker") {
+          powerGate.setDefaultRole(id, body.defaultRole);
+        }
+        if (typeof body.toggleFavoriteModel === "string" && body.toggleFavoriteModel.trim()) {
+          powerGate.toggleFavoriteModel(id, body.toggleFavoriteModel.trim());
         }
         events.publish({ type: "agents.changed", agents: powerGate.listAgents() });
         sendJson(res, 200, { agent: powerGate.getAgent(id), agents: powerGate.listAgents() });
@@ -418,6 +458,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             artifacts: db.listArtifacts(id),
             memories: db.listMemories(id),
             tasks: db.listTasks(id),
+            orchestrations: db.listOrchestrations(id),
             moderatorStatus: moderator.getStatus(id),
           });
           return;
@@ -556,6 +597,75 @@ export function createHubServer(options: HubServerOptions = {}) {
         const id = decodeURIComponent(modStopMatch[1]);
         moderator.stop(id);
         sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
+        return;
+      }
+
+      // Grok-style Lead Orchestration endpoints
+      const orchStartMatch = /^\/api\/conversations\/([^/]+)\/orchestrate$/.exec(pathname);
+      if (orchStartMatch && method === "POST") {
+        const id = decodeURIComponent(orchStartMatch[1]);
+        const body = await readJson<{
+          facilitatorId?: AgentId;
+          goal?: string;
+          requireApproval?: boolean;
+          participants?: AgentId[];
+          sourceChannel?: "web" | "mobile";
+        }>(req);
+        const cfg = powerGate.getConfig();
+        const online = powerGate.onlineAgentIds();
+        const facId =
+          body.facilitatorId && online.includes(body.facilitatorId)
+            ? body.facilitatorId
+            : online.includes(cfg.orchestration.defaultFacilitator)
+              ? cfg.orchestration.defaultFacilitator
+              : online[0];
+        if (!facId) {
+          sendJson(res, 403, { error: "当前没有在线 AI，请先在电源总闸启动成员", code: "AGENT_POWER_OFF" });
+          return;
+        }
+        powerGate.assertCallable(facId);
+        void orchestrator
+          .start(id, {
+            facilitatorId: facId,
+            goal: String(body.goal ?? ""),
+            requireApproval:
+              typeof body.requireApproval === "boolean"
+                ? body.requireApproval
+                : cfg.orchestration.requireApprovalBeforeDispatch,
+            participants: body.participants,
+            sourceChannel: body.sourceChannel,
+          })
+          .catch(() => {});
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      const orchApproveMatch = /^\/api\/orchestrations\/([^/]+)\/approve$/.exec(pathname);
+      if (orchApproveMatch && method === "POST") {
+        const orchId = decodeURIComponent(orchApproveMatch[1]);
+        void orchestrator.approve(orchId).catch(() => {});
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      const orchReworkMatch = /^\/api\/orchestrations\/([^/]+)\/rework$/.exec(pathname);
+      if (orchReworkMatch && method === "POST") {
+        const orchId = decodeURIComponent(orchReworkMatch[1]);
+        const body = await readJson<{ subtaskId?: string; note?: string }>(req);
+        if (!body.subtaskId) {
+          sendJson(res, 400, { error: "缺少 subtaskId" });
+          return;
+        }
+        void orchestrator.reworkSubtask(orchId, body.subtaskId, body.note).catch(() => {});
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      const orchStopMatch = /^\/api\/orchestrations\/([^/]+)\/stop$/.exec(pathname);
+      if (orchStopMatch && method === "POST") {
+        const orchId = decodeURIComponent(orchStopMatch[1]);
+        const stopped = orchestrator.stop(orchId);
+        sendJson(res, 200, { orchestration: stopped });
         return;
       }
 
@@ -791,7 +901,7 @@ export function createHubServer(options: HubServerOptions = {}) {
     db.close();
   };
 
-  return { server, db, powerGate, events, chatEngine, moderator, close };
+  return { server, db, powerGate, events, chatEngine, moderator, orchestrator, close };
 }
 
 // Direct CLI entrypoint

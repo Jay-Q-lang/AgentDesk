@@ -3,6 +3,7 @@ import type {
   AgentConfig,
   AgentId,
   AgentPowerState,
+  AgentRolePreset,
   Artifact,
   Conversation,
   EgressIpInfo,
@@ -11,6 +12,8 @@ import type {
   ModelListResult,
   ModeratorConfig,
   ModeratorStatus,
+  OrchestrationDefaults,
+  OrchestrationRun,
   TaskRun,
 } from "../../../server/types";
 
@@ -37,6 +40,7 @@ export interface HubSettings {
   workDirWhitelist: string[];
   safeSkillDirs: string[];
   powerOffAllOnBoot: boolean;
+  orchestration: OrchestrationDefaults;
   accessPin?: string;
   directLoopback: boolean;
 }
@@ -47,6 +51,7 @@ export interface ConversationDetail {
   artifacts: Artifact[];
   memories: Memory[];
   tasks: TaskRun[];
+  orchestrations: OrchestrationRun[];
   moderatorStatus: ModeratorStatus;
 }
 
@@ -127,6 +132,7 @@ export const api = {
     defaultWorkDir?: string;
     safeSkillDirs?: string[];
     powerOffAllOnBoot?: boolean;
+    orchestration?: Partial<OrchestrationDefaults>;
     newPin?: string;
   }) => req<{ ok: boolean }>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
 
@@ -139,7 +145,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ power }),
     }),
-  patchAgent: (id: AgentId, patch: { capability?: AgentCapability; model?: string; effort?: string }) =>
+  patchAgent: (
+    id: AgentId,
+    patch: {
+      capability?: AgentCapability;
+      model?: string;
+      effort?: string;
+      defaultRole?: AgentRolePreset;
+      toggleFavoriteModel?: string;
+    }
+  ) =>
     req<{ agent: AgentConfig; agents: AgentConfig[] }>(`/api/agents/${id}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -207,6 +222,32 @@ export const api = {
     ),
   stopModerator: (convId: string) =>
     req<{ ok: boolean; status: ModeratorStatus }>(`/api/conversations/${encodeURIComponent(convId)}/moderator/stop`, {
+      method: "POST",
+    }),
+
+  startOrchestration: (
+    convId: string,
+    input: {
+      facilitatorId?: AgentId;
+      goal: string;
+      requireApproval?: boolean;
+      participants?: AgentId[];
+      sourceChannel?: "web" | "mobile";
+    }
+  ) =>
+    req<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(convId)}/orchestrate`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  approveOrchestration: (orchId: string) =>
+    req<{ ok: boolean }>(`/api/orchestrations/${encodeURIComponent(orchId)}/approve`, { method: "POST" }),
+  reworkOrchestrationSubtask: (orchId: string, subtaskId: string, note?: string) =>
+    req<{ ok: boolean }>(`/api/orchestrations/${encodeURIComponent(orchId)}/rework`, {
+      method: "POST",
+      body: JSON.stringify({ subtaskId, note }),
+    }),
+  stopOrchestration: (orchId: string) =>
+    req<{ orchestration: OrchestrationRun | null }>(`/api/orchestrations/${encodeURIComponent(orchId)}/stop`, {
       method: "POST",
     }),
 

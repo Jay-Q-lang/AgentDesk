@@ -1,9 +1,17 @@
 import { useEffect, useState } from "react";
-import type { AgentCapability, AgentId, AgentPowerState, Artifact, Message, ModeratorConfig } from "../../server/types";
+import type {
+  AgentCapability,
+  AgentId,
+  AgentPowerState,
+  AgentRolePreset,
+  Artifact,
+  Message,
+  ModeratorConfig,
+} from "../../server/types";
 import { api, type LocalSkill } from "./api/client";
 import { AuthGate } from "./components/AuthGate";
 import { ChatArea } from "./components/chat/ChatArea";
-import { Composer } from "./components/chat/Composer";
+import { Composer, type ComposerMode } from "./components/chat/Composer";
 import { PowerPopover } from "./components/PowerPopover";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
@@ -27,6 +35,7 @@ export function App() {
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [checkingIp, setCheckingIp] = useState(false);
+  const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
 
   const [quoteMessage, setQuoteMessage] = useState<Message | null>(null);
   const [pendingUploads, setPendingUploads] = useState<Artifact[]>([]);
@@ -89,6 +98,24 @@ export function App() {
     }
   };
 
+  const handleChangeRole = async (id: AgentId, role: AgentRolePreset) => {
+    try {
+      const res = await api.patchAgent(id, { defaultRole: role });
+      hub.setAgents(res.agents);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "切换角色失败");
+    }
+  };
+
+  const handleToggleFavorite = async (id: AgentId, modelId: string) => {
+    try {
+      const res = await api.patchAgent(id, { toggleFavoriteModel: modelId });
+      hub.setAgents(res.agents);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "操作失败");
+    }
+  };
+
   const handleCheckIp = async () => {
     setCheckingIp(true);
     try {
@@ -106,10 +133,6 @@ export function App() {
     try {
       const res = await api.createConversation({ title: "新话题" });
       await hub.selectConversation(res.conversation.id);
-      setOpenTabs([]);
-      setActiveTabId("summary");
-      setQuoteMessage(null);
-      setPendingUploads([]);
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "创建话题失败");
     }
@@ -119,8 +142,6 @@ export function App() {
     try {
       const res = await api.branchConversation(sourceId, anchorMsgId);
       await hub.selectConversation(res.conversation.id);
-      setOpenTabs([]);
-      setActiveTabId("summary");
       hub.showToast(`已基于原记忆开启新枝「${res.conversation.title}」`);
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "开新枝失败");
@@ -131,8 +152,6 @@ export function App() {
     try {
       const res = await api.splitHall(fromMessageId, title);
       await hub.selectConversation(res.conversation.id);
-      setOpenTabs([]);
-      setActiveTabId("summary");
       hub.showToast(`已抽离为独立话题「${res.conversation.title}」`);
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "拆分话题失败");
@@ -146,7 +165,9 @@ export function App() {
         text,
         quoteMessageId: quoteMessage?.id ?? null,
         attachmentIds: pendingUploads.map((u) => u.id),
-        skillPrompt: activeSkill ? `使用技能「${activeSkill.name}」（说明：${activeSkill.description}，文件：${activeSkill.path}）` : undefined,
+        skillPrompt: activeSkill
+          ? `使用技能「${activeSkill.name}」（说明：${activeSkill.description}，文件：${activeSkill.path}）`
+          : undefined,
         sourceChannel: isMobile ? "mobile" : "web",
       });
       setQuoteMessage(null);
@@ -154,6 +175,45 @@ export function App() {
       setActiveSkill(null);
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "发送失败");
+    }
+  };
+
+  const handleStartOrchestration = async (goal: string) => {
+    try {
+      const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
+      await api.startOrchestration(hub.activeId, {
+        facilitatorId: hub.settings?.orchestration.defaultFacilitator,
+        goal,
+        requireApproval: hub.settings?.orchestration.requireApprovalBeforeDispatch,
+        sourceChannel: isMobile ? "mobile" : "web",
+      });
+      hub.showToast("已启动主理人分工并发编排");
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "启动分工失败");
+    }
+  };
+
+  const handleStartDebate = async (topic: string) => {
+    const online = hub.agents.filter((a) => !a.locked && a.power === "on");
+    if (online.length === 0) {
+      hub.showToast("请先在右上角电源启动至少一位 AI");
+      setPowerOpen(true);
+      return;
+    }
+    const defFac = hub.settings?.orchestration.defaultFacilitator;
+    const fac = online.some((a) => a.id === defFac) ? defFac! : online[0].id;
+    const cfg: ModeratorConfig = {
+      enabled: true,
+      facilitator: fac,
+      participants: online.map((a) => a.id),
+      maxRounds: hub.settings?.orchestration.defaultMaxRounds ?? 5,
+      allowWrite: false,
+    };
+    try {
+      await api.startModerator(hub.activeId, cfg, topic);
+      hub.showToast("主理人多轮辩论已开启，随时可插话");
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "开启辩论失败");
     }
   };
 
@@ -220,24 +280,11 @@ export function App() {
       await api.addMemory("conversation", argText, hub.activeId);
       hub.showToast("已记录到本话题相关记忆");
     } else if (cmdId === "cmd:moderator") {
-      const online = hub.agents.filter((a) => !a.locked && a.power === "on");
-      if (online.length === 0) {
-        hub.showToast("请先在右上角电源启动至少一位 AI");
-        setPowerOpen(true);
-        return;
-      }
-      const cfg: ModeratorConfig = {
-        enabled: true,
-        facilitator: online[0].id,
-        participants: online.map((a) => a.id),
-        maxRounds: 5,
-        allowWrite: false,
-      };
-      try {
-        await api.startModerator(hub.activeId, cfg, argText || undefined);
-        hub.showToast("已开启主理人自主讨论模式");
-      } catch (err) {
-        hub.showToast(err instanceof Error ? err.message : "启动主理人失败");
+      if (argText) {
+        await handleStartOrchestration(argText);
+      } else {
+        setComposerMode("orchestrate");
+        hub.showToast("已切换到「主理人分工并发」模式，直接输入需求即可");
       }
     }
   };
@@ -249,13 +296,7 @@ export function App() {
         activeId={hub.activeId}
         agents={hub.agents}
         hasTailscale={Boolean(hub.networkInfo?.tailscaleUrls.length)}
-        onSelect={(id) => {
-          void hub.selectConversation(id);
-          setOpenTabs([]);
-          setActiveTabId("summary");
-          setQuoteMessage(null);
-          setPendingUploads([]);
-        }}
+        onSelect={(id) => void hub.selectConversation(id)}
         onCreate={() => void handleCreateTopic()}
         onPin={(id, pinned) => void api.patchConversation(id, { isPinned: pinned })}
         onBranch={(id) => void handleBranch(id)}
@@ -298,7 +339,8 @@ export function App() {
           onTogglePower={(id, p) => void handleTogglePower(id, p)}
           onChangeCapability={(id, cap) => void handleChangeCap(id, cap)}
           onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
-          onLoadModels={(id, r) => void hub.loadModelsForAgent(id, r)}
+          onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
+          onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
         />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -306,6 +348,7 @@ export function App() {
             <ChatArea
               conversation={hub.activeConversation}
               messages={hub.messages}
+              orchestrations={hub.orchestrations}
               artifacts={hub.artifacts}
               agents={hub.agents}
               onQuote={setQuoteMessage}
@@ -321,11 +364,29 @@ export function App() {
               onPreviewArtifact={handleOpenArtifact}
               onOpenPower={() => setPowerOpen(true)}
               onJumpToConversation={(id) => void hub.selectConversation(id)}
+              onApproveOrchestration={(orchId) => {
+                void api
+                  .approveOrchestration(orchId)
+                  .then(() => hub.showToast("已批准分工，成员并发开工中"))
+                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "操作失败"));
+              }}
+              onReworkOrchestration={(orchId, subtaskId, note) => {
+                void api
+                  .reworkOrchestrationSubtask(orchId, subtaskId, note)
+                  .then(() => hub.showToast("已派发单项定向返工，其他通过项已锁定"))
+                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "返工失败"));
+              }}
+              onStopOrchestration={(orchId) => void api.stopOrchestration(orchId)}
+              onPickQuickMode={setComposerMode}
             />
 
             <Composer
               agents={hub.agents}
+              modelsByAgent={hub.modelsByAgent}
               skills={hub.skills}
+              mode={composerMode}
+              onModeChange={setComposerMode}
+              sendShortcut={hub.settings?.orchestration.sendShortcut ?? "enter"}
               quoteMessage={quoteMessage}
               onClearQuote={() => setQuoteMessage(null)}
               pendingUploads={pendingUploads}
@@ -335,9 +396,14 @@ export function App() {
               onSelectSkill={setActiveSkill}
               moderatorStatus={hub.moderatorStatus}
               onSend={handleSend}
+              onStartOrchestration={handleStartOrchestration}
+              onStartDebate={handleStartDebate}
               onInterject={handleInterject}
               onStopModerator={() => void api.stopModerator(hub.activeId)}
               onExecuteCommand={(id, arg) => void handleExecuteCommand(id, arg)}
+              onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
+              onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
+              onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
             />
           </div>
 
@@ -376,18 +442,33 @@ export function App() {
         settings={hub.settings}
         networkInfo={hub.networkInfo}
         agents={hub.agents}
+        modelsByAgent={hub.modelsByAgent}
+        memories={hub.memories}
+        skills={hub.skills}
+        activeConversationId={hub.activeId}
         egressIp={hub.egressIp}
         checkingIp={checkingIp}
         onCheckIp={() => void handleCheckIp()}
         onTogglePower={(id, p) => void handleTogglePower(id, p)}
+        onChangeCapability={(id, cap) => void handleChangeCap(id, cap)}
+        onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
+        onChangeRole={(id, r) => void handleChangeRole(id, r)}
+        onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
+        onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
+        onAddMemory={async (scope, content) => {
+          await api.addMemory(scope, content, scope === "conversation" ? hub.activeId : undefined);
+        }}
+        onDeleteMemory={async (id) => {
+          await api.deleteMemory(id);
+        }}
         onRefreshSettings={hub.refreshSettings}
         onToast={hub.showToast}
       />
 
       {hub.toast && (
         <div
-          className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-white shadow-lg"
-          style={{ background: "rgba(24, 28, 36, 0.9)" }}
+          className="fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-white shadow-lg"
+          style={{ background: "rgba(24, 28, 36, 0.92)" }}
         >
           {hub.toast}
         </div>

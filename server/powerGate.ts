@@ -1,5 +1,13 @@
 import { ALL_AGENT_IDS, saveConfig } from "./config.ts";
-import type { AgentCapability, AgentConfig, AgentId, AgentPowerState, EgressIpInfo, HubConfig } from "./types.ts";
+import type {
+  AgentCapability,
+  AgentConfig,
+  AgentId,
+  AgentPowerState,
+  AgentRolePreset,
+  EgressIpInfo,
+  HubConfig,
+} from "./types.ts";
 
 export class AgentPowerOffError extends Error {
   readonly status = 403;
@@ -108,6 +116,28 @@ export class PowerGate {
     this.cfg.agents[id] = next;
     saveConfig(this.configPath, this.cfg);
     return { ...next };
+  }
+
+  setDefaultRole(id: AgentId, role: AgentRolePreset): AgentConfig {
+    const cur = this.cfg.agents[id];
+    if (!cur || cur.locked) {
+      throw new AgentPowerOffError(id, "AGENT_LOCKED", `${cur?.name ?? id} 处于防封号锁定状态，不可修改角色`);
+    }
+    this.cfg.agents[id] = { ...cur, defaultRole: role };
+    saveConfig(this.configPath, this.cfg);
+    return { ...this.cfg.agents[id] };
+  }
+
+  toggleFavoriteModel(id: AgentId, modelId: string): AgentConfig {
+    const cur = this.cfg.agents[id];
+    if (!cur || cur.locked) {
+      throw new AgentPowerOffError(id, "AGENT_LOCKED", `${cur?.name ?? id} 处于防封号锁定状态`);
+    }
+    const prev = cur.favoriteModels ?? [];
+    const nextFav = prev.includes(modelId) ? prev.filter((m) => m !== modelId) : [...prev, modelId];
+    this.cfg.agents[id] = { ...cur, favoriteModels: nextFav };
+    saveConfig(this.configPath, this.cfg);
+    return { ...this.cfg.agents[id] };
   }
 
   getLastEgressIp(): EgressIpInfo | null {
