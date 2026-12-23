@@ -1,0 +1,656 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { CliAdapter } from "./adapters/types.ts";
+import { diffWorkDir, snapshotWorkDir } from "./artifacts.ts";
+import { HALL_ID, HubDb } from "./db.ts";
+import { EventBus } from "./events.ts";
+import { PowerGate } from "./powerGate.ts";
+import type {
+  AgentCapability,
+  AgentId,
+  Conversation,
+  Message,
+  ModeratorMessageMeta,
+  SourceChannel,
+} from "./types.ts";
+
+const MENTION_ALIASES: Record<string, AgentId | "ALL"> = {
+  豆包: "doubao",
+  doubao: "doubao",
+  workbuddy: "workbuddy",
+  codebuddy: "workbuddy",
+  claude: "claude",
+  chatgpt: "chatgpt",
+  gpt: "chatgpt",
+  gemini: "gemini",
+  全体在线: "ALL",
+  全体: "ALL",
+  all: "ALL",
+};
+
+export function parseMentions(text: string, onlineAgentIds: readonly AgentId[]): AgentId[] {
+  const onlineSet = new Set(onlineAgentIds);
+  const picked: AgentId[] = [];
+  const regex = /@([\u4e00-\u9fa5A-Za-z0-9_-]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(text)) !== null) {
+    const token = m[1].toLowerCase();
+    const mapped = MENTION_ALIASES[token] ?? MENTION_ALIASES[m[1]];
+    if (!mapped) continue;
+    if (mapped === "ALL") {
+      for (const id of onlineAgentIds) {
+        if (!picked.includes(id)) picked.push(id);
+      }
+    } else if (onlineSet.has(mapped) && !picked.includes(mapped)) {
+      picked.push(mapped);
+    }
+  }
+  return picked;
+}
+
+export interface ChatEngineDeps {
+  db: HubDb;
+  powerGate: PowerGate;
+  events: EventBus;
+  uploadsRoot: string;
+  runsDir: string;
+  adapterResolver: (id: AgentId) => CliAdapter | null;
+}
+
+export interface SendMessageInput {
+  text: string;
+  targetAgents?: AgentId[];
+  quoteMessageId?: string | null;
+  attachmentIds?: string[];
+  skillPrompt?: string;
+  sourceChannel?: SourceChannel;
+  isInterject?: boolean;
+}
+
+export interface ExecuteAgentTurnOptions {
+  conversationId: string;
+  agentId: AgentId;
+  prompt: string;
+  capabilityOverride?: AgentCapability;
+  quoteMessageId?: string | null;
+  moderatorMeta?: ModeratorMessageMeta | null;
+  displayTransform?: (raw: string) => string;
+  attachmentPaths?: string[];
+}
+
+interface ActiveRun {
+  messageId: string;
+  agentId: AgentId;
+  conversationId: string;
+  controller: AbortController;
+}
+
+export class ChatEngine {
+  private readonly db: HubDb;
+  private readonly powerGate: PowerGate;
+  private readonly events: EventBus;
+  private readonly uploadsRoot: string;
+  private readonly runsDir: string;
+  private readonly adapterResolver: (id: AgentId) => CliAdapter | null;
+  private readonly workDirQueues = new Map<string, Promise<void>>();
+  private readonly activeRuns = new Map<string, ActiveRun>();
+
+  constructor(deps: ChatEngineDeps) {
+    this.db = deps.db;
+    this.powerGate = deps.powerGate;
+    this.events = deps.events;
+    this.uploadsRoot = deps.uploadsRoot;
+    this.runsDir = deps.runsDir;
+    this.adapterResolver = deps.adapterResolver;
+  }
+
+  private agentDisplayName(id: AgentId): string {
+    return this.powerGate.getAgent(id).name;
+  }
+
+  private enqueueWorkDir<T>(workDir: string, fn: () => Promise<T>): Promise<T> {
+    const key = path.resolve(workDir).toLowerCase();
+    const prev = this.workDirQueues.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const tail = prev.then(() => next);
+    this.workDirQueues.set(key, tail);
+
+    return prev.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (this.workDirQueues.get(key) === tail) {
+          this.workDirQueues.delete(key);
+        }
+      }
+    });
+  }
+
+  buildContextPrompt(
+    conv: Conversation,
+    targetAgentId: AgentId,
+    capability: AgentCapability,
+    opts: {
+      latestUserText?: string;
+      quoteMessageId?: string | null;
+      attachmentPaths?: string[];
+      skillPrompt?: string;
+      extraInstruction?: string;
+    }
+  ): string {
+    const parts: string[] = [];
+    const agentName = this.agentDisplayName(targetAgentId);
+
+    parts.push(
+      capability === "chat_only"
+        ? `你是「${agentName}」，当前处于「纯 Chat 讨论模式」。请只进行文字交流、思考与评审，严禁修改任何本地文件或执行写命令。请使用简洁清晰的中文回复。`
+        : `你是「${agentName}」，当前处于「Work+Chat 协作模式」，工作目录为 ${conv.workDir}。可根据需要读写工作目录文件或执行命令产出结果，并用简洁清晰的中文汇报结果。`
+    );
+
+    const memories = this.db.listMemories(conv.id);
+    if (memories.length > 0) {
+      parts.push(
+        "【相关记忆与约束】\n" +
+          memories.map((m) => `- (${m.scope === "global" ? "全局" : "本话题"}) ${m.content}`).join("\n")
+      );
+    }
+
+    if (conv.branchSummary) {
+      parts.push(`【前情分支摘要】\n${conv.branchSummary}`);
+    }
+
+    // Bounded group history from SQLite
+    let allMsgs = this.db.listMessages(conv.id).filter((m) => m.status === "done" || m.role === "user");
+    if (conv.isHall) {
+      const archive = this.db.getLatestHallArchive();
+      if (archive) {
+        const idx = allMsgs.findIndex((m) => m.id === archive.boundaryMessageId);
+        if (idx >= 0) allMsgs = allMsgs.slice(idx + 1);
+      }
+    }
+    const maxMsgs = conv.isHall ? 14 : 20;
+    const maxChars = conv.isHall ? 14_000 : 22_000;
+    const recent = allMsgs.slice(-maxMsgs);
+    const transcriptLines: string[] = [];
+    let totalChars = 0;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const m = recent[i];
+      const speaker = m.role === "user" ? (m.isInterject ? "用户(插话)" : "用户") : m.agentId ? this.agentDisplayName(m.agentId) : "系统";
+      const line = `[${speaker}]: ${m.content.slice(0, 2400)}`;
+      if (totalChars + line.length > maxChars && transcriptLines.length > 0) break;
+      transcriptLines.unshift(line);
+      totalChars += line.length;
+    }
+    if (transcriptLines.length > 0) {
+      parts.push("【群聊上下文】\n" + transcriptLines.join("\n\n"));
+    }
+
+    if (opts.quoteMessageId) {
+      const quoted = this.db.getMessage(opts.quoteMessageId);
+      if (quoted) {
+        const qSpeaker = quoted.role === "user" ? "用户" : quoted.agentId ? this.agentDisplayName(quoted.agentId) : "系统";
+        parts.push(`【用户特别引用的消息（来自 ${qSpeaker}）】\n${quoted.content}`);
+      }
+    }
+
+    if (opts.attachmentPaths && opts.attachmentPaths.length > 0) {
+      parts.push("【本次附带的本地文件（仅只读参考）】\n" + opts.attachmentPaths.map((p) => `- ${p}`).join("\n"));
+    }
+
+    if (opts.skillPrompt) {
+      parts.push(`【激活技能指引】\n${opts.skillPrompt}`);
+    }
+
+    if (opts.extraInstruction) {
+      parts.push(`【当前任务指引】\n${opts.extraInstruction}`);
+    } else if (opts.latestUserText) {
+      parts.push(`【请回复最新消息】\n${opts.latestUserText}`);
+    }
+
+    return parts.join("\n\n");
+  }
+
+  async executeAgentTurn(options: ExecuteAgentTurnOptions): Promise<Message> {
+    const agentCfg = this.powerGate.assertCallable(options.agentId);
+    const adapter = this.adapterResolver(options.agentId);
+    if (!adapter) {
+      throw new Error(`${agentCfg.name} 当前没有可用的执行适配器`);
+    }
+    const conv = this.db.getConversation(options.conversationId);
+    if (!conv) throw new Error("会话不存在");
+
+    const capability = options.capabilityOverride ?? agentCfg.capability;
+    const msg = this.db.insertMessage({
+      conversationId: conv.id,
+      role: "assistant",
+      agentId: options.agentId,
+      model: agentCfg.model ?? null,
+      effort: agentCfg.effort ?? null,
+      capability,
+      status: capability === "work_chat" ? "queued" : "running",
+      content: "",
+      thinking: "",
+      quoteMessageId: options.quoteMessageId ?? null,
+      moderatorMeta: options.moderatorMeta ?? null,
+    });
+    this.events.publish({ type: "message.upsert", message: msg });
+
+    const runBody = async (): Promise<Message> => {
+      const controller = new AbortController();
+      this.activeRuns.set(msg.id, {
+        messageId: msg.id,
+        agentId: options.agentId,
+        conversationId: conv.id,
+        controller,
+      });
+
+      const startedMs = Date.now();
+      const runningMsg = this.db.updateMessage(msg.id, { status: "running" })!;
+      this.events.publish({ type: "message.upsert", message: runningMsg });
+
+      const logFile = path.join(this.runsDir, `${msg.id}.log`);
+      const task = this.db.insertTask({
+        conversationId: conv.id,
+        messageId: msg.id,
+        agentId: options.agentId,
+        title: `${agentCfg.name} (${capability === "work_chat" ? "Work+Chat" : "纯Chat"})`,
+        status: "running",
+        logPath: logFile,
+      });
+      this.events.publish({ type: "task.upsert", task });
+
+      const beforeSnap = capability === "work_chat" ? snapshotWorkDir(conv.workDir) : null;
+      let accContent = "";
+      let accThinking = "";
+      let steps = [...runningMsg.steps];
+      let latestModel = agentCfg.model ?? null;
+      let latestUsage = runningMsg.usage ?? null;
+      let errorText: string | null = null;
+      let doneReceived = false;
+
+      const convUploadDir =
+        options.attachmentPaths && options.attachmentPaths.length > 0
+          ? path.join(this.uploadsRoot, conv.id)
+          : undefined;
+
+      try {
+        await adapter.run({
+          prompt: options.prompt,
+          cwd: conv.workDir,
+          capability,
+          model: agentCfg.model,
+          effort: agentCfg.effort,
+          uploadDir: convUploadDir && fs.existsSync(convUploadDir) ? convUploadDir : undefined,
+          logFile,
+          signal: controller.signal,
+          onEvent: (ev) => {
+            if (controller.signal.aborted) return;
+            if (ev.type === "model") {
+              latestModel = ev.model;
+            } else if (ev.type === "delta") {
+              accContent += ev.text;
+              this.events.publish({
+                type: "message.delta",
+                conversationId: conv.id,
+                messageId: msg.id,
+                delta: ev.text,
+              });
+            } else if (ev.type === "thinking") {
+              accThinking += ev.text;
+              this.events.publish({
+                type: "message.thinking",
+                conversationId: conv.id,
+                messageId: msg.id,
+                delta: ev.text,
+              });
+            } else if (ev.type === "step" || ev.type === "retrying") {
+              const stepText = ev.type === "retrying" ? ev.reason : ev.text;
+              const step = { at: new Date().toISOString(), text: stepText };
+              steps = [...steps, step];
+              this.events.publish({
+                type: "message.step",
+                conversationId: conv.id,
+                messageId: msg.id,
+                step,
+              });
+            } else if (ev.type === "usage") {
+              latestUsage = ev.usage;
+            } else if (ev.type === "done") {
+              doneReceived = true;
+              if (ev.finalText && !accContent.trim()) {
+                accContent = ev.finalText;
+              }
+            } else if (ev.type === "error") {
+              errorText = ev.message;
+            }
+          },
+        });
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          errorText = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        this.activeRuns.delete(msg.id);
+      }
+
+      const durationMs = Date.now() - startedMs;
+      const aborted = controller.signal.aborted;
+      const finalStatus = aborted ? "stopped" : errorText ? "error" : "done";
+      const displayContent = options.displayTransform ? options.displayTransform(accContent) : accContent;
+
+      const finalMsg = this.db.updateMessage(msg.id, {
+        model: latestModel,
+        status: finalStatus,
+        content: displayContent.trim() || (doneReceived ? accContent : displayContent),
+        thinking: accThinking.trim() ? accThinking : null,
+        usage: latestUsage,
+        steps,
+        errorText: aborted ? null : errorText,
+        durationMs,
+      })!;
+      this.events.publish({ type: "message.upsert", message: finalMsg });
+
+      const updatedTask = this.db.updateTask(task.id, {
+        status: aborted ? "stopped" : errorText ? "error" : "done",
+        finishedAt: new Date().toISOString(),
+      })!;
+      this.events.publish({ type: "task.upsert", task: updatedTask });
+
+      // Diff workDir ONLY for work_chat runs (serialized per workDir -> accurate attribution)
+      if (beforeSnap && capability === "work_chat") {
+        const afterSnap = snapshotWorkDir(conv.workDir);
+        const changed = diffWorkDir(beforeSnap, afterSnap);
+        for (const f of changed) {
+          const art = this.db.insertArtifact({
+            conversationId: conv.id,
+            messageId: finalMsg.id,
+            path: f.path,
+            name: f.name,
+            mime: f.mime,
+            size: f.size,
+            kind: "output",
+          });
+          this.events.publish({ type: "artifact.created", artifact: art });
+        }
+      }
+
+      const updatedConv = this.db.getConversation(conv.id);
+      if (updatedConv) {
+        this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
+      }
+      return finalMsg;
+    };
+
+    return capability === "work_chat" ? this.enqueueWorkDir(conv.workDir, runBody) : runBody();
+  }
+
+  async sendUserMessage(
+    conversationId: string,
+    input: SendMessageInput
+  ): Promise<{ userMessage: Message; targets: AgentId[]; done: Promise<Message[]> }> {
+    const conv = this.db.getConversation(conversationId);
+    if (!conv) throw new Error("会话不存在");
+
+    const text = input.text.trim();
+    if (!text && (!input.attachmentIds || input.attachmentIds.length === 0)) {
+      throw new Error("消息内容不能为空");
+    }
+
+    const userMessage = this.db.insertMessage({
+      conversationId,
+      role: "user",
+      content: text,
+      quoteMessageId: input.quoteMessageId ?? null,
+      isInterject: input.isInterject ?? false,
+      sourceChannel: input.sourceChannel ?? "web",
+    });
+    this.events.publish({ type: "message.upsert", message: userMessage });
+
+    // Auto-title untitled non-hall topics from first user message
+    if (!conv.isHall && (conv.title === "新话题" || !conv.title.trim()) && text) {
+      const autoTitle = text.replace(/@[\u4e00-\u9fa5A-Za-z0-9_-]+/g, "").trim().slice(0, 22) || "新话题";
+      const renamed = this.db.updateConversation(conv.id, { title: autoTitle });
+      if (renamed) this.events.publish({ type: "conversation.upsert", conversation: renamed });
+    }
+
+    const online = this.powerGate.onlineAgentIds();
+    const mentioned = parseMentions(text, online);
+    let targets: AgentId[];
+    if (mentioned.length > 0) {
+      targets = mentioned;
+    } else if (input.targetAgents && input.targetAgents.length > 0) {
+      targets = input.targetAgents.filter((id) => online.includes(id));
+    } else {
+      const fromConv = conv.activeAgents.filter((id) => online.includes(id));
+      targets = fromConv.length > 0 ? fromConv : online;
+    }
+
+    if (targets.length === 0) {
+      throw new Error("当前没有已启动的在线 AI，请先点击右上角「⚡ 电源」启动豆包或 WorkBuddy");
+    }
+
+    const attachmentPaths: string[] = [];
+    for (const artId of input.attachmentIds ?? []) {
+      const art = this.db.getArtifact(artId);
+      if (art && art.conversationId === conv.id) {
+        attachmentPaths.push(art.path);
+      }
+    }
+
+    const latestConv = this.db.getConversation(conv.id)!;
+    const promises = targets.map((agentId) => {
+      const agent = this.powerGate.assertCallable(agentId);
+      const prompt = this.buildContextPrompt(latestConv, agentId, agent.capability, {
+        latestUserText: text,
+        quoteMessageId: input.quoteMessageId,
+        attachmentPaths,
+        skillPrompt: input.skillPrompt,
+      });
+      return this.executeAgentTurn({
+        conversationId: conv.id,
+        agentId,
+        prompt,
+        quoteMessageId: input.quoteMessageId,
+        attachmentPaths,
+      });
+    });
+
+    const done = Promise.all(promises);
+    return { userMessage, targets, done };
+  }
+
+  async triggerPeerReview(conversationId: string, anchorMessageId?: string): Promise<Promise<Message[]>> {
+    const conv = this.db.getConversation(conversationId);
+    if (!conv) throw new Error("会话不存在");
+    const online = this.powerGate.onlineAgentIds();
+    if (online.length === 0) {
+      throw new Error("当前没有在线 AI，请先在右上角电源中启动至少一位成员");
+    }
+    const msgs = this.db.listMessages(conversationId);
+    const anchor = anchorMessageId
+      ? msgs.find((m) => m.id === anchorMessageId)
+      : [...msgs].reverse().find((m) => m.role === "assistant" && m.status === "done");
+    if (!anchor) throw new Error("当前还没有可供互评的回复");
+
+    const reviewers = online.filter((id) => id !== anchor.agentId);
+    const picked = reviewers.length > 0 ? reviewers : [online[0]];
+
+    const runs = picked.map((agentId) => {
+      const prompt = this.buildContextPrompt(conv, agentId, "chat_only", {
+        quoteMessageId: anchor.id,
+        extraInstruction: "请针对上面被引用的回复进行一轮专业互评：指出亮点、潜在坑点或补充建议（纯讨论，不修改本地文件）。",
+      });
+      return this.executeAgentTurn({
+        conversationId,
+        agentId,
+        prompt,
+        capabilityOverride: "chat_only",
+        quoteMessageId: anchor.id,
+      });
+    });
+    return Promise.all(runs);
+  }
+
+  stopMessage(messageId: string): boolean {
+    const active = this.activeRuns.get(messageId);
+    if (!active) return false;
+    active.controller.abort();
+    return true;
+  }
+
+  abortConversation(conversationId: string): void {
+    for (const run of this.activeRuns.values()) {
+      if (run.conversationId === conversationId) {
+        run.controller.abort();
+      }
+    }
+  }
+
+  abortAgent(agentId: AgentId): void {
+    for (const run of this.activeRuns.values()) {
+      if (run.agentId === agentId) {
+        run.controller.abort();
+      }
+    }
+  }
+
+  splitHallToTopic(fromMessageId?: string, title?: string): Conversation {
+    const hall = this.db.getConversation(HALL_ID);
+    if (!hall) throw new Error("日常协作大厅不存在");
+    const allMsgs = this.db.listMessages(HALL_ID);
+    if (allMsgs.length === 0) throw new Error("大厅里还没有可拆分的消息");
+
+    let startIdx = 0;
+    if (fromMessageId) {
+      const found = allMsgs.findIndex((m) => m.id === fromMessageId);
+      if (found >= 0) startIdx = found;
+    } else {
+      const lastArchive = this.db.getLatestHallArchive();
+      if (lastArchive) {
+        const boundaryIdx = allMsgs.findIndex((m) => m.id === lastArchive.boundaryMessageId);
+        if (boundaryIdx >= 0 && boundaryIdx + 1 < allMsgs.length) {
+          startIdx = boundaryIdx + 1;
+        }
+      }
+    }
+
+    const slice = allMsgs.slice(startIdx);
+    if (slice.length === 0) throw new Error("当前阶段没有新消息可拆分");
+
+    const derivedTitle =
+      title?.trim() ||
+      slice.find((m) => m.role === "user")?.content.slice(0, 22) ||
+      `归档话题 ${new Date().toLocaleDateString("zh-CN")}`;
+
+    const topic = this.db.createConversation({
+      title: derivedTitle,
+      workDir: hall.workDir,
+      activeAgents: hall.activeAgents,
+      parentConversationId: HALL_ID,
+    });
+
+    const msgIdMap = new Map<string, string>();
+    for (const m of slice) {
+      const copied = this.db.insertMessage({
+        conversationId: topic.id,
+        role: m.role,
+        agentId: m.agentId,
+        model: m.model,
+        effort: m.effort,
+        capability: m.capability,
+        status: m.status,
+        content: m.content,
+        thinking: m.thinking,
+        isInterject: m.isInterject,
+        usage: m.usage,
+        steps: m.steps,
+        errorText: m.errorText,
+        durationMs: m.durationMs,
+        moderatorMeta: m.moderatorMeta,
+        sourceChannel: m.sourceChannel,
+        createdAt: m.createdAt,
+      });
+      msgIdMap.set(m.id, copied.id);
+    }
+
+    // Copy associated artifacts
+    const hallArts = this.db.listArtifacts(HALL_ID);
+    for (const art of hallArts) {
+      if (art.messageId && msgIdMap.has(art.messageId)) {
+        this.db.insertArtifact({
+          conversationId: topic.id,
+          messageId: msgIdMap.get(art.messageId)!,
+          path: art.path,
+          name: art.name,
+          mime: art.mime,
+          size: art.size,
+          kind: art.kind,
+        });
+      }
+    }
+
+    // Copy hall conversation-scoped memories
+    for (const mem of this.db.listMemories(HALL_ID)) {
+      if (mem.scope === "conversation") {
+        this.db.insertMemory({ scope: "conversation", conversationId: topic.id, content: mem.content });
+      }
+    }
+
+    const lastMsg = slice[slice.length - 1];
+    this.db.insertHallArchive(lastMsg.id, topic.id, topic.title);
+
+    const sysDivider = this.db.insertMessage({
+      conversationId: HALL_ID,
+      role: "system",
+      content: `已将以上 ${slice.length} 条消息抽离至独立话题「${topic.title}」`,
+    });
+    this.events.publish({ type: "message.upsert", message: sysDivider });
+    this.events.publish({ type: "conversation.upsert", conversation: topic });
+    return topic;
+  }
+
+  branchFromConversation(sourceConversationId: string, anchorMessageId?: string, title?: string): Conversation {
+    const source = this.db.getConversation(sourceConversationId);
+    if (!source) throw new Error("源话题不存在");
+
+    const sourceMsgs = this.db.listMessages(source.id).filter((m) => m.role !== "system");
+    let relevant = sourceMsgs;
+    if (anchorMessageId) {
+      const idx = sourceMsgs.findIndex((m) => m.id === anchorMessageId);
+      if (idx >= 0) relevant = sourceMsgs.slice(0, idx + 1);
+    }
+
+    const tailSnippet = relevant
+      .slice(-4)
+      .map((m) => {
+        const who = m.role === "user" ? "用户" : m.agentId ? this.agentDisplayName(m.agentId) : "AI";
+        return `${who}：${m.content.replace(/\s+/g, " ").slice(0, 90)}`;
+      })
+      .join("\n");
+
+    const branchSummary = `继承自「${source.title}」的记忆与前情：\n${tailSnippet || "（原话题暂无消息）"}`;
+    const branchTitle = title?.trim() || `${source.title} · 新枝`;
+
+    const branch = this.db.createConversation({
+      title: branchTitle,
+      workDir: source.workDir,
+      activeAgents: source.activeAgents,
+      parentConversationId: source.id,
+      branchSummary,
+    });
+
+    // Inherit conversation-scoped memories from source
+    for (const mem of this.db.listMemories(source.id)) {
+      if (mem.scope === "conversation") {
+        this.db.insertMemory({ scope: "conversation", conversationId: branch.id, content: mem.content });
+      }
+    }
+
+    this.events.publish({ type: "conversation.upsert", conversation: branch });
+    return branch;
+  }
+}

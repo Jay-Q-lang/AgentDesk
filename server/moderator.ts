@@ -1,0 +1,288 @@
+import { ChatEngine } from "./chatEngine.ts";
+import { HubDb } from "./db.ts";
+import { EventBus } from "./events.ts";
+import { PowerGate } from "./powerGate.ts";
+import type { AgentId, ModeratorConfig, ModeratorStatus } from "./types.ts";
+
+export interface ModeratorDecision {
+  next: "continue" | "conclude";
+  speakers: AgentId[];
+  focus?: string;
+}
+
+const DECISION_BLOCK_RE = /```moderator-json\s*([\s\S]*?)```/i;
+
+export function parseModeratorDecision(raw: string): { displayText: string; decision: ModeratorDecision | null } {
+  const match = DECISION_BLOCK_RE.exec(raw);
+  if (!match) {
+    return { displayText: raw.trim(), decision: null };
+  }
+  const displayText = raw.replace(DECISION_BLOCK_RE, "").trim();
+  try {
+    const parsed = JSON.parse(match[1].trim()) as {
+      next?: unknown;
+      speakers?: unknown;
+      focus?: unknown;
+    };
+    const next = parsed.next === "conclude" ? "conclude" : "continue";
+    const speakers = Array.isArray(parsed.speakers)
+      ? parsed.speakers.filter((s): s is AgentId => typeof s === "string" && s.length > 0)
+      : [];
+    const focus = typeof parsed.focus === "string" ? parsed.focus.trim() : undefined;
+    return { displayText, decision: { next, speakers, focus } };
+  } catch {
+    return { displayText, decision: null };
+  }
+}
+
+interface ModeratorSession {
+  conversationId: string;
+  config: ModeratorConfig;
+  running: boolean;
+  round: number;
+  currentSpeaker: AgentId | null;
+  generation: number;
+  pendingInterjectText: string | null;
+  forceRedirected: boolean;
+  stopped: boolean;
+}
+
+export interface ModeratorEngineDeps {
+  db: HubDb;
+  powerGate: PowerGate;
+  events: EventBus;
+  chatEngine: ChatEngine;
+}
+
+export class ModeratorEngine {
+  private readonly db: HubDb;
+  private readonly powerGate: PowerGate;
+  private readonly events: EventBus;
+  private readonly chatEngine: ChatEngine;
+  private readonly sessions = new Map<string, ModeratorSession>();
+
+  constructor(deps: ModeratorEngineDeps) {
+    this.db = deps.db;
+    this.powerGate = deps.powerGate;
+    this.events = deps.events;
+    this.chatEngine = deps.chatEngine;
+  }
+
+  getStatus(conversationId: string): ModeratorStatus {
+    const s = this.sessions.get(conversationId);
+    if (!s) {
+      return { conversationId, running: false, round: 0, maxRounds: 5 };
+    }
+    return {
+      conversationId,
+      running: s.running,
+      round: s.round,
+      maxRounds: s.config.maxRounds,
+      facilitator: s.config.facilitator,
+      currentSpeaker: s.currentSpeaker,
+      pendingInterject: Boolean(s.pendingInterjectText),
+    };
+  }
+
+  private emitStatus(s: ModeratorSession): void {
+    this.events.publish({ type: "moderator.status", status: this.getStatus(s.conversationId) });
+  }
+
+  stop(conversationId: string): void {
+    const s = this.sessions.get(conversationId);
+    if (!s) return;
+    s.stopped = true;
+    s.running = false;
+    s.generation += 1;
+    s.currentSpeaker = null;
+    this.chatEngine.abortConversation(conversationId);
+    this.emitStatus(s);
+  }
+
+  interject(conversationId: string, text: string, mode: "gentle" | "force"): void {
+    const s = this.sessions.get(conversationId);
+    const cleaned = text.trim();
+    if (!cleaned) throw new Error("插话内容不能为空");
+
+    const userMsg = this.db.insertMessage({
+      conversationId,
+      role: "user",
+      content: cleaned,
+      isInterject: true,
+      sourceChannel: "web",
+    });
+    this.events.publish({ type: "message.upsert", message: userMsg });
+
+    if (!s || !s.running) return;
+    s.pendingInterjectText = cleaned;
+    if (mode === "force") {
+      s.forceRedirected = true;
+      s.generation += 1;
+      this.chatEngine.abortConversation(conversationId);
+    }
+    this.emitStatus(s);
+  }
+
+  async start(conversationId: string, config: ModeratorConfig, seedTopic?: string): Promise<void> {
+    const conv = this.db.getConversation(conversationId);
+    if (!conv) throw new Error("会话不存在");
+
+    const online = this.powerGate.onlineAgentIds();
+    this.powerGate.assertCallable(config.facilitator);
+    const participants = config.participants.filter((id) => online.includes(id));
+    if (participants.length === 0) {
+      throw new Error("请至少选择一位当前在线的 AI 参与讨论");
+    }
+
+    const maxRounds = Math.max(1, Math.min(12, Math.round(config.maxRounds || 5)));
+    const normalized: ModeratorConfig = {
+      enabled: true,
+      facilitator: config.facilitator,
+      participants,
+      maxRounds,
+      allowWrite: Boolean(config.allowWrite),
+      goal: config.goal?.trim() || "围绕用户最新话题充分讨论、互相质疑与补充，达成清晰可执行的结论后收尾。",
+    };
+
+    // Stop any previous loop on this conversation cleanly
+    if (this.sessions.get(conversationId)?.running) {
+      this.stop(conversationId);
+    }
+
+    this.db.updateConversation(conversationId, { moderatorConfig: normalized });
+
+    if (seedTopic?.trim()) {
+      const seedMsg = this.db.insertMessage({
+        conversationId,
+        role: "user",
+        content: seedTopic.trim(),
+        sourceChannel: "web",
+      });
+      this.events.publish({ type: "message.upsert", message: seedMsg });
+    }
+
+    const session: ModeratorSession = {
+      conversationId,
+      config: normalized,
+      running: true,
+      round: 0,
+      currentSpeaker: null,
+      generation: 1,
+      pendingInterjectText: null,
+      forceRedirected: false,
+      stopped: false,
+    };
+    this.sessions.set(conversationId, session);
+    this.emitStatus(session);
+
+    const capability = normalized.allowWrite ? "work_chat" : "chat_only";
+    const nonFacilitators = normalized.participants.filter((id) => id !== normalized.facilitator);
+    const fallbackSpeakers = nonFacilitators.length > 0 ? nonFacilitators : [normalized.facilitator];
+
+    try {
+      for (let round = 1; round <= normalized.maxRounds; round++) {
+        if (session.stopped) break;
+        session.round = round;
+        const roundGen = session.generation;
+        const isLastRound = round === normalized.maxRounds;
+
+        const interjectNote = session.pendingInterjectText
+          ? `\n【最高优先级：用户刚刚插话】${session.pendingInterjectText}\n请立即围绕用户插话的新方向调整讨论！`
+          : "";
+        session.pendingInterjectText = null;
+        session.forceRedirected = false;
+
+        // 1. Facilitator speaks & decides next speakers or concludes
+        session.currentSpeaker = normalized.facilitator;
+        this.emitStatus(session);
+
+        const latestConv = this.db.getConversation(conversationId)!;
+        const facilitatorInstruction = [
+          `你现在是本群的「主理人」（第 ${round}/${normalized.maxRounds} 轮）。讨论目标：${normalized.goal}`,
+          `可选发言成员 ID：${normalized.participants.join(", ")}。`,
+          interjectNote,
+          isLastRound
+            ? "这是最后一轮，请直接给出最终总结与可执行结论，并在回复最末尾附上控制块。"
+            : "请先用简洁自然语言做本轮主持/点评，如果觉得还需讨论请点名下一轮发言者，如果已经达成共识请直接给出最终结论。",
+          '必须在回复最末尾附上如下格式的控制块（不要解释这个块）：\n```moderator-json\n{"next":"continue"或"conclude","speakers":["member_id"],"focus":"本轮聚焦点"}\n```',
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        const facPrompt = this.chatEngine.buildContextPrompt(latestConv, normalized.facilitator, capability, {
+          extraInstruction: facilitatorInstruction,
+        });
+
+        let rawFacilitatorOutput = "";
+        const facMsg = await this.chatEngine.executeAgentTurn({
+          conversationId,
+          agentId: normalized.facilitator,
+          prompt: facPrompt,
+          capabilityOverride: capability,
+          moderatorMeta: { round, part: round === 1 ? "open" : isLastRound ? "conclude" : "facilitate" },
+          displayTransform: (raw) => {
+            rawFacilitatorOutput = raw;
+            return parseModeratorDecision(raw).displayText;
+          },
+        });
+
+        if (session.stopped) break;
+        // If user force-interjected while facilitator was speaking, loop immediately with new direction
+        if (session.forceRedirected || session.generation !== roundGen) {
+          continue;
+        }
+
+        const parsed = parseModeratorDecision(rawFacilitatorOutput || facMsg.content);
+        const shouldConclude = isLastRound || parsed.decision?.next === "conclude";
+
+        if (shouldConclude) {
+          const concludedMsg = this.db.updateMessage(facMsg.id, {
+            moderatorMeta: { round, part: "conclude", focus: parsed.decision?.focus },
+          });
+          if (concludedMsg) this.events.publish({ type: "message.upsert", message: concludedMsg });
+          break;
+        }
+
+        // 2. Pick speakers (fallback cleanly if decision JSON missing or empty)
+        const requestedSpeakers = (parsed.decision?.speakers ?? []).filter((id) =>
+          normalized.participants.includes(id)
+        );
+        const speakers = requestedSpeakers.length > 0 ? requestedSpeakers : fallbackSpeakers;
+
+        for (const speakerId of speakers) {
+          if (session.stopped) break;
+          if (session.forceRedirected || session.generation !== roundGen) break;
+          // Gentle interject waiting: finish current round step early and hand back to facilitator
+          if (session.pendingInterjectText) break;
+
+          session.currentSpeaker = speakerId;
+          this.emitStatus(session);
+
+          const speakerConv = this.db.getConversation(conversationId)!;
+          const focusLine = parsed.decision?.focus ? `主理人要求本轮聚焦：${parsed.decision.focus}。` : "";
+          const speakerPrompt = this.chatEngine.buildContextPrompt(speakerConv, speakerId, capability, {
+            extraInstruction: `当前是自主讨论第 ${round}/${normalized.maxRounds} 轮。${focusLine}请直接回应前序成员和主理人的观点，给出你的独立判断或补充。`,
+          });
+
+          const speakerGen = session.generation;
+          await this.chatEngine.executeAgentTurn({
+            conversationId,
+            agentId: speakerId,
+            prompt: speakerPrompt,
+            capabilityOverride: capability,
+            moderatorMeta: { round, part: "speak", focus: parsed.decision?.focus },
+          });
+
+          // If force interject fired during this speaker, ignore rest of round without double-advancing
+          if (session.stopped || session.generation !== speakerGen || session.forceRedirected) {
+            break;
+          }
+        }
+      }
+    } finally {
+      session.running = false;
+      session.currentSpeaker = null;
+      this.emitStatus(session);
+    }
+  }
+}
