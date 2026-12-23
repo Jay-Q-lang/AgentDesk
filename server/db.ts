@@ -1,0 +1,589 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_WORK_DIR } from "./config.ts";
+import type {
+  AgentCapability,
+  AgentId,
+  Artifact,
+  ArtifactKind,
+  Conversation,
+  HallArchive,
+  Memory,
+  Message,
+  MessageRole,
+  MessageStatus,
+  MessageStep,
+  MessageUsage,
+  ModeratorConfig,
+  ModeratorMessageMeta,
+  SourceChannel,
+  TaskRun,
+} from "./types.ts";
+
+export const HALL_ID = "hall";
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function parseJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface CreateConversationInput {
+  id?: string;
+  title: string;
+  workDir?: string;
+  isPinned?: boolean;
+  activeAgents?: AgentId[];
+  parentConversationId?: string | null;
+  branchSummary?: string | null;
+  moderatorConfig?: ModeratorConfig | null;
+}
+
+export interface InsertMessageInput {
+  id?: string;
+  conversationId: string;
+  role: MessageRole;
+  agentId?: AgentId | null;
+  model?: string | null;
+  effort?: string | null;
+  capability?: AgentCapability | null;
+  status?: MessageStatus;
+  content: string;
+  thinking?: string | null;
+  quoteMessageId?: string | null;
+  isInterject?: boolean;
+  usage?: MessageUsage | null;
+  steps?: MessageStep[];
+  errorText?: string | null;
+  durationMs?: number | null;
+  moderatorMeta?: ModeratorMessageMeta | null;
+  sourceChannel?: SourceChannel;
+  createdAt?: string;
+}
+
+export interface InsertArtifactInput {
+  id?: string;
+  conversationId: string;
+  messageId?: string | null;
+  path: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: ArtifactKind;
+}
+
+export interface InsertMemoryInput {
+  id?: string;
+  scope: "global" | "conversation";
+  conversationId?: string | null;
+  content: string;
+}
+
+export interface InsertTaskInput {
+  id?: string;
+  conversationId: string;
+  messageId?: string | null;
+  agentId: AgentId;
+  title: string;
+  status: TaskRun["status"];
+  logPath?: string | null;
+}
+
+export class HubDb {
+  private db: DatabaseSync;
+
+  constructor(dbPath: string, defaultWorkDir: string = DEFAULT_WORK_DIR) {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.migrate();
+    this.seedHall(defaultWorkDir);
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        is_hall INTEGER NOT NULL DEFAULT 0,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        work_dir TEXT NOT NULL,
+        active_agents_json TEXT NOT NULL DEFAULT '["doubao","workbuddy"]',
+        parent_conversation_id TEXT,
+        branch_summary TEXT,
+        moderator_config_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        agent_id TEXT,
+        model TEXT,
+        effort TEXT,
+        capability TEXT,
+        status TEXT NOT NULL DEFAULT 'done',
+        content TEXT NOT NULL DEFAULT '',
+        thinking TEXT,
+        quote_message_id TEXT,
+        is_interject INTEGER NOT NULL DEFAULT 0,
+        usage_json TEXT,
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        error_text TEXT,
+        duration_ms INTEGER,
+        moderator_meta_json TEXT,
+        source_channel TEXT NOT NULL DEFAULT 'web',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        message_id TEXT,
+        path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'output',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        conversation_id TEXT,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        message_id TEXT,
+        agent_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        log_path TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tasks_conv ON tasks(conversation_id, started_at);
+
+      CREATE TABLE IF NOT EXISTS hall_archives (
+        id TEXT PRIMARY KEY,
+        boundary_message_id TEXT NOT NULL,
+        target_conversation_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  private seedHall(defaultWorkDir: string): void {
+    const existing = this.db.prepare("SELECT id FROM conversations WHERE id = ?").get(HALL_ID);
+    if (!existing) {
+      const ts = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO conversations (id, title, is_hall, is_pinned, work_dir, active_agents_json, created_at, updated_at)
+           VALUES (?, ?, 1, 1, ?, '["doubao","workbuddy"]', ?, ?)`
+        )
+        .run(HALL_ID, "日常协作大厅", defaultWorkDir, ts, ts);
+    }
+  }
+
+  checkpoint(): void {
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      /* ignore */
+    }
+  }
+
+  close(): void {
+    this.checkpoint();
+    this.db.close();
+  }
+
+  private mapConversation(row: Record<string, unknown>): Conversation {
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      isHall: Boolean(row.is_hall),
+      isPinned: Boolean(row.is_pinned),
+      workDir: String(row.work_dir),
+      activeAgents: parseJson<AgentId[]>(row.active_agents_json, ["doubao", "workbuddy"]),
+      parentConversationId: row.parent_conversation_id ? String(row.parent_conversation_id) : null,
+      branchSummary: row.branch_summary ? String(row.branch_summary) : null,
+      moderatorConfig: parseJson<ModeratorConfig | null>(row.moderator_config_json, null),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      artifactCount: typeof row.artifact_count === "number" ? row.artifact_count : undefined,
+      lastMessagePreview: typeof row.last_preview === "string" ? row.last_preview : undefined,
+    };
+  }
+
+  listConversations(): Conversation[] {
+    const rows = this.db
+      .prepare(
+        `SELECT c.*,
+                (SELECT COUNT(*) FROM artifacts a WHERE a.conversation_id = c.id AND a.kind = 'output') AS artifact_count,
+                (SELECT substr(m.content, 1, 80) FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_preview
+         FROM conversations c
+         ORDER BY c.is_hall DESC, c.is_pinned DESC, c.updated_at DESC`
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapConversation(r));
+  }
+
+  getConversation(id: string): Conversation | null {
+    const row = this.db
+      .prepare(
+        `SELECT c.*,
+                (SELECT COUNT(*) FROM artifacts a WHERE a.conversation_id = c.id AND a.kind = 'output') AS artifact_count
+         FROM conversations c WHERE c.id = ?`
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapConversation(row) : null;
+  }
+
+  createConversation(input: CreateConversationInput): Conversation {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    const title = input.title.trim() || "新话题";
+    const workDir = input.workDir || DEFAULT_WORK_DIR;
+    const isPinned = input.isPinned ? 1 : 0;
+    const activeAgents = JSON.stringify(input.activeAgents ?? ["doubao", "workbuddy"]);
+    const modJson = input.moderatorConfig ? JSON.stringify(input.moderatorConfig) : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO conversations
+         (id, title, is_hall, is_pinned, work_dir, active_agents_json, parent_conversation_id, branch_summary, moderator_config_json, created_at, updated_at)
+         VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        title,
+        isPinned,
+        workDir,
+        activeAgents,
+        input.parentConversationId ?? null,
+        input.branchSummary ?? null,
+        modJson,
+        ts,
+        ts
+      );
+    return this.getConversation(id)!;
+  }
+
+  updateConversation(
+    id: string,
+    patch: Partial<{
+      title: string;
+      isPinned: boolean;
+      workDir: string;
+      activeAgents: AgentId[];
+      moderatorConfig: ModeratorConfig | null;
+      updatedAt: string;
+    }>
+  ): Conversation | null {
+    const existing = this.getConversation(id);
+    if (!existing) return null;
+    const nextTitle = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
+    const nextPinned = existing.isHall ? 1 : patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : existing.isPinned ? 1 : 0;
+    const nextWorkDir = patch.workDir !== undefined ? patch.workDir : existing.workDir;
+    const nextAgents = patch.activeAgents !== undefined ? JSON.stringify(patch.activeAgents) : JSON.stringify(existing.activeAgents);
+    const nextMod = patch.moderatorConfig !== undefined
+      ? patch.moderatorConfig ? JSON.stringify(patch.moderatorConfig) : null
+      : existing.moderatorConfig ? JSON.stringify(existing.moderatorConfig) : null;
+    const nextUpdated = patch.updatedAt ?? nowIso();
+
+    this.db
+      .prepare(
+        `UPDATE conversations
+         SET title = ?, is_pinned = ?, work_dir = ?, active_agents_json = ?, moderator_config_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(nextTitle, nextPinned, nextWorkDir, nextAgents, nextMod, nextUpdated, id);
+    return this.getConversation(id);
+  }
+
+  deleteConversation(id: string): void {
+    if (id === HALL_ID) {
+      throw new Error("日常协作大厅不可删除");
+    }
+    this.db.prepare("DELETE FROM memories WHERE scope = 'conversation' AND conversation_id = ?").run(id);
+    this.db.prepare("DELETE FROM conversations WHERE id = ?").run(id);
+  }
+
+  private mapMessage(row: Record<string, unknown>): Message {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      role: String(row.role) as MessageRole,
+      agentId: row.agent_id ? (String(row.agent_id) as AgentId) : null,
+      model: row.model ? String(row.model) : null,
+      effort: row.effort ? String(row.effort) : null,
+      capability: row.capability ? (String(row.capability) as AgentCapability) : null,
+      status: String(row.status) as MessageStatus,
+      content: String(row.content ?? ""),
+      thinking: row.thinking ? String(row.thinking) : null,
+      quoteMessageId: row.quote_message_id ? String(row.quote_message_id) : null,
+      isInterject: Boolean(row.is_interject),
+      usage: parseJson<MessageUsage | null>(row.usage_json, null),
+      steps: parseJson<MessageStep[]>(row.steps_json, []),
+      errorText: row.error_text ? String(row.error_text) : null,
+      durationMs: typeof row.duration_ms === "number" ? row.duration_ms : null,
+      moderatorMeta: parseJson<ModeratorMessageMeta | null>(row.moderator_meta_json, null),
+      sourceChannel: (row.source_channel ? String(row.source_channel) : "web") as SourceChannel,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listMessages(conversationId: string): Message[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC")
+      .all(conversationId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapMessage(r));
+  }
+
+  getMessage(id: string): Message | null {
+    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapMessage(row) : null;
+  }
+
+  insertMessage(input: InsertMessageInput): Message {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = input.createdAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO messages
+         (id, conversation_id, role, agent_id, model, effort, capability, status, content, thinking, quote_message_id, is_interject, usage_json, steps_json, error_text, duration_ms, moderator_meta_json, source_channel, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.conversationId,
+        input.role,
+        input.agentId ?? null,
+        input.model ?? null,
+        input.effort ?? null,
+        input.capability ?? null,
+        input.status ?? "done",
+        input.content ?? "",
+        input.thinking ?? null,
+        input.quoteMessageId ?? null,
+        input.isInterject ? 1 : 0,
+        input.usage ? JSON.stringify(input.usage) : null,
+        JSON.stringify(input.steps ?? []),
+        input.errorText ?? null,
+        input.durationMs ?? null,
+        input.moderatorMeta ? JSON.stringify(input.moderatorMeta) : null,
+        input.sourceChannel ?? "web",
+        ts
+      );
+    this.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(ts, input.conversationId);
+    return this.getMessage(id)!;
+  }
+
+  updateMessage(
+    id: string,
+    patch: Partial<{
+      model: string | null;
+      status: MessageStatus;
+      content: string;
+      thinking: string | null;
+      usage: MessageUsage | null;
+      steps: MessageStep[];
+      errorText: string | null;
+      durationMs: number | null;
+      moderatorMeta: ModeratorMessageMeta | null;
+    }>
+  ): Message | null {
+    const cur = this.getMessage(id);
+    if (!cur) return null;
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET model = ?, status = ?, content = ?, thinking = ?, usage_json = ?, steps_json = ?, error_text = ?, duration_ms = ?, moderator_meta_json = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.model !== undefined ? patch.model : cur.model ?? null,
+        patch.status ?? cur.status,
+        patch.content !== undefined ? patch.content : cur.content,
+        patch.thinking !== undefined ? patch.thinking : cur.thinking ?? null,
+        patch.usage !== undefined ? (patch.usage ? JSON.stringify(patch.usage) : null) : cur.usage ? JSON.stringify(cur.usage) : null,
+        patch.steps !== undefined ? JSON.stringify(patch.steps) : JSON.stringify(cur.steps),
+        patch.errorText !== undefined ? patch.errorText : cur.errorText ?? null,
+        patch.durationMs !== undefined ? patch.durationMs : cur.durationMs ?? null,
+        patch.moderatorMeta !== undefined ? (patch.moderatorMeta ? JSON.stringify(patch.moderatorMeta) : null) : cur.moderatorMeta ? JSON.stringify(cur.moderatorMeta) : null,
+        id
+      );
+    this.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(nowIso(), cur.conversationId);
+    return this.getMessage(id);
+  }
+
+  private mapArtifact(row: Record<string, unknown>): Artifact {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      messageId: row.message_id ? String(row.message_id) : null,
+      path: String(row.path),
+      name: String(row.name),
+      mime: String(row.mime),
+      size: Number(row.size ?? 0),
+      kind: String(row.kind) as ArtifactKind,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  insertArtifact(input: InsertArtifactInput): Artifact {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO artifacts (id, conversation_id, message_id, path, name, mime, size, kind, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.conversationId, input.messageId ?? null, input.path, input.name, input.mime, input.size, input.kind, ts);
+    return this.getArtifact(id)!;
+  }
+
+  getArtifact(id: string): Artifact | null {
+    const row = this.db.prepare("SELECT * FROM artifacts WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapArtifact(row) : null;
+  }
+
+  listArtifacts(conversationId: string): Artifact[] {
+    const rows = this.db
+      .prepare("SELECT * FROM artifacts WHERE conversation_id = ? ORDER BY created_at DESC")
+      .all(conversationId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapArtifact(r));
+  }
+
+  private mapMemory(row: Record<string, unknown>): Memory {
+    return {
+      id: String(row.id),
+      scope: String(row.scope) as "global" | "conversation",
+      conversationId: row.conversation_id ? String(row.conversation_id) : null,
+      content: String(row.content),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  insertMemory(input: InsertMemoryInput): Memory {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare("INSERT INTO memories (id, scope, conversation_id, content, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(id, input.scope, input.scope === "conversation" ? input.conversationId ?? null : null, input.content.trim(), ts);
+    const row = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as Record<string, unknown>;
+    return this.mapMemory(row);
+  }
+
+  listMemories(conversationId?: string): Memory[] {
+    const rows = conversationId
+      ? (this.db
+          .prepare("SELECT * FROM memories WHERE scope = 'global' OR conversation_id = ? ORDER BY scope ASC, created_at DESC")
+          .all(conversationId) as Record<string, unknown>[])
+      : (this.db.prepare("SELECT * FROM memories WHERE scope = 'global' ORDER BY created_at DESC").all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapMemory(r));
+  }
+
+  deleteMemory(id: string): void {
+    this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+  }
+
+  private mapTask(row: Record<string, unknown>): TaskRun {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      messageId: row.message_id ? String(row.message_id) : null,
+      agentId: String(row.agent_id) as AgentId,
+      title: String(row.title),
+      status: String(row.status) as TaskRun["status"],
+      logPath: row.log_path ? String(row.log_path) : null,
+      startedAt: String(row.started_at),
+      finishedAt: row.finished_at ? String(row.finished_at) : null,
+    };
+  }
+
+  insertTask(input: InsertTaskInput): TaskRun {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO tasks (id, conversation_id, message_id, agent_id, title, status, log_path, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.conversationId, input.messageId ?? null, input.agentId, input.title, input.status, input.logPath ?? null, ts);
+    const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as Record<string, unknown>;
+    return this.mapTask(row);
+  }
+
+  updateTask(id: string, patch: Partial<{ status: TaskRun["status"]; finishedAt: string | null; title: string }>): TaskRun | null {
+    const cur = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!cur) return null;
+    this.db
+      .prepare("UPDATE tasks SET title = ?, status = ?, finished_at = ? WHERE id = ?")
+      .run(
+        patch.title ?? String(cur.title),
+        patch.status ?? String(cur.status),
+        patch.finishedAt !== undefined ? patch.finishedAt : cur.finished_at ? String(cur.finished_at) : null,
+        id
+      );
+    const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as Record<string, unknown>;
+    return this.mapTask(row);
+  }
+
+  listTasks(conversationId: string, limit = 30): TaskRun[] {
+    const rows = this.db
+      .prepare("SELECT * FROM tasks WHERE conversation_id = ? ORDER BY started_at DESC LIMIT ?")
+      .all(conversationId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  insertHallArchive(boundaryMessageId: string, targetConversationId: string, title: string): HallArchive {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        "INSERT INTO hall_archives (id, boundary_message_id, target_conversation_id, title, created_at) VALUES (?, ?, ?, ?, ?)"
+      )
+      .run(id, boundaryMessageId, targetConversationId, title, ts);
+    return { id, boundaryMessageId, targetConversationId, title, createdAt: ts };
+  }
+
+  getLatestHallArchive(): HallArchive | null {
+    const row = this.db
+      .prepare("SELECT * FROM hall_archives ORDER BY created_at DESC LIMIT 1")
+      .get() as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      boundaryMessageId: String(row.boundary_message_id),
+      targetConversationId: String(row.target_conversation_id),
+      title: String(row.title),
+      createdAt: String(row.created_at),
+    };
+  }
+}
