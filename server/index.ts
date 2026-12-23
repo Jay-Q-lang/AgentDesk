@@ -11,8 +11,9 @@ import {
   guessMime,
   listRecentWorkFiles,
   saveConversationUpload,
+  validateWorkDir,
 } from "./artifacts.ts";
-import { AuthManager, isDirectLoopback, isHttpsRequest } from "./auth.ts";
+import { AuthManager, checkCsrf, clientRateKey, isDirectLoopback, isHttpsRequest } from "./auth.ts";
 import { ChatEngine } from "./chatEngine.ts";
 import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
 import { HubDb } from "./db.ts";
@@ -71,24 +72,36 @@ function isAgentId(v: string): v is AgentId {
   return (ALL_AGENT_IDS as readonly string[]).includes(v);
 }
 
+const EXECUTABLE_EXTS = new Set([".ps1", ".cmd", ".bat", ".exe", ".com", ".vbs", ".js", ".mjs", ".cjs", ".lnk", ".msi", ".scr"]);
+const SANDBOX_INLINE_EXTS = new Set([".html", ".htm", ".svg", ".xml", ".xhtml"]);
+
 function serveStatic(webDistDir: string, reqPath: string, res: ServerResponse): void {
   if (!fs.existsSync(webDistDir)) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("前端尚未构建，请运行 npm run build");
     return;
   }
-  const cleanPath = reqPath === "/" ? "/index.html" : reqPath.split("?")[0];
-  let target = path.resolve(webDistDir, `.${cleanPath}`);
+  let cleanPath: string;
+  try {
+    cleanPath = decodeURIComponent(reqPath === "/" ? "/index.html" : reqPath.split("?")[0]);
+  } catch {
+    res.writeHead(400);
+    res.end("Bad Request");
+    return;
+  }
   const rootResolved = path.resolve(webDistDir);
-  if (!target.toLowerCase().startsWith(rootResolved.toLowerCase())) {
+  let target = path.resolve(rootResolved, `.${cleanPath}`);
+  try {
+    target = assertPathWithin(target, [rootResolved]);
+  } catch {
     res.writeHead(403);
     res.end("Forbidden");
     return;
   }
-  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
     target = path.join(rootResolved, "index.html");
   }
-  if (!fs.existsSync(target)) {
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
     res.writeHead(404);
     res.end("Not Found");
     return;
@@ -97,9 +110,15 @@ function serveStatic(webDistDir: string, reqPath: string, res: ServerResponse): 
   const isAsset = cleanPath.startsWith("/assets/");
   res.writeHead(200, {
     "Content-Type": mime,
+    "X-Content-Type-Options": "nosniff",
     "Cache-Control": isAsset ? "public, max-age=31536000, immutable" : "no-cache",
   });
-  fs.createReadStream(target).pipe(res);
+  const stream = fs.createReadStream(target);
+  stream.on("error", () => {
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  });
+  stream.pipe(res);
 }
 
 export function createHubServer(options: HubServerOptions = {}) {
@@ -110,6 +129,7 @@ export function createHubServer(options: HubServerOptions = {}) {
   const adapterResolver = options.adapterResolver ?? getAdapter;
 
   fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(defaultWorkDir, { recursive: true });
   const configPath = path.join(dataDir, "config.json");
   const dbPath = path.join(dataDir, "hub.sqlite3");
   const uploadsDir = path.join(dataDir, "uploads");
@@ -117,8 +137,21 @@ export function createHubServer(options: HubServerOptions = {}) {
   fs.mkdirSync(uploadsDir, { recursive: true });
   fs.mkdirSync(runsDir, { recursive: true });
 
+  const internalForbiddenRoots = [
+    dataDir,
+    "D:\\work\\openclaw-hub\\backup",
+    "D:\\work\\openclaw-hub\\logs",
+    "D:\\work\\openclaw-hub\\state",
+  ];
+
   // Zero-network, zero-CLI-spawn boot!
   const initialConfig = loadConfig(configPath);
+  if (options.defaultWorkDir) {
+    initialConfig.defaultWorkDir = defaultWorkDir;
+    if (!initialConfig.workDirWhitelist.includes(defaultWorkDir)) {
+      initialConfig.workDirWhitelist.push(defaultWorkDir);
+    }
+  }
   const powerGate = new PowerGate(configPath, initialConfig);
   const db = new HubDb(dbPath, defaultWorkDir);
   const events = new EventBus();
@@ -135,16 +168,24 @@ export function createHubServer(options: HubServerOptions = {}) {
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
-    const url = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
-    const pathname = url.pathname;
 
     try {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
+      const pathname = url.pathname;
+
       if (!pathname.startsWith("/api/")) {
         if (method !== "GET" && method !== "HEAD") {
           sendJson(res, 405, { error: "Method Not Allowed" });
           return;
         }
         serveStatic(webDistDir, pathname, res);
+        return;
+      }
+
+      // CSRF protection on all state-changing API requests (even on direct loopback)
+      const csrfErr = checkCsrf(req, method);
+      if (csrfErr) {
+        sendJson(res, 403, { error: csrfErr, code: "CSRF_REJECTED" });
         return;
       }
 
@@ -157,12 +198,20 @@ export function createHubServer(options: HubServerOptions = {}) {
       }
       if (pathname === "/api/auth/login" && method === "POST") {
         const body = await readJson<{ pin?: string }>(req);
-        const cookie = auth.loginWithPin(String(body.pin ?? ""), isHttpsRequest(req));
-        if (!cookie) {
-          sendJson(res, 401, { error: "访问口令错误" });
+        const loginRes = await auth.loginWithPinAsync(
+          String(body.pin ?? ""),
+          isHttpsRequest(req),
+          clientRateKey(req)
+        );
+        if (!loginRes.ok) {
+          sendJson(
+            res,
+            loginRes.rateLimited ? 429 : 401,
+            { error: loginRes.rateLimited ? "口令尝试过于频繁，请 1 分钟后再试" : "访问口令错误" }
+          );
           return;
         }
-        sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
+        sendJson(res, 200, { ok: true }, { "Set-Cookie": loginRes.cookie });
         return;
       }
       if (pathname === "/api/auth/logout" && method === "POST") {
@@ -235,7 +284,12 @@ export function createHubServer(options: HubServerOptions = {}) {
             sendJson(res, 403, { error: "修改默认工作目录仅允许本机操作" });
             return;
           }
-          next.defaultWorkDir = body.defaultWorkDir.trim();
+          try {
+            next.defaultWorkDir = validateWorkDir(body.defaultWorkDir.trim(), next.workDirWhitelist, internalForbiddenRoots);
+          } catch (e) {
+            sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不合法" });
+            return;
+          }
         }
         if (Array.isArray(body.safeSkillDirs)) {
           if (!isDirectLoopback(req)) {
@@ -325,9 +379,23 @@ export function createHubServer(options: HubServerOptions = {}) {
       }
       if (pathname === "/api/conversations" && method === "POST") {
         const body = await readJson<{ title?: string; workDir?: string; isPinned?: boolean }>(req);
+        const cfg = powerGate.getConfig();
+        let chosenWorkDir = cfg.defaultWorkDir;
+        if (body.workDir?.trim()) {
+          if (!isDirectLoopback(req)) {
+            sendJson(res, 403, { error: "指定自定义工作目录仅允许本机操作" });
+            return;
+          }
+          try {
+            chosenWorkDir = validateWorkDir(body.workDir.trim(), cfg.workDirWhitelist, internalForbiddenRoots);
+          } catch (e) {
+            sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在白名单或被禁止" });
+            return;
+          }
+        }
         const conv = db.createConversation({
           title: body.title?.trim() || "新话题",
-          workDir: body.workDir?.trim() || powerGate.getConfig().defaultWorkDir,
+          workDir: chosenWorkDir,
           isPinned: Boolean(body.isPinned),
         });
         events.publish({ type: "conversation.upsert", conversation: conv });
@@ -361,6 +429,19 @@ export function createHubServer(options: HubServerOptions = {}) {
             workDir?: string;
             activeAgents?: AgentId[];
           }>(req);
+          if (body.workDir !== undefined) {
+            if (!isDirectLoopback(req)) {
+              sendJson(res, 403, { error: "修改工作目录仅允许本机操作" });
+              return;
+            }
+            const cfg = powerGate.getConfig();
+            try {
+              body.workDir = validateWorkDir(body.workDir.trim(), cfg.workDirWhitelist, internalForbiddenRoots);
+            } catch (e) {
+              sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在白名单或被禁止" });
+              return;
+            }
+          }
           const updated = db.updateConversation(id, body);
           if (!updated) {
             sendJson(res, 404, { error: "会话不存在" });
@@ -529,7 +610,17 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         const body = await readJson<{ path?: string }>(req);
-        const safePath = assertPathWithin(String(body.path ?? ""), [conv.workDir]);
+        let safePath: string;
+        try {
+          safePath = assertPathWithin(String(body.path ?? ""), [conv.workDir], internalForbiddenRoots);
+        } catch (e) {
+          sendJson(res, 403, { error: e instanceof Error ? e.message : "禁止访问该路径" });
+          return;
+        }
+        if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
+          sendJson(res, 400, { error: "只能预览普通文件，不能预览文件夹" });
+          return;
+        }
         const st = fs.statSync(safePath);
         const existing = db.listArtifacts(convId).find((a) => a.path.toLowerCase() === safePath.toLowerCase());
         const artifact =
@@ -542,6 +633,9 @@ export function createHubServer(options: HubServerOptions = {}) {
             size: st.size,
             kind: "output",
           });
+        if (!existing) {
+          events.publish({ type: "artifact.created", artifact });
+        }
         sendJson(res, 200, { artifact });
         return;
       }
@@ -560,25 +654,40 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 404, { error: "关联会话不存在" });
           return;
         }
-        const allowedRoots = [conv.workDir, path.join(uploadsDir, conv.id)];
+        const convUploadDir = path.join(uploadsDir, conv.id);
+        const allowedRoots = art.kind === "upload" ? [convUploadDir] : [conv.workDir, convUploadDir];
+        const forbiddenForThis = art.kind === "upload" ? internalForbiddenRoots.filter((r) => r !== dataDir) : internalForbiddenRoots;
         let safePath: string;
         try {
-          safePath = assertPathWithin(art.path, allowedRoots);
+          safePath = assertPathWithin(art.path, allowedRoots, forbiddenForThis);
         } catch {
           sendJson(res, 403, { error: "禁止访问工作目录之外的路径" });
           return;
         }
-        if (!fs.existsSync(safePath)) {
-          sendJson(res, 404, { error: "磁盘文件已不存在" });
+        if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
+          sendJson(res, 404, { error: "磁盘文件不存在" });
           return;
         }
         const download = url.searchParams.get("download") === "1";
+        const ext = path.extname(art.name).toLowerCase();
+        const extraSecurityHeaders: Record<string, string> = {
+          "X-Content-Type-Options": "nosniff",
+        };
+        if (SANDBOX_INLINE_EXTS.has(ext)) {
+          extraSecurityHeaders["Content-Security-Policy"] = "sandbox; default-src 'none'";
+        }
         res.writeHead(200, {
           "Content-Type": art.mime || guessMime(safePath),
           "Content-Disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(art.name)}`,
           "Cache-Control": "no-store",
+          ...extraSecurityHeaders,
         });
-        fs.createReadStream(safePath).pipe(res);
+        const stream = fs.createReadStream(safePath);
+        stream.on("error", () => {
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        });
+        stream.pipe(res);
         return;
       }
 
@@ -599,8 +708,15 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 404, { error: "会话不存在" });
           return;
         }
-        const safePath = assertPathWithin(art.path, [conv.workDir, path.join(uploadsDir, conv.id)]);
-        spawn("explorer.exe", [safePath], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        const convUploadDir = path.join(uploadsDir, conv.id);
+        const safePath = assertPathWithin(
+          art.path,
+          [conv.workDir, convUploadDir],
+          art.kind === "upload" ? internalForbiddenRoots.filter((r) => r !== dataDir) : internalForbiddenRoots
+        );
+        const ext = path.extname(safePath).toLowerCase();
+        const explorerArgs = EXECUTABLE_EXTS.has(ext) ? [`/select,${safePath}`] : [safePath];
+        spawn("explorer.exe", explorerArgs, { detached: true, stdio: "ignore", windowsHide: true }).unref();
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -670,6 +786,7 @@ export function createHubServer(options: HubServerOptions = {}) {
 
   const close = async () => {
     events.close();
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
   };
@@ -690,7 +807,7 @@ if (isMain) {
     console.log(`  本机访问: ${net.localUrl}`);
     if (net.tailscaleUrls.length) console.log(`  Tailscale: ${net.tailscaleUrls.join(", ")}`);
     if (net.lanUrls.length) console.log(`  局域网:    ${net.lanUrls.join(", ")}`);
-    console.log(`  远程访问口令 (PIN): ${hub.powerGate.getConfig().accessPin}`);
+    console.log("  远程访问口令 (PIN): 请在本机打开设置页「手机 / Tailscale 联动」查看");
   });
 
   const shutdown = () => {

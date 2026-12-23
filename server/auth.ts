@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { verifyPin } from "./config.ts";
+import { verifyPin, verifyPinAsync } from "./config.ts";
 import type { HubConfig } from "./types.ts";
 
 export const SESSION_COOKIE_NAME = "openclaw_hub_session";
@@ -16,14 +16,17 @@ const PROXY_HEADERS = [
   "x-forwarded-for",
   "x-forwarded-host",
   "x-forwarded-proto",
+  "x-real-ip",
+  "via",
   "forwarded",
   "tailscale-user-login",
   "tailscale-user-name",
+  "tailscale-funnel-request",
 ];
 
 function firstHeader(headers: Record<string, string | string[] | undefined>, key: string): string {
   const val = headers[key] ?? headers[key.toLowerCase()];
-  if (Array.isArray(val)) return val[0] ?? "";
+  if (Array.isArray(val)) return val.join(",");
   return typeof val === "string" ? val : "";
 }
 
@@ -62,6 +65,41 @@ export function isHttpsRequest(req: AuthRequestLike): boolean {
   return proto === "https";
 }
 
+/**
+ * Blocks cross-site state-changing requests (CSRF) even on direct loopback.
+ */
+export function checkCsrf(req: AuthRequestLike, method: string): string | null {
+  const upper = method.toUpperCase();
+  if (upper === "GET" || upper === "HEAD" || upper === "OPTIONS") return null;
+
+  const fetchSite = firstHeader(req.headers, "sec-fetch-site").trim().toLowerCase();
+  if (fetchSite === "cross-site") {
+    return "拒绝跨站写请求 (CSRF)";
+  }
+  const host = firstHeader(req.headers, "host").trim().toLowerCase();
+  const origin = firstHeader(req.headers, "origin").trim();
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (!host || originHost !== host) {
+        return "请求来源与当前服务不匹配 (CSRF)";
+      }
+    } catch {
+      return "无效的 Origin 请求头";
+    }
+  }
+  const ct = firstHeader(req.headers, "content-type").trim().toLowerCase();
+  if (ct && !ct.includes("application/json")) {
+    return "仅接受 application/json 写请求";
+  }
+  return null;
+}
+
+export function clientRateKey(req: AuthRequestLike): string {
+  const fwd = firstHeader(req.headers, "x-forwarded-for").split(",")[0]?.trim();
+  return fwd || req.socket?.remoteAddress || "unknown";
+}
+
 function parseCookies(cookieHeader: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const part of cookieHeader.split(";")) {
@@ -76,6 +114,7 @@ function parseCookies(cookieHeader: string): Record<string, string> {
 
 export class AuthManager {
   private readonly getConfig: () => HubConfig;
+  private readonly failTracker = new Map<string, number[]>();
 
   constructor(getConfig: () => HubConfig) {
     this.getConfig = getConfig;
@@ -107,6 +146,28 @@ export class AuthManager {
   loginWithPin(pin: string, isHttps: boolean): string | null {
     if (!verifyPin(this.getConfig(), pin)) return null;
     return this.createSessionCookie(isHttps);
+  }
+
+  async loginWithPinAsync(
+    pin: string,
+    isHttps: boolean,
+    rateKey: string
+  ): Promise<{ ok: true; cookie: string } | { ok: false; rateLimited: boolean }> {
+    const now = Date.now();
+    const windowMs = 60_000;
+    const recent = (this.failTracker.get(rateKey) ?? []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= 5) {
+      this.failTracker.set(rateKey, recent);
+      return { ok: false, rateLimited: true };
+    }
+    const valid = await verifyPinAsync(this.getConfig(), pin);
+    if (!valid) {
+      recent.push(now);
+      this.failTracker.set(rateKey, recent);
+      return { ok: false, rateLimited: false };
+    }
+    this.failTracker.delete(rateKey);
+    return { ok: true, cookie: this.createSessionCookie(isHttps) };
   }
 
   private verifyToken(token: string | undefined): boolean {

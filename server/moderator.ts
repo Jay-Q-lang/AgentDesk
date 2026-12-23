@@ -11,11 +11,12 @@ export interface ModeratorDecision {
 }
 
 const DECISION_BLOCK_RE = /```moderator-json\s*([\s\S]*?)```/i;
+const UNCLOSED_DECISION_RE = /```moderator-json[\s\S]*$/i;
 
 export function parseModeratorDecision(raw: string): { displayText: string; decision: ModeratorDecision | null } {
   const match = DECISION_BLOCK_RE.exec(raw);
   if (!match) {
-    return { displayText: raw.trim(), decision: null };
+    return { displayText: raw.replace(UNCLOSED_DECISION_RE, "").trim(), decision: null };
   }
   const displayText = raw.replace(DECISION_BLOCK_RE, "").trim();
   try {
@@ -179,12 +180,15 @@ export class ModeratorEngine {
     const nonFacilitators = normalized.participants.filter((id) => id !== normalized.facilitator);
     const fallbackSpeakers = nonFacilitators.length > 0 ? nonFacilitators : [normalized.facilitator];
 
+    let effectiveMaxRounds = normalized.maxRounds;
+    let bonusGranted = false;
+
     try {
-      for (let round = 1; round <= normalized.maxRounds; round++) {
+      for (let round = 1; round <= effectiveMaxRounds; round++) {
         if (session.stopped) break;
         session.round = round;
         const roundGen = session.generation;
-        const isLastRound = round === normalized.maxRounds;
+        const isLastRound = round === effectiveMaxRounds;
 
         const interjectNote = session.pendingInterjectText
           ? `\n【最高优先级：用户刚刚插话】${session.pendingInterjectText}\n请立即围绕用户插话的新方向调整讨论！`
@@ -198,7 +202,7 @@ export class ModeratorEngine {
 
         const latestConv = this.db.getConversation(conversationId)!;
         const facilitatorInstruction = [
-          `你现在是本群的「主理人」（第 ${round}/${normalized.maxRounds} 轮）。讨论目标：${normalized.goal}`,
+          `你现在是本群的「主理人」（第 ${round}/${effectiveMaxRounds} 轮）。讨论目标：${normalized.goal}`,
           `可选发言成员 ID：${normalized.participants.join(", ")}。`,
           interjectNote,
           isLastRound
@@ -214,22 +218,40 @@ export class ModeratorEngine {
         });
 
         let rawFacilitatorOutput = "";
-        const facMsg = await this.chatEngine.executeAgentTurn({
-          conversationId,
-          agentId: normalized.facilitator,
-          prompt: facPrompt,
-          capabilityOverride: capability,
-          moderatorMeta: { round, part: round === 1 ? "open" : isLastRound ? "conclude" : "facilitate" },
-          displayTransform: (raw) => {
-            rawFacilitatorOutput = raw;
-            return parseModeratorDecision(raw).displayText;
-          },
-        });
+        let facMsg;
+        try {
+          facMsg = await this.chatEngine.executeAgentTurn({
+            conversationId,
+            agentId: normalized.facilitator,
+            prompt: facPrompt,
+            capabilityOverride: capability,
+            moderatorMeta: { round, part: round === 1 ? "open" : isLastRound ? "conclude" : "facilitate" },
+            displayTransform: (raw) => {
+              rawFacilitatorOutput = raw;
+              return parseModeratorDecision(raw).displayText;
+            },
+          });
+        } catch (err) {
+          const notice = this.db.insertMessage({
+            conversationId,
+            role: "system",
+            content: `主理人讨论已停止：${err instanceof Error ? err.message : String(err)}`,
+          });
+          this.events.publish({ type: "message.upsert", message: notice });
+          break;
+        }
 
         if (session.stopped) break;
-        // If user force-interjected while facilitator was speaking, loop immediately with new direction
+        // If user force-interjected while facilitator was speaking, grant bonus wrap-up round if on last round
         if (session.forceRedirected || session.generation !== roundGen) {
+          if (isLastRound && !bonusGranted) {
+            effectiveMaxRounds += 1;
+            bonusGranted = true;
+          }
           continue;
+        }
+        if (facMsg.status === "error") {
+          break;
         }
 
         const parsed = parseModeratorDecision(rawFacilitatorOutput || facMsg.content);
@@ -252,7 +274,6 @@ export class ModeratorEngine {
         for (const speakerId of speakers) {
           if (session.stopped) break;
           if (session.forceRedirected || session.generation !== roundGen) break;
-          // Gentle interject waiting: finish current round step early and hand back to facilitator
           if (session.pendingInterjectText) break;
 
           session.currentSpeaker = speakerId;
@@ -261,28 +282,41 @@ export class ModeratorEngine {
           const speakerConv = this.db.getConversation(conversationId)!;
           const focusLine = parsed.decision?.focus ? `主理人要求本轮聚焦：${parsed.decision.focus}。` : "";
           const speakerPrompt = this.chatEngine.buildContextPrompt(speakerConv, speakerId, capability, {
-            extraInstruction: `当前是自主讨论第 ${round}/${normalized.maxRounds} 轮。${focusLine}请直接回应前序成员和主理人的观点，给出你的独立判断或补充。`,
+            extraInstruction: `当前是自主讨论第 ${round}/${effectiveMaxRounds} 轮。${focusLine}请直接回应前序成员和主理人的观点，给出你的独立判断或补充。`,
           });
 
           const speakerGen = session.generation;
-          await this.chatEngine.executeAgentTurn({
-            conversationId,
-            agentId: speakerId,
-            prompt: speakerPrompt,
-            capabilityOverride: capability,
-            moderatorMeta: { round, part: "speak", focus: parsed.decision?.focus },
-          });
+          try {
+            await this.chatEngine.executeAgentTurn({
+              conversationId,
+              agentId: speakerId,
+              prompt: speakerPrompt,
+              capabilityOverride: capability,
+              moderatorMeta: { round, part: "speak", focus: parsed.decision?.focus },
+            });
+          } catch (err) {
+            const notice = this.db.insertMessage({
+              conversationId,
+              role: "system",
+              content: `成员发言异常，已暂停本轮：${err instanceof Error ? err.message : String(err)}`,
+            });
+            this.events.publish({ type: "message.upsert", message: notice });
+            session.stopped = true;
+            break;
+          }
 
-          // If force interject fired during this speaker, ignore rest of round without double-advancing
           if (session.stopped || session.generation !== speakerGen || session.forceRedirected) {
             break;
           }
         }
       }
     } finally {
-      session.running = false;
-      session.currentSpeaker = null;
-      this.emitStatus(session);
+      // Only clear live state if this session is still the active session for this conversation!
+      if (this.sessions.get(conversationId) === session) {
+        session.running = false;
+        session.currentSpeaker = null;
+        this.emitStatus(session);
+      }
     }
   }
 }

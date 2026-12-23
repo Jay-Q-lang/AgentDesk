@@ -2,7 +2,20 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const IGNORED_DIRS = new Set([".git", "node_modules", ".next", "dist", ".superpowers", ".cache", "__pycache__"]);
+const IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  "dist",
+  ".superpowers",
+  ".cache",
+  "__pycache__",
+  "data",
+  "backup",
+  "logs",
+  "state",
+]);
+const FORBIDDEN_PATH_RE = /(?:^|[\\/])\.(?:claude|codex|gemini)(?:[\\/]|$)/i;
 const MAX_SCAN_DEPTH = 6;
 const MAX_SCAN_ENTRIES = 5000;
 
@@ -142,12 +155,24 @@ function isWithin(candidate: string, root: string): boolean {
   return c.startsWith(prefix);
 }
 
-export function assertPathWithin(targetPath: string, allowedRoots: string[]): string {
+export function assertPathWithin(targetPath: string, allowedRoots: string[], forbiddenRoots: string[] = []): string {
   if (!targetPath || typeof targetPath !== "string") {
     throw new Error("文件路径无效");
   }
   const resolved = path.resolve(targetPath);
   const realTarget = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+
+  if (FORBIDDEN_PATH_RE.test(resolved) || FORBIDDEN_PATH_RE.test(realTarget)) {
+    throw new Error("禁止访问受保护的凭据目录");
+  }
+  for (const rawForbid of forbiddenRoots) {
+    if (!rawForbid) continue;
+    const rf = path.resolve(rawForbid);
+    const realForbid = fs.existsSync(rf) ? fs.realpathSync(rf) : rf;
+    if (isWithin(resolved, rf) || isWithin(realTarget, realForbid)) {
+      throw new Error("禁止访问受保护的内部数据或备份目录");
+    }
+  }
 
   for (const rawRoot of allowedRoots) {
     if (!rawRoot) continue;
@@ -158,6 +183,18 @@ export function assertPathWithin(targetPath: string, allowedRoots: string[]): st
     }
   }
   throw new Error("禁止访问工作目录或当前会话范围之外的文件");
+}
+
+export function validateWorkDir(
+  candidate: string,
+  whitelist: string[],
+  forbiddenRoots: string[] = []
+): string {
+  const safe = assertPathWithin(candidate, whitelist, forbiddenRoots);
+  if (!fs.existsSync(safe) || !fs.statSync(safe).isDirectory()) {
+    throw new Error("目标工作目录不存在或不是文件夹");
+  }
+  return safe;
 }
 
 function sanitizeFilename(raw: string): string {

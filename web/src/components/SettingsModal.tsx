@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Copy, Globe, Lock, Moon, Shield, Smartphone, Sun, X } from "lucide-react";
 import type { AgentConfig, AgentId, AgentPowerState, EgressIpInfo } from "../../../server/types";
 import { api, copyText, type HubSettings, type NetworkInfo } from "../api/client";
@@ -31,8 +31,14 @@ export function SettingsModal({
 }) {
   const [tab, setTab] = useState<"agents" | "mobile" | "general">("agents");
   const [newPin, setNewPin] = useState("");
-  const [workDirDraft, setWorkDirDraft] = useState(settings?.defaultWorkDir ?? "D:\\work\\openclaw-hub");
+  const [workDirDraft, setWorkDirDraft] = useState(settings?.defaultWorkDir ?? "D:\\work\\openclaw-hub\\workspace");
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (settings?.defaultWorkDir) {
+      setWorkDirDraft(settings.defaultWorkDir);
+    }
+  }, [settings?.defaultWorkDir]);
 
   if (!open || !settings) return null;
 

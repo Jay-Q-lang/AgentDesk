@@ -54,7 +54,7 @@ export function Composer({
 
   // Detect active `/` or `@` trigger
   const slashMatch = useMemo(() => {
-    if (slashForced && (!text || text.startsWith("/"))) return text;
+    if (slashForced) return text.startsWith("/") ? text : "/";
     if (/^\/[^\s]*$/.test(text)) return text;
     return null;
   }, [text, slashForced]);
@@ -142,6 +142,7 @@ export function Composer({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (slashItems.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();

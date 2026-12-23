@@ -4,7 +4,7 @@ import type { CliAdapter } from "./adapters/types.ts";
 import { diffWorkDir, snapshotWorkDir } from "./artifacts.ts";
 import { HALL_ID, HubDb } from "./db.ts";
 import { EventBus } from "./events.ts";
-import { PowerGate } from "./powerGate.ts";
+import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
 import type {
   AgentCapability,
   AgentId,
@@ -70,7 +70,7 @@ export interface SendMessageInput {
 export interface ExecuteAgentTurnOptions {
   conversationId: string;
   agentId: AgentId;
-  prompt: string;
+  prompt: string | (() => string);
   capabilityOverride?: AgentCapability;
   quoteMessageId?: string | null;
   moderatorMeta?: ModeratorMessageMeta | null;
@@ -136,6 +136,7 @@ export class ChatEngine {
     capability: AgentCapability,
     opts: {
       latestUserText?: string;
+      excludeMessageId?: string;
       quoteMessageId?: string | null;
       attachmentPaths?: string[];
       skillPrompt?: string;
@@ -163,8 +164,10 @@ export class ChatEngine {
       parts.push(`【前情分支摘要】\n${conv.branchSummary}`);
     }
 
-    // Bounded group history from SQLite
-    let allMsgs = this.db.listMessages(conv.id).filter((m) => m.status === "done" || m.role === "user");
+    // Bounded group history from SQLite (excluding the just-inserted latest user msg to avoid duplication)
+    let allMsgs = this.db
+      .listMessages(conv.id)
+      .filter((m) => (m.status === "done" || m.role === "user") && m.id !== opts.excludeMessageId);
     if (conv.isHall) {
       const archive = this.db.getLatestHallArchive();
       if (archive) {
@@ -172,15 +175,15 @@ export class ChatEngine {
         if (idx >= 0) allMsgs = allMsgs.slice(idx + 1);
       }
     }
-    const maxMsgs = conv.isHall ? 14 : 20;
-    const maxChars = conv.isHall ? 14_000 : 22_000;
+    const maxMsgs = conv.isHall ? 12 : 16;
+    const maxChars = conv.isHall ? 9_000 : 12_000;
     const recent = allMsgs.slice(-maxMsgs);
     const transcriptLines: string[] = [];
     let totalChars = 0;
     for (let i = recent.length - 1; i >= 0; i--) {
       const m = recent[i];
       const speaker = m.role === "user" ? (m.isInterject ? "用户(插话)" : "用户") : m.agentId ? this.agentDisplayName(m.agentId) : "系统";
-      const line = `[${speaker}]: ${m.content.slice(0, 2400)}`;
+      const line = `[${speaker}]: ${m.content.slice(0, 1800)}`;
       if (totalChars + line.length > maxChars && transcriptLines.length > 0) break;
       transcriptLines.unshift(line);
       totalChars += line.length;
@@ -193,7 +196,7 @@ export class ChatEngine {
       const quoted = this.db.getMessage(opts.quoteMessageId);
       if (quoted) {
         const qSpeaker = quoted.role === "user" ? "用户" : quoted.agentId ? this.agentDisplayName(quoted.agentId) : "系统";
-        parts.push(`【用户特别引用的消息（来自 ${qSpeaker}）】\n${quoted.content}`);
+        parts.push(`【用户特别引用的消息（来自 ${qSpeaker}）】\n${quoted.content.slice(0, 2000)}`);
       }
     }
 
@@ -202,7 +205,7 @@ export class ChatEngine {
     }
 
     if (opts.skillPrompt) {
-      parts.push(`【激活技能指引】\n${opts.skillPrompt}`);
+      parts.push(`【激活技能指引】\n${opts.skillPrompt.slice(0, 1200)}`);
     }
 
     if (opts.extraInstruction) {
@@ -211,7 +214,9 @@ export class ChatEngine {
       parts.push(`【请回复最新消息】\n${opts.latestUserText}`);
     }
 
-    return parts.join("\n\n");
+    // Hard cap safely below Windows CreateProcessW 32,767 char limit
+    const joined = parts.join("\n\n");
+    return joined.length > 20_000 ? `${joined.slice(0, 19_980)}\n...(已截断)` : joined;
   }
 
   async executeAgentTurn(options: ExecuteAgentTurnOptions): Promise<Message> {
@@ -239,14 +244,35 @@ export class ChatEngine {
     });
     this.events.publish({ type: "message.upsert", message: msg });
 
+    // Register AbortController BEFORE enqueueing so stop/power-off/delete cancels queued runs immediately!
+    const controller = new AbortController();
+    this.activeRuns.set(msg.id, {
+      messageId: msg.id,
+      agentId: options.agentId,
+      conversationId: conv.id,
+      controller,
+    });
+
     const runBody = async (): Promise<Message> => {
-      const controller = new AbortController();
-      this.activeRuns.set(msg.id, {
-        messageId: msg.id,
-        agentId: options.agentId,
-        conversationId: conv.id,
-        controller,
-      });
+      // Re-verify abort & PowerGate invariant right before spawning
+      let liveAgentCfg = agentCfg;
+      try {
+        if (controller.signal.aborted) {
+          this.activeRuns.delete(msg.id);
+          const stoppedMsg = this.db.updateMessage(msg.id, { status: "stopped" })!;
+          this.events.publish({ type: "message.upsert", message: stoppedMsg });
+          return stoppedMsg;
+        }
+        liveAgentCfg = this.powerGate.assertCallable(options.agentId);
+      } catch (err) {
+        this.activeRuns.delete(msg.id);
+        const stoppedMsg = this.db.updateMessage(msg.id, {
+          status: "stopped",
+          errorText: err instanceof AgentPowerOffError ? err.message : null,
+        })!;
+        this.events.publish({ type: "message.upsert", message: stoppedMsg });
+        return stoppedMsg;
+      }
 
       const startedMs = Date.now();
       const runningMsg = this.db.updateMessage(msg.id, { status: "running" })!;
@@ -257,17 +283,18 @@ export class ChatEngine {
         conversationId: conv.id,
         messageId: msg.id,
         agentId: options.agentId,
-        title: `${agentCfg.name} (${capability === "work_chat" ? "Work+Chat" : "纯Chat"})`,
+        title: `${liveAgentCfg.name} (${capability === "work_chat" ? "Work+Chat" : "纯Chat"})`,
         status: "running",
         logPath: logFile,
       });
       this.events.publish({ type: "task.upsert", task });
 
+      const resolvedPrompt = typeof options.prompt === "function" ? options.prompt() : options.prompt;
       const beforeSnap = capability === "work_chat" ? snapshotWorkDir(conv.workDir) : null;
       let accContent = "";
       let accThinking = "";
       let steps = [...runningMsg.steps];
-      let latestModel = agentCfg.model ?? null;
+      let latestModel = liveAgentCfg.model ?? null;
       let latestUsage = runningMsg.usage ?? null;
       let errorText: string | null = null;
       let doneReceived = false;
@@ -279,11 +306,11 @@ export class ChatEngine {
 
       try {
         await adapter.run({
-          prompt: options.prompt,
+          prompt: resolvedPrompt,
           cwd: conv.workDir,
           capability,
-          model: agentCfg.model,
-          effort: agentCfg.effort,
+          model: liveAgentCfg.model,
+          effort: liveAgentCfg.effort,
           uploadDir: convUploadDir && fs.existsSync(convUploadDir) ? convUploadDir : undefined,
           logFile,
           signal: controller.signal,
@@ -441,19 +468,22 @@ export class ChatEngine {
       }
     }
 
-    const latestConv = this.db.getConversation(conv.id)!;
     const promises = targets.map((agentId) => {
       const agent = this.powerGate.assertCallable(agentId);
-      const prompt = this.buildContextPrompt(latestConv, agentId, agent.capability, {
-        latestUserText: text,
-        quoteMessageId: input.quoteMessageId,
-        attachmentPaths,
-        skillPrompt: input.skillPrompt,
-      });
       return this.executeAgentTurn({
         conversationId: conv.id,
         agentId,
-        prompt,
+        // Build lazily inside runBody so queued work_chat agents see prior agents' fresh replies!
+        prompt: () => {
+          const freshConv = this.db.getConversation(conv.id)!;
+          return this.buildContextPrompt(freshConv, agentId, agent.capability, {
+            latestUserText: text,
+            excludeMessageId: userMessage.id,
+            quoteMessageId: input.quoteMessageId,
+            attachmentPaths,
+            skillPrompt: input.skillPrompt,
+          });
+        },
         quoteMessageId: input.quoteMessageId,
         attachmentPaths,
       });

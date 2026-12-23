@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentCapability, ModelListResult, ModelOption } from "../types.ts";
 import type { AdapterEvent, AdapterRunOptions, CliAdapter } from "./types.ts";
-import { buildChildEnv, resolveLaunchSpec } from "./windowsLaunch.ts";
+import { buildChildEnv, killProcessTree, resolveLaunchSpec } from "./windowsLaunch.ts";
 
 export const DEFAULT_WORKBUDDY_BIN = "D:\\work\\openclaw-hub\\tools\\npm-global\\codebuddy.cmd";
 export const DEFAULT_CHAT_SANDBOX = "D:\\work\\openclaw-hub\\data\\hub\\chat-sandbox";
@@ -219,8 +219,15 @@ export class WorkbuddyAdapter implements CliAdapter {
       let lineBuf = "";
       let logStream: fs.WriteStream | null = null;
       if (options.logFile) {
-        fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
-        logStream = fs.createWriteStream(options.logFile, { flags: "a" });
+        try {
+          fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
+          logStream = fs.createWriteStream(options.logFile, { flags: "a" });
+          logStream.on("error", () => {
+            logStream = null;
+          });
+        } catch {
+          logStream = null;
+        }
       }
 
       let child: ChildProcess;
@@ -234,11 +241,7 @@ export class WorkbuddyAdapter implements CliAdapter {
       }
 
       const onAbort = () => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          /* ignore */
-        }
+        killProcessTree(child);
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
       child.stdin?.end();

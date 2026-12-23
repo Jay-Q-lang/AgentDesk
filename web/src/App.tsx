@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AgentCapability, AgentId, AgentPowerState, Artifact, Message, ModeratorConfig } from "../../server/types";
 import { api, type LocalSkill } from "./api/client";
 import { AuthGate } from "./components/AuthGate";
@@ -34,6 +34,13 @@ export function App() {
 
   const [openTabs, setOpenTabs] = useState<Artifact[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("summary");
+
+  useEffect(() => {
+    setOpenTabs([]);
+    setActiveTabId("summary");
+    setQuoteMessage(null);
+    setPendingUploads([]);
+  }, [hub.activeId]);
 
   if (!hub.authChecked) {
     return (

@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -71,4 +72,28 @@ export function buildChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.
   }
   env.CODEX_HOME = SANDBOX_CODEX_HOME;
   return env;
+}
+
+/**
+ * Kills a child process and its full process tree on Windows so aborted `work_chat`
+ * runs cannot leave orphaned grandchild scripts modifying files.
+ */
+export function killProcessTree(child: ChildProcess): void {
+  if (!child.pid) return;
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+        stdio: "ignore",
+        windowsHide: true,
+      }).unref();
+      return;
+    } catch {
+      /* fallback below */
+    }
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    /* ignore */
+  }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import hljs from "highlight.js";
 import { Check, Code2, Copy, Download, ExternalLink, Eye } from "lucide-react";
 import type { Artifact } from "../../../../server/types";
@@ -36,6 +36,8 @@ function parseCsvRows(text: string, sep: string): string[][] {
     .map((line) => line.split(sep));
 }
 
+const MAX_INLINE_TEXT_BYTES = 512 * 1024; // 512KB cap so huge logs never freeze browser
+
 export function ArtifactCanvas({
   artifact,
   directLoopback,
@@ -54,12 +56,13 @@ export function ArtifactCanvas({
   const url = `/api/artifacts/${encodeURIComponent(artifact.id)}/content`;
   const downloadUrl = `${url}?download=1`;
   const binaryPreview = isImage(artifact.name) || isPdf(artifact.name) || isOffice(artifact.name);
+  const tooLargeForInline = !binaryPreview && artifact.size > MAX_INLINE_TEXT_BYTES;
 
   useEffect(() => {
     setSourceMode(false);
     setTextContent(null);
     setError(null);
-    if (binaryPreview) return;
+    if (binaryPreview || tooLargeForInline) return;
 
     let cancelled = false;
     setLoading(true);
@@ -98,6 +101,14 @@ export function ArtifactCanvas({
       onToast(err instanceof Error ? err.message : "打开失败");
     }
   };
+
+  const highlightedHtml = useMemo(() => {
+    if (textContent === null) return "";
+    if (textContent.length > 120_000) {
+      return textContent.replace(/[&<>]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"));
+    }
+    return hljs.highlightAuto(textContent).value;
+  }, [textContent]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -253,17 +264,22 @@ export function ArtifactCanvas({
           );
         })()}
 
+        {tooLargeForInline && (
+          <div className="my-10 flex flex-col items-center rounded-2xl border p-6 text-center" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+            <div className="text-sm font-semibold">{artifact.name}</div>
+            <p className="mt-1.5 text-xs" style={{ color: "var(--hub-text-muted)" }}>
+              文件超过 512 KB，为防止浏览器卡顿已关闭内联预览，请直接下载或在本机打开。
+            </p>
+          </div>
+        )}
+
         {textContent !== null &&
           (sourceMode || (!isMarkdown(artifact.name) && !isHtml(artifact.name) && !isCsv(artifact.name))) && (
             <pre
               className="overflow-x-auto rounded-xl border p-3.5 font-mono text-xs leading-5"
               style={{ borderColor: "var(--hub-border)", background: "var(--hub-code-bg)" }}
             >
-              <code
-                dangerouslySetInnerHTML={{
-                  __html: hljs.highlightAuto(textContent).value,
-                }}
-              />
+              <code dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
             </pre>
           )}
       </div>

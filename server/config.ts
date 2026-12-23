@@ -7,7 +7,7 @@ export const FOREIGN_LOCKED_AGENTS: readonly AgentId[] = ["claude", "chatgpt", "
 export const DOMESTIC_AGENTS: readonly AgentId[] = ["doubao", "workbuddy"];
 export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "claude", "chatgpt", "gemini"];
 
-export const DEFAULT_WORK_DIR = "D:\\work\\openclaw-hub";
+export const DEFAULT_WORK_DIR = "D:\\work\\openclaw-hub\\workspace";
 export const DEFAULT_SAFE_SKILL_DIRS = [
   "C:\\Users\\Jay\\.agents\\skills",
   "D:\\work\\openclaw-hub\\state\\dev\\workspace\\skills",
@@ -15,6 +15,15 @@ export const DEFAULT_SAFE_SKILL_DIRS = [
 
 function hashPin(pin: string, salt: string): string {
   return crypto.scryptSync(pin, salt, 32).toString("hex");
+}
+
+function hashPinAsync(pin: string, salt: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(pin, salt, 32, (err, derived) => {
+      if (err) reject(err);
+      else resolve(derived.toString("hex"));
+    });
+  });
 }
 
 function generateSixDigitPin(): string {
@@ -158,6 +167,15 @@ export function verifyPin(cfg: HubConfig, candidate: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+export async function verifyPinAsync(cfg: HubConfig, candidate: string): Promise<boolean> {
+  if (!candidate || typeof candidate !== "string") return false;
+  const derived = await hashPinAsync(candidate.trim(), cfg.pinSalt);
+  const a = Buffer.from(derived, "hex");
+  const b = Buffer.from(cfg.pinHash, "hex");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 export function updatePin(cfg: HubConfig, newPin: string): HubConfig {
   const cleaned = newPin.trim();
   if (cleaned.length < 4 || cleaned.length > 32) {
@@ -169,6 +187,8 @@ export function updatePin(cfg: HubConfig, newPin: string): HubConfig {
     accessPin: cleaned,
     pinSalt,
     pinHash: hashPin(cleaned, pinSalt),
+    // Rotate session secret so previously issued cookies are immediately invalidated
+    sessionSecret: crypto.randomBytes(32).toString("hex"),
   };
 }
 

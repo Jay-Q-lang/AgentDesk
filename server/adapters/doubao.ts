@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentCapability, ModelListResult, ModelOption } from "../types.ts";
 import type { AdapterEvent, AdapterRunOptions, CliAdapter } from "./types.ts";
-import { buildChildEnv, resolveLaunchSpec } from "./windowsLaunch.ts";
+import { buildChildEnv, killProcessTree, resolveLaunchSpec } from "./windowsLaunch.ts";
 
 export const DEFAULT_DOUBAO_BIN = "D:\\work\\openclaw-hub\\tools\\doubao-runtime\\doubao-cli-2.41.1-win-x64\\doubao.exe";
 export const DEFAULT_CHAT_SANDBOX = "D:\\work\\openclaw-hub\\data\\hub\\chat-sandbox";
@@ -205,8 +205,15 @@ export class DoubaoAdapter implements CliAdapter {
       const outcome = await this.runSingleAttempt(launch.cmd, launch.args, effectiveCwd, env, options);
       if (options.signal.aborted) return;
 
-      // Critical invariant: ONLY retry on auth_unavailable when ZERO text has been emitted to user!
-      if (outcome.authFailed && outcome.emittedChars === 0 && attempt <= this.retryDelaysMs.length) {
+      // Critical invariant: ONLY retry on auth_unavailable when ZERO text, thinking, tool side-effects, or done occurred!
+      if (
+        outcome.authFailed &&
+        outcome.emittedChars === 0 &&
+        !outcome.emittedThinking &&
+        !outcome.emittedToolStep &&
+        !outcome.sentDone &&
+        attempt <= this.retryDelaysMs.length
+      ) {
         const delay = this.retryDelaysMs[attempt - 1];
         options.onEvent({ type: "retrying", attempt, reason: "豆包连接抖动，正在自动重连…" });
         await this.sleepFn(delay);
@@ -228,9 +235,20 @@ export class DoubaoAdapter implements CliAdapter {
     cwd: string,
     env: NodeJS.ProcessEnv,
     options: AdapterRunOptions
-  ): Promise<{ emittedChars: number; authFailed: boolean; errored: boolean; sentError: boolean; sentDone: boolean; errorMessage: string }> {
+  ): Promise<{
+    emittedChars: number;
+    emittedThinking: boolean;
+    emittedToolStep: boolean;
+    authFailed: boolean;
+    errored: boolean;
+    sentError: boolean;
+    sentDone: boolean;
+    errorMessage: string;
+  }> {
     return new Promise((resolve) => {
       let emittedChars = 0;
+      let emittedThinking = false;
+      let emittedToolStep = false;
       let sentError = false;
       let sentDone = false;
       let stderrTail = "";
@@ -238,8 +256,15 @@ export class DoubaoAdapter implements CliAdapter {
       let lineBuf = "";
       let logStream: fs.WriteStream | null = null;
       if (options.logFile) {
-        fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
-        logStream = fs.createWriteStream(options.logFile, { flags: "a" });
+        try {
+          fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
+          logStream = fs.createWriteStream(options.logFile, { flags: "a" });
+          logStream.on("error", () => {
+            logStream = null;
+          });
+        } catch {
+          logStream = null;
+        }
       }
 
       let child: ChildProcess;
@@ -249,6 +274,8 @@ export class DoubaoAdapter implements CliAdapter {
         logStream?.end();
         resolve({
           emittedChars: 0,
+          emittedThinking: false,
+          emittedToolStep: false,
           authFailed: false,
           errored: true,
           sentError: false,
@@ -259,11 +286,7 @@ export class DoubaoAdapter implements CliAdapter {
       }
 
       const onAbort = () => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          /* ignore */
-        }
+        killProcessTree(child);
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
       child.stdin?.end();
@@ -272,10 +295,12 @@ export class DoubaoAdapter implements CliAdapter {
         logStream?.write(`${rawLine}\n`);
         for (const ev of parseDoubaoLine(rawLine)) {
           if (ev.type === "delta") emittedChars += ev.text.length;
+          if (ev.type === "thinking") emittedThinking = true;
+          if (ev.type === "step") emittedToolStep = true;
           if (ev.type === "error") {
             resultErrorText = ev.message;
-            // Delay emitting error if it's a zero-output auth_unavailable that can be retried
-            if (emittedChars === 0 && AUTH_RETRY_RE.test(ev.message)) {
+            // Delay emitting error if it's a clean zero-side-effect auth_unavailable that can be retried
+            if (emittedChars === 0 && !emittedThinking && !emittedToolStep && AUTH_RETRY_RE.test(ev.message)) {
               continue;
             }
             sentError = true;
@@ -307,6 +332,8 @@ export class DoubaoAdapter implements CliAdapter {
         logStream?.end();
         resolve({
           emittedChars,
+          emittedThinking,
+          emittedToolStep,
           authFailed: false,
           errored: true,
           sentError,
@@ -324,6 +351,8 @@ export class DoubaoAdapter implements CliAdapter {
         const errored = (code !== 0 && code !== null) || Boolean(resultErrorText);
         resolve({
           emittedChars,
+          emittedThinking,
+          emittedToolStep,
           authFailed,
           errored,
           sentError,

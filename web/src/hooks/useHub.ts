@@ -116,7 +116,20 @@ export function useHub() {
   // Live SSE sync across PC & mobile clients
   useEffect(() => {
     if (!authenticated) return;
+    let openedOnce = false;
     const es = new EventSource("/api/events");
+    es.onopen = () => {
+      if (openedOnce) {
+        // Resync active conversation after mobile sleep / reconnect
+        void loadConversation(activeIdRef.current);
+      }
+      openedOnce = true;
+    };
+    es.onerror = () => {
+      void api.authStatus().then((st) => {
+        if (!st.authenticated) setAuthenticated(false);
+      }).catch(() => {});
+    };
     es.onmessage = (ev) => {
       let parsed: HubEvent;
       try {
@@ -137,6 +150,7 @@ export function useHub() {
       } else if (parsed.type === "conversation.delete") {
         setConversations((prev) => prev.filter((c) => c.id !== parsed.conversationId));
         if (activeIdRef.current === parsed.conversationId) {
+          activeIdRef.current = "hall";
           setActiveId("hall");
           void loadConversation("hall");
         }
@@ -175,7 +189,14 @@ export function useHub() {
           return [parsed.artifact, ...prev];
         });
       } else if (parsed.type === "memory.changed") {
-        void api.getConversation(activeIdRef.current).then((d) => setMemories(d.memories)).catch(() => {});
+        const reqConvId = activeIdRef.current;
+        if (parsed.conversationId && parsed.conversationId !== reqConvId) return;
+        void api
+          .getConversation(reqConvId)
+          .then((d) => {
+            if (activeIdRef.current === reqConvId) setMemories(d.memories);
+          })
+          .catch(() => {});
       } else if (parsed.type === "task.upsert") {
         if (parsed.task.conversationId !== activeIdRef.current) return;
         setTasks((prev) => {
