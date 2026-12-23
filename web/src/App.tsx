@@ -385,10 +385,6 @@ export function App() {
               skills={hub.skills}
               mode={composerMode}
               onModeChange={setComposerMode}
-              captainId={captainId}
-              captainModel={captainModel}
-              captainEffort={captainEffort}
-              onChangeCaptain={(id, m, ef) => void handleChangeCaptain(id, m, ef)}
               sendShortcut={hub.settings?.orchestration.sendShortcut ?? "enter"}
               quoteMessage={quoteMessage}
               onClearQuote={() => setQuoteMessage(null)}

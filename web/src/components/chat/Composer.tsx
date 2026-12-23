@@ -35,10 +35,6 @@ export function Composer({
   skills,
   mode,
   onModeChange,
-  captainId,
-  captainModel,
-  captainEffort,
-  onChangeCaptain,
   sendShortcut,
   quoteMessage,
   onClearQuote,
@@ -62,10 +58,6 @@ export function Composer({
   skills: LocalSkill[];
   mode: ComposerMode;
   onModeChange: (m: ComposerMode) => void;
-  captainId: AgentId;
-  captainModel: string;
-  captainEffort: string;
-  onChangeCaptain: (agentId: AgentId, model?: string, effort?: string) => void;
   sendShortcut: "enter" | "ctrl_enter";
   quoteMessage: Message | null;
   onClearQuote: () => void;
@@ -95,7 +87,6 @@ export function Composer({
   const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
   const [pickerAgentId, setPickerAgentId] = useState<AgentId>("doubao");
   const activePickerAgent = onlineAgents.find((a) => a.id === pickerAgentId) ?? onlineAgents[0] ?? agents[0];
-  const captainAgent = agents.find((a) => a.id === captainId) ?? onlineAgents[0] ?? agents[0];
 
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -414,49 +405,14 @@ export function Composer({
           </div>
         </div>
 
-        {/* Right: Context-Aware Model Picker Pill (Captain model in Captain mode, Member model in Direct mode) + Send */}
+        {/* Right: Member Model Picker Pill (always for regular AI members; Captain stays exclusively in TopBar) + Send */}
         <div className="flex items-center gap-1.5">
-          {mode === "captain" && captainAgent && onlineAgents.length > 0 ? (
+          {activePickerAgent && !activePickerAgent.locked && activePickerAgent.power === "on" && (
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setModelPickerOpen((v) => !v)}
-                className="inline-flex max-w-[200px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
-                style={{
-                  borderColor: "rgba(245, 158, 11, 0.4)",
-                  background: "rgba(245, 158, 11, 0.08)",
-                  color: "var(--hub-text)",
-                }}
-              >
-                <Crown size={12} className="shrink-0" style={{ color: "#D97706" }} />
-                <span className="truncate">
-                  {captainAgent.name} · {captainModel || captainAgent.model || "默认"}
-                </span>
-                <ChevronDown size={12} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
-              </button>
-              <ModelPickerPopover
-                open={modelPickerOpen}
-                onClose={() => setModelPickerOpen(false)}
-                agents={agents}
-                activeAgentId={captainAgent.id}
-                onSwitchAgent={(nextId) => onChangeCaptain(nextId, "", "")}
-                modelsByAgent={modelsByAgent}
-                onLoadModels={onLoadModels}
-                onPickModel={(id, m, ef) => onChangeCaptain(id, m, ef ?? "")}
-                onToggleFavorite={onToggleFavorite}
-                selectedModelOverride={captainModel}
-                selectedEffortOverride={captainEffort}
-                defaultOptionLabel={`跟随 ${captainAgent.name} 成员当前模型`}
-                headerNote="👑 主理人专属模型（可与同名群聊成员使用不同模型）"
-                align="right"
-                placement="above"
-              />
-            </div>
-          ) : activePickerAgent && !activePickerAgent.locked && activePickerAgent.power === "on" ? (
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setModelPickerOpen((v) => !v)}
+                title="切换普通聊天 / 干活成员的模型"
                 className="inline-flex max-w-[180px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }}
               >
@@ -480,7 +436,7 @@ export function Composer({
                 placement="above"
               />
             </div>
-          ) : null}
+          )}
 
           {moderatorStatus.running && text.trim() && (
             <button
