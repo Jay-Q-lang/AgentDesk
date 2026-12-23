@@ -606,6 +606,14 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
+      const modConcludeMatch = /^\/api\/conversations\/([^/]+)\/moderator\/conclude$/.exec(pathname);
+      if (modConcludeMatch && method === "POST") {
+        const id = decodeURIComponent(modConcludeMatch[1]);
+        moderator.concludeNow(id);
+        sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
+        return;
+      }
+
       // Grok-style Smart Unified Lead Orchestration endpoint
       const orchStartMatch = /^\/api\/conversations\/([^/]+)\/orchestrate$/.exec(pathname);
       if (orchStartMatch && method === "POST") {

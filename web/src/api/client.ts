@@ -224,6 +224,10 @@ export const api = {
     req<{ ok: boolean; status: ModeratorStatus }>(`/api/conversations/${encodeURIComponent(convId)}/moderator/stop`, {
       method: "POST",
     }),
+  concludeModerator: (convId: string) =>
+    req<{ ok: boolean; status: ModeratorStatus }>(`/api/conversations/${encodeURIComponent(convId)}/moderator/conclude`, {
+      method: "POST",
+    }),
 
   startOrchestration: (
     convId: string,

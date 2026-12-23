@@ -197,6 +197,7 @@ export interface ModeratorStatus {
   maxRounds: number;
   facilitator?: AgentId;
   currentSpeaker?: AgentId | null;
+  phase?: "speaking" | "checking" | "concluding";
   pendingInterject?: boolean;
 }
 

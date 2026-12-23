@@ -405,6 +405,85 @@ export class ChatEngine {
     return runBody();
   }
 
+  /**
+   * Silent director turn: invokes the agent adapter (respecting PowerGate, model/effort override,
+   * and conversation abort) WITHOUT inserting a visible bubble into chat history.
+   */
+  async runSilentPrompt(options: {
+    conversationId: string;
+    agentId: AgentId;
+    prompt: string;
+    modelOverride?: string;
+    effortOverride?: string;
+  }): Promise<{
+    content: string;
+    model: string | null;
+    effort: string | null;
+    durationMs: number;
+    status: "done" | "error" | "stopped";
+    errorText: string | null;
+  }> {
+    const liveAgentCfg = this.powerGate.assertCallable(options.agentId);
+    const adapter = this.adapterResolver(options.agentId);
+    if (!adapter) {
+      throw new Error(`${liveAgentCfg.name} 当前没有可用的执行适配器`);
+    }
+    const conv = this.db.getConversation(options.conversationId);
+    if (!conv) throw new Error("会话不存在");
+
+    const runKey = `silent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const controller = new AbortController();
+    this.activeRuns.set(runKey, {
+      messageId: runKey,
+      agentId: options.agentId,
+      conversationId: conv.id,
+      controller,
+    });
+
+    const startedMs = Date.now();
+    const effectiveModel = options.modelOverride?.trim() || liveAgentCfg.model;
+    const effectiveEffort = options.effortOverride?.trim() || liveAgentCfg.effort;
+    let latestModel = effectiveModel ?? null;
+    let accContent = "";
+    let errorText: string | null = null;
+    const logFile = path.join(this.runsDir, `${runKey}.log`);
+
+    try {
+      await adapter.run({
+        prompt: options.prompt,
+        cwd: conv.workDir,
+        capability: "chat_only",
+        model: effectiveModel,
+        effort: effectiveEffort,
+        logFile,
+        signal: controller.signal,
+        onEvent: (ev) => {
+          if (controller.signal.aborted) return;
+          if (ev.type === "model") latestModel = ev.model;
+          else if (ev.type === "delta") accContent += ev.text;
+          else if (ev.type === "done" && ev.finalText && !accContent.trim()) accContent = ev.finalText;
+          else if (ev.type === "error") errorText = ev.message;
+        },
+      });
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        errorText = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      this.activeRuns.delete(runKey);
+    }
+
+    const aborted = controller.signal.aborted;
+    return {
+      content: accContent.trim(),
+      model: latestModel,
+      effort: effectiveEffort ?? null,
+      durationMs: Date.now() - startedMs,
+      status: aborted ? "stopped" : errorText ? "error" : "done",
+      errorText: aborted ? null : errorText,
+    };
+  }
+
   async sendUserMessage(
     conversationId: string,
     input: SendMessageInput

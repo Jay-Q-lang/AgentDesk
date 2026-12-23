@@ -210,3 +210,73 @@ test("Force interject aborts active speaker immediately and redirects next moder
     env.cleanup();
   }
 });
+
+test("ModeratorEngine stays SILENT on silent_next, steers only on steer, and posts final summary on conclude", async () => {
+  let facCalls = 0;
+  let wbCalls = 0;
+  const env = setupModerator({
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ prompt, onEvent }) => {
+        if (prompt.includes("moderator-json")) {
+          facCalls += 1;
+          if (facCalls === 1) {
+            // Round 2: stay completely silent! No Captain bubble should be created!
+            onEvent({
+              type: "done",
+              finalText: `\`\`\`moderator-json\n{"action":"silent_next","speakers":["workbuddy"],"focus":"继续深入","message":""}\n\`\`\``,
+            });
+          } else if (facCalls === 2) {
+            // Round 3: brief steer!
+            onEvent({
+              type: "done",
+              finalText: `\`\`\`moderator-json\n{"action":"steer","speakers":["workbuddy"],"focus":"回到主线","message":"别跑题，直接回答核心矛盾。"}\n\`\`\``,
+            });
+          } else {
+            // Round 4: post-meeting summary!
+            onEvent({
+              type: "done",
+              finalText: `\`\`\`moderator-json\n{"action":"conclude","speakers":[],"focus":"收口","message":"会后总结：核心分歧清晰，建议执行方案 A。"}\n\`\`\``,
+            });
+          }
+        } else {
+          onEvent({ type: "done", finalText: "豆包发言" });
+        }
+      },
+    },
+    workbuddy: {
+      id: "workbuddy",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ onEvent }) => {
+        wbCalls += 1;
+        onEvent({ type: "done", finalText: `WorkBuddy 第 ${wbCalls} 轮观点` });
+      },
+    },
+  });
+
+  try {
+    await env.mod.start("hall", {
+      enabled: true,
+      facilitator: "doubao",
+      participants: ["workbuddy"],
+      initialSpeakers: ["workbuddy"],
+      maxRounds: 8,
+      allowWrite: false,
+      goal: "测试静默旁听与按需牵引",
+    });
+
+    const msgs = env.db.listMessages("hall");
+    const captainMsgs = msgs.filter((m) => m.agentId === "doubao");
+    // Round 2 was silent_next -> ZERO bubble; only Round 3 steer + Round 4 conclude = 2 Captain bubbles!
+    assert.equal(captainMsgs.length, 2);
+    assert.equal(captainMsgs[0].moderatorMeta?.part, "facilitate");
+    assert.equal(captainMsgs[0].content, "别跑题，直接回答核心矛盾。");
+    assert.equal(captainMsgs[1].moderatorMeta?.part, "conclude");
+    assert.ok(captainMsgs[1].content.includes("会后总结"));
+    // WorkBuddy spoke in Round 1 (initial) + Round 2 (silent_next) + Round 3 (steer) = 3 times
+    assert.equal(wbCalls, 3);
+  } finally {
+    env.cleanup();
+  }
+});

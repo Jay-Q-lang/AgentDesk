@@ -176,10 +176,12 @@ export function MessageBubble({
               }
             >
               {isConclude
-                ? `主理人结论 · 第${message.moderatorMeta.round}轮`
-                : message.moderatorMeta.part === "open" || message.moderatorMeta.part === "facilitate"
-                  ? `主理人 · 第${message.moderatorMeta.round}轮`
-                  : `第${message.moderatorMeta.round}轮发言`}
+                ? "👑 会后总结"
+                : message.moderatorMeta.part === "open"
+                  ? "👑 主理人开场"
+                  : message.moderatorMeta.part === "facilitate"
+                    ? `👑 主理人牵引 · 第${message.moderatorMeta.round}轮`
+                    : `第${message.moderatorMeta.round}轮发言`}
             </span>
           )}
           {message.model && <span style={{ color: "var(--hub-text-muted)" }}>{message.model}</span>}

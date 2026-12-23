@@ -4,10 +4,14 @@ import { EventBus } from "./events.ts";
 import { PowerGate } from "./powerGate.ts";
 import type { AgentId, ModeratorConfig, ModeratorStatus } from "./types.ts";
 
+export type ModeratorAction = "silent_next" | "steer" | "conclude";
+
 export interface ModeratorDecision {
+  action: ModeratorAction;
   next: "continue" | "conclude";
   speakers: AgentId[];
   focus?: string;
+  message?: string;
 }
 
 const DECISION_BLOCK_RE = /```moderator-json\s*([\s\S]*?)```/i;
@@ -15,24 +19,38 @@ const UNCLOSED_DECISION_RE = /```moderator-json[\s\S]*$/i;
 
 export function parseModeratorDecision(raw: string): { displayText: string; decision: ModeratorDecision | null } {
   const match = DECISION_BLOCK_RE.exec(raw);
-  if (!match) {
-    return { displayText: raw.replace(UNCLOSED_DECISION_RE, "").trim(), decision: null };
+  const outerText = match ? raw.replace(DECISION_BLOCK_RE, "").trim() : raw.replace(UNCLOSED_DECISION_RE, "").trim();
+  const jsonCandidate = match ? match[1].trim() : raw.trim().startsWith("{") ? raw.trim() : null;
+  if (!jsonCandidate) {
+    return { displayText: outerText, decision: null };
   }
-  const displayText = raw.replace(DECISION_BLOCK_RE, "").trim();
   try {
-    const parsed = JSON.parse(match[1].trim()) as {
+    const parsed = JSON.parse(jsonCandidate) as {
+      action?: unknown;
       next?: unknown;
       speakers?: unknown;
       focus?: unknown;
+      message?: unknown;
     };
-    const next = parsed.next === "conclude" ? "conclude" : "continue";
+    const rawAction = typeof parsed.action === "string" ? parsed.action.trim() : "";
+    let action: ModeratorAction;
+    if (rawAction === "silent_next" || rawAction === "steer" || rawAction === "conclude") {
+      action = rawAction;
+    } else if (parsed.next === "conclude") {
+      action = "conclude";
+    } else {
+      action = outerText ? "steer" : "silent_next";
+    }
+    const next = action === "conclude" ? "conclude" : "continue";
     const speakers = Array.isArray(parsed.speakers)
       ? parsed.speakers.filter((s): s is AgentId => typeof s === "string" && s.length > 0)
       : [];
-    const focus = typeof parsed.focus === "string" ? parsed.focus.trim() : undefined;
-    return { displayText, decision: { next, speakers, focus } };
+    const focus = typeof parsed.focus === "string" && parsed.focus.trim() ? parsed.focus.trim() : undefined;
+    const msgField = typeof parsed.message === "string" && parsed.message.trim() ? parsed.message.trim() : undefined;
+    const message = msgField ?? (outerText || undefined);
+    return { displayText: message ?? outerText, decision: { action, next, speakers, focus, message } };
   } catch {
-    return { displayText, decision: null };
+    return { displayText: outerText, decision: null };
   }
 }
 
@@ -42,9 +60,11 @@ interface ModeratorSession {
   running: boolean;
   round: number;
   currentSpeaker: AgentId | null;
+  phase: "speaking" | "checking" | "concluding";
   generation: number;
   pendingInterjectText: string | null;
   forceRedirected: boolean;
+  concludeRequested: boolean;
   stopped: boolean;
 }
 
@@ -81,6 +101,7 @@ export class ModeratorEngine {
       maxRounds: s.config.maxRounds,
       facilitator: s.config.facilitator,
       currentSpeaker: s.currentSpeaker,
+      phase: s.phase,
       pendingInterject: Boolean(s.pendingInterjectText),
     };
   }
@@ -96,6 +117,16 @@ export class ModeratorEngine {
     s.running = false;
     s.generation += 1;
     s.currentSpeaker = null;
+    this.chatEngine.abortConversation(conversationId);
+    this.emitStatus(s);
+  }
+
+  concludeNow(conversationId: string): void {
+    const s = this.sessions.get(conversationId);
+    if (!s || !s.running) return;
+    s.concludeRequested = true;
+    s.phase = "concluding";
+    s.generation += 1;
     this.chatEngine.abortConversation(conversationId);
     this.emitStatus(s);
   }
@@ -172,9 +203,11 @@ export class ModeratorEngine {
       running: true,
       round: 0,
       currentSpeaker: null,
+      phase: "speaking",
       generation: 1,
       pendingInterjectText: null,
       forceRedirected: false,
+      concludeRequested: false,
       stopped: false,
     };
     this.sessions.set(conversationId, session);
@@ -199,9 +232,10 @@ export class ModeratorEngine {
       speakers: AgentId[],
       focus?: string
     ): Promise<void> => {
-      if (session.stopped || session.forceRedirected || session.generation !== roundGen || session.pendingInterjectText) {
+      if (session.stopped || session.concludeRequested || session.forceRedirected || session.generation !== roundGen || session.pendingInterjectText) {
         return;
       }
+      session.phase = "speaking";
       session.currentSpeaker = speakers[0] ?? null;
       this.emitStatus(session);
 
@@ -260,14 +294,17 @@ export class ModeratorEngine {
         session.round = round;
         const roundGen = session.generation;
         const isLastRound = round === effectiveMaxRounds;
+        const mustConclude = isLastRound || session.concludeRequested;
 
         const interjectNote = session.pendingInterjectText
-          ? `\n【最高优先级：用户刚刚插话】${session.pendingInterjectText}\n请立即围绕用户插话的新方向调整讨论！`
+          ? `\n【最高优先级：用户刚刚插话】${session.pendingInterjectText}\n请立即围绕用户插话的新方向牵引大家继续讨论（或按用户要求收口）！`
           : "";
+        const hadInterject = Boolean(session.pendingInterjectText);
         session.pendingInterjectText = null;
         session.forceRedirected = false;
 
-        // 1. Facilitator speaks & decides next speakers or concludes
+        // 1. Captain silently monitors the room and decides: silent_next | steer | conclude
+        session.phase = mustConclude ? "concluding" : "checking";
         session.currentSpeaker = normalized.facilitator;
         this.emitStatus(session);
 
@@ -277,39 +314,93 @@ export class ModeratorEngine {
               .map(([k, v]) => `${k}=${v}`)
               .join("；")}。`
           : "";
+
+        const publishCaptainMessage = (
+          content: string,
+          part: "open" | "facilitate" | "conclude",
+          focus: string | undefined,
+          meta: { model: string | null; effort: string | null; durationMs: number }
+        ) => {
+          const clean = content.trim();
+          if (!clean) return;
+          const m = this.db.insertMessage({
+            conversationId,
+            role: "assistant",
+            agentId: normalized.facilitator,
+            model: meta.model,
+            effort: meta.effort,
+            capability: "chat_only",
+            status: "done",
+            content: clean,
+            durationMs: meta.durationMs,
+            moderatorMeta: { round, part, focus },
+          });
+          this.events.publish({ type: "message.upsert", message: m });
+        };
+
+        // If user clicked "收口总结" or hit the final safety round, stream a clean post-meeting summary visibly!
+        if (mustConclude) {
+          const concludePrompt = this.chatEngine.buildContextPrompt(latestConv, normalized.facilitator, "chat_only", {
+            extraInstruction: [
+              `你现在是本群的「主理人」，讨论即将结束，请给出一份清晰精炼的「会后总结」（不需要写控制块）。`,
+              `讨论目标：${normalized.goal}`,
+              interjectNote,
+              `格式要求（简洁有力，控制在 250~400 字）：`,
+              `1. 核心交锋点（双方真正在争的 1~2 个本质分歧）`,
+              `2. 各方最有价值的洞察（简短提炼，不流水账）`,
+              `3. 会后结论 / 可落地建议`,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          });
+          try {
+            await this.chatEngine.executeAgentTurn({
+              conversationId,
+              agentId: normalized.facilitator,
+              prompt: concludePrompt,
+              capabilityOverride: "chat_only",
+              modelOverride: normalized.facilitatorModel,
+              effortOverride: normalized.facilitatorEffort,
+              moderatorMeta: { round, part: "conclude" },
+              displayTransform: (raw) => parseModeratorDecision(raw).displayText || raw.trim(),
+            });
+          } catch (err) {
+            const notice = this.db.insertMessage({
+              conversationId,
+              role: "system",
+              content: `主理人会后总结中断：${err instanceof Error ? err.message : String(err)}`,
+            });
+            this.events.publish({ type: "message.upsert", message: notice });
+          }
+          break;
+        }
+
+        // Silent director check: Captain DOES NOT speak every round!
         const facilitatorInstruction = [
-          `你现在是本群的「主理人」（第 ${round} 轮）。讨论目标：${normalized.goal}`,
+          `你现在是本群的「隐形主理人（旁听控场）」（第 ${round} 轮）。讨论目标：${normalized.goal}`,
           `可选发言成员 ID：${normalized.participants.join(", ")}。${stanceSummary}`,
           interjectNote,
-          isLastRound
-            ? "讨论已经历充分交锋，请用简明犀利的 4~6 句话做最终总结，并在回复最末尾附上控制块。"
-            : round <= 3
-              ? "【主持铁律】讨论才刚开始深入，**不要急着总结收尾！**只需用 1~2 句极简的话抓住刚才双方没回应的痛点或新矛盾，把麦交回给双方继续交锋（除非用户刚刚明确插话要求立刻结束，否则 next 必须选 \"continue\"，speakers 填上参与辩论的成员 ID）。千万别自己长篇大论抢辩手的戏！"
-              : "【主持铁律】先判断双方是否真的聊透了：只要刚才还有一方抛出了未回应的尖锐质问、新案例或分歧仍在升级，就用 1~2 句极简串场把麦交回去继续打（选 \"continue\"）；**只有当双方明显开始车轱辘话重复旧观点、再聊已无新意，或已达成实质共识时**，才选 \"conclude\" 并给出 4~6 句最终总结。",
-          '必须在回复最末尾附上如下格式的控制块（不要解释这个块）：\n```moderator-json\n{"next":"continue"或"conclude","speakers":["member_id"],"focus":"本轮聚焦点"}\n```',
+          `【核心控场原则 — 绝对不要每轮都跳出来总结！】`,
+          `1. **silent_next（默认首选）**：只要成员们目前紧扣主题、有来有回在交锋（特别是前 3 轮刚开始深入时），你应该保持静默不发言，让成员直接接着互怼/深聊！message 留空 ""，只在 focus 里写一句给下一轮的隐形聚焦提示即可。`,
+          `2. **steer（按需简短牵引）**：只有在出现「有人跑偏话题」「双方各说各话没接对方痛点」「讨论卡住需要切入更深一层」或「用户刚刚插话需要转方向」时，才选 steer，并在 message 里写 **1~2 句精炼插播语**拉回主线（绝对不要做长总结！）。`,
+          `3. **conclude（会后总结）**：只有在第 4 轮之后、双方观点明显开始车轱辘话重复旧论点、再聊已无新意或已达成实质共识（或用户插话明确要求结束）时，才选 conclude，并在 message 里写一份精炼的「会后总结」（核心分歧 + 双方精华洞察 + 最终结论，250~400 字）。`,
+          `只输出一个严格的 JSON 代码块（不要在代码块外废话）：\n\`\`\`moderator-json\n{"action":"silent_next"或"steer"或"conclude","speakers":["member_id"],"focus":"下一轮聚焦点","message":"仅 steer 或 conclude 时填写要发到群里的话，silent_next 必须为空字符串"}\n\`\`\``,
         ]
           .filter(Boolean)
           .join("\n");
 
-        const facPrompt = this.chatEngine.buildContextPrompt(latestConv, normalized.facilitator, capability, {
+        const facPrompt = this.chatEngine.buildContextPrompt(latestConv, normalized.facilitator, "chat_only", {
           extraInstruction: facilitatorInstruction,
         });
 
-        let rawFacilitatorOutput = "";
-        let facMsg;
+        let silentRes;
         try {
-          facMsg = await this.chatEngine.executeAgentTurn({
+          silentRes = await this.chatEngine.runSilentPrompt({
             conversationId,
             agentId: normalized.facilitator,
             prompt: facPrompt,
-            capabilityOverride: capability,
             modelOverride: normalized.facilitatorModel,
             effortOverride: normalized.facilitatorEffort,
-            moderatorMeta: { round, part: round === 1 ? "open" : isLastRound ? "conclude" : "facilitate" },
-            displayTransform: (raw) => {
-              rawFacilitatorOutput = raw;
-              return parseModeratorDecision(raw).displayText;
-            },
           });
         } catch (err) {
           const notice = this.db.insertMessage({
@@ -322,7 +413,14 @@ export class ModeratorEngine {
         }
 
         if (session.stopped) break;
-        // If user force-interjected while facilitator was speaking, grant bonus wrap-up round if on last round
+        if (session.concludeRequested) {
+          // Immediately run one wrap-up round on next loop iteration
+          if (isLastRound && !bonusGranted) {
+            effectiveMaxRounds += 1;
+            bonusGranted = true;
+          }
+          continue;
+        }
         if (session.forceRedirected || session.generation !== roundGen) {
           if (isLastRound && !bonusGranted) {
             effectiveMaxRounds += 1;
@@ -330,22 +428,35 @@ export class ModeratorEngine {
           }
           continue;
         }
-        if (facMsg.status === "error") {
-          break;
-        }
-
-        const parsed = parseModeratorDecision(rawFacilitatorOutput || facMsg.content);
-        const shouldConclude = isLastRound || parsed.decision?.next === "conclude";
-
-        if (shouldConclude) {
-          const concludedMsg = this.db.updateMessage(facMsg.id, {
-            moderatorMeta: { round, part: "conclude", focus: parsed.decision?.focus },
+        if (silentRes.status === "error") {
+          const notice = this.db.insertMessage({
+            conversationId,
+            role: "system",
+            content: `主理人旁听异常，已暂停：${silentRes.errorText || "未知错误"}`,
           });
-          if (concludedMsg) this.events.publish({ type: "message.upsert", message: concludedMsg });
+          this.events.publish({ type: "message.upsert", message: notice });
           break;
         }
 
-        // 2. Pick speakers (run them CONCURRENTLY in each round for fast collaboration!)
+        const parsed = parseModeratorDecision(silentRes.content);
+        const action: ModeratorAction = parsed.decision?.action ?? (parsed.displayText ? "steer" : "silent_next");
+
+        // Handle conclude
+        if (action === "conclude") {
+          const summaryText = parsed.decision?.message || parsed.displayText || "本轮讨论已达成共识并收口。";
+          publishCaptainMessage(summaryText, "conclude", parsed.decision?.focus, silentRes);
+          break;
+        }
+
+        // Only post a visible Captain bubble when steering (or opening round 1 when moderator.start was called directly)
+        if (action === "steer" || (round === 1 && startRound === 1) || hadInterject) {
+          const steerText = parsed.decision?.message || parsed.displayText;
+          if (steerText) {
+            publishCaptainMessage(steerText, round === 1 && startRound === 1 ? "open" : "facilitate", parsed.decision?.focus, silentRes);
+          }
+        }
+        // When action === "silent_next": ZERO Captain bubble posted! Participants clash cleanly back-to-back!
+
         const requestedSpeakers = (parsed.decision?.speakers ?? []).filter((id) =>
           normalized.participants.includes(id)
         );

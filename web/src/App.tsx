@@ -397,6 +397,12 @@ export function App() {
               onSend={handleSend}
               onStartCaptain={handleStartCaptain}
               onInterject={handleInterject}
+              onConcludeModerator={() => {
+                void api
+                  .concludeModerator(hub.activeId)
+                  .then(() => hub.showToast("已通知主理人收口并生成会后总结"))
+                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "操作失败"));
+              }}
               onStopModerator={() => void api.stopModerator(hub.activeId)}
               onExecuteCommand={(id, arg) => void handleExecuteCommand(id, arg)}
               onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}

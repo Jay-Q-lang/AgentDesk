@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
+  CheckCircle2,
   ChevronDown,
   Crown,
   Maximize2,
@@ -47,6 +48,7 @@ export function Composer({
   onSend,
   onStartCaptain,
   onInterject,
+  onConcludeModerator,
   onStopModerator,
   onExecuteCommand,
   onLoadModels,
@@ -70,6 +72,7 @@ export function Composer({
   onSend: (text: string) => Promise<void>;
   onStartCaptain: (goal: string) => Promise<void>;
   onInterject: (text: string, mode: "gentle" | "force") => Promise<void>;
+  onConcludeModerator: () => void;
   onStopModerator: () => void;
   onExecuteCommand: (cmdId: string, argText: string) => void;
   onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
@@ -489,22 +492,40 @@ export function Composer({
 
           {moderatorStatus.running && (
             <div
-              className="mb-1.5 flex items-center justify-between rounded-xl px-3 py-1.5 text-xs"
+              className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs"
               style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
             >
               <span className="flex items-center gap-2 font-medium">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-current" />
-                主理人正在主持讨论（第 {moderatorStatus.round} 轮）· 输入即可随时插话，聊透自动收口
+                {moderatorStatus.phase === "concluding"
+                  ? "主理人正在生成会后总结…"
+                  : moderatorStatus.phase === "checking"
+                    ? `主理人静默旁听研判中（第 ${moderatorStatus.round} 轮）· 偏题时自动牵引`
+                    : `自由交锋中（第 ${moderatorStatus.round} 轮）· 输入即可随时插话`}
               </span>
-              <button
-                type="button"
-                onClick={onStopModerator}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:bg-black/5"
-                style={{ color: "var(--hub-danger)" }}
-              >
-                <Square size={10} fill="currentColor" />
-                停止
-              </button>
+              <div className="flex items-center gap-1.5">
+                {moderatorStatus.phase !== "concluding" && (
+                  <button
+                    type="button"
+                    onClick={onConcludeModerator}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:bg-black/5"
+                    style={{ color: "var(--hub-accent)" }}
+                    title="立刻结束讨论并让主理人输出会后总结"
+                  >
+                    <CheckCircle2 size={11} />
+                    会后总结
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onStopModerator}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:bg-black/5"
+                  style={{ color: "var(--hub-danger)" }}
+                >
+                  <Square size={10} fill="currentColor" />
+                  停止
+                </button>
+              </div>
             </div>
           )}
 
