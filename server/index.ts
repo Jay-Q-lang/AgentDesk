@@ -1,0 +1,701 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import QRCode from "qrcode";
+import { getAdapter } from "./adapters/index.ts";
+import type { CliAdapter } from "./adapters/types.ts";
+import {
+  assertPathWithin,
+  guessMime,
+  listRecentWorkFiles,
+  saveConversationUpload,
+} from "./artifacts.ts";
+import { AuthManager, isDirectLoopback, isHttpsRequest } from "./auth.ts";
+import { ChatEngine } from "./chatEngine.ts";
+import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
+import { HubDb } from "./db.ts";
+import { EventBus } from "./events.ts";
+import { ModeratorEngine } from "./moderator.ts";
+import { discoverNetworkUrls } from "./network.ts";
+import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
+import { scanLocalSkills } from "./skills.ts";
+import type { AgentCapability, AgentId, AgentPowerState, ModeratorConfig } from "./types.ts";
+
+const MAX_BODY_BYTES = 18 * 1024 * 1024; // 18MB (covers ~12MB base64 file uploads)
+
+export interface HubServerOptions {
+  dataDir?: string;
+  defaultWorkDir?: string;
+  webDistDir?: string;
+  port?: number;
+  adapterResolver?: (id: AgentId) => CliAdapter | null;
+}
+
+function sendJson(res: ServerResponse, status: number, data: unknown, extraHeaders: Record<string, string> = {}): void {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new Error("请求体过大（上限 18MB）"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+async function readJson<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+  const buf = await readBody(req);
+  if (buf.length === 0) return {} as T;
+  return JSON.parse(buf.toString("utf8")) as T;
+}
+
+function isAgentId(v: string): v is AgentId {
+  return (ALL_AGENT_IDS as readonly string[]).includes(v);
+}
+
+function serveStatic(webDistDir: string, reqPath: string, res: ServerResponse): void {
+  if (!fs.existsSync(webDistDir)) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("前端尚未构建，请运行 npm run build");
+    return;
+  }
+  const cleanPath = reqPath === "/" ? "/index.html" : reqPath.split("?")[0];
+  let target = path.resolve(webDistDir, `.${cleanPath}`);
+  const rootResolved = path.resolve(webDistDir);
+  if (!target.toLowerCase().startsWith(rootResolved.toLowerCase())) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
+  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+    target = path.join(rootResolved, "index.html");
+  }
+  if (!fs.existsSync(target)) {
+    res.writeHead(404);
+    res.end("Not Found");
+    return;
+  }
+  const mime = guessMime(target);
+  const isAsset = cleanPath.startsWith("/assets/");
+  res.writeHead(200, {
+    "Content-Type": mime,
+    "Cache-Control": isAsset ? "public, max-age=31536000, immutable" : "no-cache",
+  });
+  fs.createReadStream(target).pipe(res);
+}
+
+export function createHubServer(options: HubServerOptions = {}) {
+  const dataDir = options.dataDir ?? "D:\\work\\openclaw-hub\\data\\hub";
+  const defaultWorkDir = options.defaultWorkDir ?? DEFAULT_WORK_DIR;
+  const webDistDir = options.webDistDir ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/web");
+  const port = options.port ?? Number(process.env.HUB_PORT || 3220);
+  const adapterResolver = options.adapterResolver ?? getAdapter;
+
+  fs.mkdirSync(dataDir, { recursive: true });
+  const configPath = path.join(dataDir, "config.json");
+  const dbPath = path.join(dataDir, "hub.sqlite3");
+  const uploadsDir = path.join(dataDir, "uploads");
+  const runsDir = path.join(dataDir, "runs");
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+
+  // Zero-network, zero-CLI-spawn boot!
+  const initialConfig = loadConfig(configPath);
+  const powerGate = new PowerGate(configPath, initialConfig);
+  const db = new HubDb(dbPath, defaultWorkDir);
+  const events = new EventBus();
+  const auth = new AuthManager(() => powerGate.getConfig());
+  const chatEngine = new ChatEngine({
+    db,
+    powerGate,
+    events,
+    uploadsRoot: uploadsDir,
+    runsDir,
+    adapterResolver,
+  });
+  const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
+
+  const server = http.createServer(async (req, res) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const url = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
+    const pathname = url.pathname;
+
+    try {
+      if (!pathname.startsWith("/api/")) {
+        if (method !== "GET" && method !== "HEAD") {
+          sendJson(res, 405, { error: "Method Not Allowed" });
+          return;
+        }
+        serveStatic(webDistDir, pathname, res);
+        return;
+      }
+
+      // Auth status & login/logout endpoints (always reachable before auth guard)
+      if (pathname === "/api/auth/status" && method === "GET") {
+        const direct = isDirectLoopback(req);
+        const authed = auth.isAuthenticated(req);
+        sendJson(res, 200, { authenticated: authed, directLoopback: direct });
+        return;
+      }
+      if (pathname === "/api/auth/login" && method === "POST") {
+        const body = await readJson<{ pin?: string }>(req);
+        const cookie = auth.loginWithPin(String(body.pin ?? ""), isHttpsRequest(req));
+        if (!cookie) {
+          sendJson(res, 401, { error: "访问口令错误" });
+          return;
+        }
+        sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
+        return;
+      }
+      if (pathname === "/api/auth/logout" && method === "POST") {
+        sendJson(res, 200, { ok: true }, { "Set-Cookie": auth.clearSessionCookie() });
+        return;
+      }
+
+      // Auth guard for all remaining /api/* routes
+      if (!auth.isAuthenticated(req)) {
+        sendJson(res, 401, { error: "需要输入访问口令", code: "AUTH_REQUIRED" });
+        return;
+      }
+
+      // SSE Stream
+      if (pathname === "/api/events" && method === "GET") {
+        const lastId = Number(req.headers["last-event-id"] ?? url.searchParams.get("lastEventId") ?? 0);
+        events.subscribe(res, Number.isFinite(lastId) ? lastId : 0);
+        return;
+      }
+
+      // Network & Manual Egress IP
+      if (pathname === "/api/network/info" && method === "GET") {
+        const actualPort = (server.address() as { port?: number } | null)?.port ?? port;
+        const net = discoverNetworkUrls(actualPort);
+        const primaryMobileUrl = net.tailscaleUrls[0] ?? net.lanUrls[0] ?? net.localUrl;
+        const qrSvg = await QRCode.toString(primaryMobileUrl, { type: "svg", margin: 1, width: 180 });
+        sendJson(res, 200, {
+          ...net,
+          primaryMobileUrl,
+          qrSvg,
+          lastEgressIp: powerGate.getLastEgressIp(),
+          directLoopback: isDirectLoopback(req),
+        });
+        return;
+      }
+      if (pathname === "/api/network/egress-ip" && method === "POST") {
+        const info = await powerGate.fetchEgressIp();
+        sendJson(res, 200, info);
+        return;
+      }
+
+      // Settings
+      if (pathname === "/api/settings" && method === "GET") {
+        const cfg = powerGate.getConfig();
+        const direct = isDirectLoopback(req);
+        sendJson(res, 200, {
+          theme: cfg.theme,
+          defaultWorkDir: cfg.defaultWorkDir,
+          workDirWhitelist: cfg.workDirWhitelist,
+          safeSkillDirs: cfg.safeSkillDirs,
+          powerOffAllOnBoot: cfg.powerOffAllOnBoot,
+          accessPin: direct ? cfg.accessPin : undefined,
+          directLoopback: direct,
+        });
+        return;
+      }
+      if (pathname === "/api/settings" && method === "PATCH") {
+        const body = await readJson<{
+          theme?: "light" | "dark";
+          defaultWorkDir?: string;
+          safeSkillDirs?: string[];
+          powerOffAllOnBoot?: boolean;
+          newPin?: string;
+        }>(req);
+        let next = { ...powerGate.getConfig() };
+        if (body.theme === "light" || body.theme === "dark") next.theme = body.theme;
+        if (typeof body.powerOffAllOnBoot === "boolean") next.powerOffAllOnBoot = body.powerOffAllOnBoot;
+        if (typeof body.defaultWorkDir === "string" && body.defaultWorkDir.trim()) {
+          if (!isDirectLoopback(req)) {
+            sendJson(res, 403, { error: "修改默认工作目录仅允许本机操作" });
+            return;
+          }
+          next.defaultWorkDir = body.defaultWorkDir.trim();
+        }
+        if (Array.isArray(body.safeSkillDirs)) {
+          if (!isDirectLoopback(req)) {
+            sendJson(res, 403, { error: "修改技能目录仅允许本机操作" });
+            return;
+          }
+          next.safeSkillDirs = body.safeSkillDirs.filter((s) => typeof s === "string" && s.trim());
+        }
+        if (typeof body.newPin === "string" && body.newPin.trim()) {
+          if (!isDirectLoopback(req)) {
+            sendJson(res, 403, { error: "修改访问口令仅允许本机操作" });
+            return;
+          }
+          next = updatePin(next, body.newPin);
+        }
+        powerGate.replaceConfig(next);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // Agents & Power Gate
+      if (pathname === "/api/agents" && method === "GET") {
+        sendJson(res, 200, { agents: powerGate.listAgents() });
+        return;
+      }
+
+      const agentPowerMatch = /^\/api\/agents\/([^/]+)\/power$/.exec(pathname);
+      if (agentPowerMatch && method === "POST") {
+        const id = decodeURIComponent(agentPowerMatch[1]);
+        if (!isAgentId(id)) {
+          sendJson(res, 404, { error: "未知的 AI 成员" });
+          return;
+        }
+        const body = await readJson<{ power?: AgentPowerState }>(req);
+        if (body.power !== "on" && body.power !== "off") {
+          sendJson(res, 400, { error: "power 必须为 on 或 off" });
+          return;
+        }
+        const updated = powerGate.setPower(id, body.power, () => chatEngine.abortAgent(id));
+        events.publish({ type: "agents.changed", agents: powerGate.listAgents() });
+        sendJson(res, 200, { agent: updated, agents: powerGate.listAgents() });
+        return;
+      }
+
+      const agentModelsMatch = /^\/api\/agents\/([^/]+)\/models$/.exec(pathname);
+      if (agentModelsMatch && method === "GET") {
+        const id = decodeURIComponent(agentModelsMatch[1]);
+        if (!isAgentId(id)) {
+          sendJson(res, 404, { error: "未知的 AI 成员" });
+          return;
+        }
+        powerGate.assertCallable(id);
+        const adapter = adapterResolver(id);
+        if (!adapter) {
+          sendJson(res, 403, { error: "该 AI 无可用适配器", code: "AGENT_LOCKED" });
+          return;
+        }
+        const force = url.searchParams.get("refresh") === "1";
+        const list = await adapter.listModels(powerGate.getConfig().defaultWorkDir, force);
+        sendJson(res, 200, list);
+        return;
+      }
+
+      const agentPatchMatch = /^\/api\/agents\/([^/]+)$/.exec(pathname);
+      if (agentPatchMatch && method === "PATCH") {
+        const id = decodeURIComponent(agentPatchMatch[1]);
+        if (!isAgentId(id)) {
+          sendJson(res, 404, { error: "未知的 AI 成员" });
+          return;
+        }
+        const body = await readJson<{ capability?: AgentCapability; model?: string; effort?: string }>(req);
+        if (body.capability === "work_chat" || body.capability === "chat_only") {
+          powerGate.setCapability(id, body.capability);
+        }
+        if (body.model !== undefined || body.effort !== undefined) {
+          powerGate.setModel(id, body.model, body.effort);
+        }
+        events.publish({ type: "agents.changed", agents: powerGate.listAgents() });
+        sendJson(res, 200, { agent: powerGate.getAgent(id), agents: powerGate.listAgents() });
+        return;
+      }
+
+      // Conversations
+      if (pathname === "/api/conversations" && method === "GET") {
+        sendJson(res, 200, { conversations: db.listConversations() });
+        return;
+      }
+      if (pathname === "/api/conversations" && method === "POST") {
+        const body = await readJson<{ title?: string; workDir?: string; isPinned?: boolean }>(req);
+        const conv = db.createConversation({
+          title: body.title?.trim() || "新话题",
+          workDir: body.workDir?.trim() || powerGate.getConfig().defaultWorkDir,
+          isPinned: Boolean(body.isPinned),
+        });
+        events.publish({ type: "conversation.upsert", conversation: conv });
+        sendJson(res, 201, { conversation: conv });
+        return;
+      }
+
+      const convDetailMatch = /^\/api\/conversations\/([^/]+)$/.exec(pathname);
+      if (convDetailMatch) {
+        const id = decodeURIComponent(convDetailMatch[1]);
+        if (method === "GET") {
+          const conv = db.getConversation(id);
+          if (!conv) {
+            sendJson(res, 404, { error: "会话不存在" });
+            return;
+          }
+          sendJson(res, 200, {
+            conversation: conv,
+            messages: db.listMessages(id),
+            artifacts: db.listArtifacts(id),
+            memories: db.listMemories(id),
+            tasks: db.listTasks(id),
+            moderatorStatus: moderator.getStatus(id),
+          });
+          return;
+        }
+        if (method === "PATCH") {
+          const body = await readJson<{
+            title?: string;
+            isPinned?: boolean;
+            workDir?: string;
+            activeAgents?: AgentId[];
+          }>(req);
+          const updated = db.updateConversation(id, body);
+          if (!updated) {
+            sendJson(res, 404, { error: "会话不存在" });
+            return;
+          }
+          events.publish({ type: "conversation.upsert", conversation: updated });
+          sendJson(res, 200, { conversation: updated });
+          return;
+        }
+        if (method === "DELETE") {
+          moderator.stop(id);
+          chatEngine.abortConversation(id);
+          db.deleteConversation(id);
+          events.publish({ type: "conversation.delete", conversationId: id });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // Send message
+      const convMsgsMatch = /^\/api\/conversations\/([^/]+)\/messages$/.exec(pathname);
+      if (convMsgsMatch && method === "POST") {
+        const id = decodeURIComponent(convMsgsMatch[1]);
+        const body = await readJson<{
+          text?: string;
+          targetAgents?: AgentId[];
+          quoteMessageId?: string | null;
+          attachmentIds?: string[];
+          skillPrompt?: string;
+          sourceChannel?: "web" | "mobile";
+        }>(req);
+        const result = await chatEngine.sendUserMessage(id, {
+          text: String(body.text ?? ""),
+          targetAgents: body.targetAgents,
+          quoteMessageId: body.quoteMessageId,
+          attachmentIds: body.attachmentIds,
+          skillPrompt: body.skillPrompt,
+          sourceChannel: body.sourceChannel ?? "web",
+        });
+        // Detach promise errors cleanly (errors are persisted per message)
+        void result.done.catch(() => {});
+        sendJson(res, 202, { userMessage: result.userMessage, targets: result.targets });
+        return;
+      }
+
+      // Stop a running message
+      const msgStopMatch = /^\/api\/messages\/([^/]+)\/stop$/.exec(pathname);
+      if (msgStopMatch && method === "POST") {
+        const msgId = decodeURIComponent(msgStopMatch[1]);
+        const stopped = chatEngine.stopMessage(msgId);
+        sendJson(res, 200, { stopped });
+        return;
+      }
+
+      // Peer review
+      const peerMatch = /^\/api\/conversations\/([^/]+)\/peer-review$/.exec(pathname);
+      if (peerMatch && method === "POST") {
+        const id = decodeURIComponent(peerMatch[1]);
+        const body = await readJson<{ anchorMessageId?: string }>(req);
+        const run = chatEngine.triggerPeerReview(id, body.anchorMessageId);
+        void run.done.catch(() => {});
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      // Split hall to topic
+      const splitMatch = /^\/api\/conversations\/([^/]+)\/split$/.exec(pathname);
+      if (splitMatch && method === "POST") {
+        const body = await readJson<{ fromMessageId?: string; title?: string }>(req);
+        const topic = chatEngine.splitHallToTopic(body.fromMessageId, body.title);
+        sendJson(res, 201, { conversation: topic });
+        return;
+      }
+
+      // Branch from conversation with memory inheritance
+      const branchMatch = /^\/api\/conversations\/([^/]+)\/branch$/.exec(pathname);
+      if (branchMatch && method === "POST") {
+        const id = decodeURIComponent(branchMatch[1]);
+        const body = await readJson<{ anchorMessageId?: string; title?: string }>(req);
+        const branch = chatEngine.branchFromConversation(id, body.anchorMessageId, body.title);
+        sendJson(res, 201, { conversation: branch });
+        return;
+      }
+
+      // Moderator start / interject / stop
+      const modStartMatch = /^\/api\/conversations\/([^/]+)\/moderator\/start$/.exec(pathname);
+      if (modStartMatch && method === "POST") {
+        const id = decodeURIComponent(modStartMatch[1]);
+        const body = await readJson<{ config: ModeratorConfig; topic?: string }>(req);
+        if (!body.config) {
+          sendJson(res, 400, { error: "缺少主理人配置" });
+          return;
+        }
+        // Validate facilitator upfront so errors return 403/400 synchronously
+        powerGate.assertCallable(body.config.facilitator);
+        void moderator.start(id, body.config, body.topic).catch(() => {});
+        sendJson(res, 202, { ok: true, status: moderator.getStatus(id) });
+        return;
+      }
+
+      const modInterjectMatch = /^\/api\/conversations\/([^/]+)\/moderator\/interject$/.exec(pathname);
+      if (modInterjectMatch && method === "POST") {
+        const id = decodeURIComponent(modInterjectMatch[1]);
+        const body = await readJson<{ text?: string; mode?: "gentle" | "force" }>(req);
+        moderator.interject(id, String(body.text ?? ""), body.mode === "force" ? "force" : "gentle");
+        sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
+        return;
+      }
+
+      const modStopMatch = /^\/api\/conversations\/([^/]+)\/moderator\/stop$/.exec(pathname);
+      if (modStopMatch && method === "POST") {
+        const id = decodeURIComponent(modStopMatch[1]);
+        moderator.stop(id);
+        sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
+        return;
+      }
+
+      // Uploads (JSON base64 for simplicity across desktop & mobile browsers)
+      const uploadMatch = /^\/api\/conversations\/([^/]+)\/uploads$/.exec(pathname);
+      if (uploadMatch && method === "POST") {
+        const convId = decodeURIComponent(uploadMatch[1]);
+        if (!db.getConversation(convId)) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const body = await readJson<{ name?: string; dataBase64?: string }>(req);
+        if (!body.name || !body.dataBase64) {
+          sendJson(res, 400, { error: "缺少文件名或文件内容" });
+          return;
+        }
+        const b64 = body.dataBase64.includes(",") ? body.dataBase64.split(",").pop()! : body.dataBase64;
+        const bytes = Buffer.from(b64, "base64");
+        const saved = saveConversationUpload(uploadsDir, convId, body.name, bytes);
+        const artifact = db.insertArtifact({
+          conversationId: convId,
+          path: saved.path,
+          name: saved.name,
+          mime: saved.mime,
+          size: saved.size,
+          kind: "upload",
+        });
+        events.publish({ type: "artifact.created", artifact });
+        sendJson(res, 201, { artifact });
+        return;
+      }
+
+      // Recent workspace files & register ad-hoc file for preview
+      const recentFilesMatch = /^\/api\/conversations\/([^/]+)\/recent-files$/.exec(pathname);
+      if (recentFilesMatch && method === "GET") {
+        const convId = decodeURIComponent(recentFilesMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        sendJson(res, 200, { files: listRecentWorkFiles(conv.workDir, 30) });
+        return;
+      }
+
+      const previewFileMatch = /^\/api\/conversations\/([^/]+)\/preview-file$/.exec(pathname);
+      if (previewFileMatch && method === "POST") {
+        const convId = decodeURIComponent(previewFileMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const body = await readJson<{ path?: string }>(req);
+        const safePath = assertPathWithin(String(body.path ?? ""), [conv.workDir]);
+        const st = fs.statSync(safePath);
+        const existing = db.listArtifacts(convId).find((a) => a.path.toLowerCase() === safePath.toLowerCase());
+        const artifact =
+          existing ??
+          db.insertArtifact({
+            conversationId: convId,
+            path: safePath,
+            name: path.basename(safePath),
+            mime: guessMime(safePath),
+            size: st.size,
+            kind: "output",
+          });
+        sendJson(res, 200, { artifact });
+        return;
+      }
+
+      // Artifact content & host open
+      const artContentMatch = /^\/api\/artifacts\/([^/]+)\/content$/.exec(pathname);
+      if (artContentMatch && method === "GET") {
+        const artId = decodeURIComponent(artContentMatch[1]);
+        const art = db.getArtifact(artId);
+        if (!art) {
+          sendJson(res, 404, { error: "产物不存在" });
+          return;
+        }
+        const conv = db.getConversation(art.conversationId);
+        if (!conv) {
+          sendJson(res, 404, { error: "关联会话不存在" });
+          return;
+        }
+        const allowedRoots = [conv.workDir, path.join(uploadsDir, conv.id)];
+        let safePath: string;
+        try {
+          safePath = assertPathWithin(art.path, allowedRoots);
+        } catch {
+          sendJson(res, 403, { error: "禁止访问工作目录之外的路径" });
+          return;
+        }
+        if (!fs.existsSync(safePath)) {
+          sendJson(res, 404, { error: "磁盘文件已不存在" });
+          return;
+        }
+        const download = url.searchParams.get("download") === "1";
+        res.writeHead(200, {
+          "Content-Type": art.mime || guessMime(safePath),
+          "Content-Disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(art.name)}`,
+          "Cache-Control": "no-store",
+        });
+        fs.createReadStream(safePath).pipe(res);
+        return;
+      }
+
+      const artOpenHostMatch = /^\/api\/artifacts\/([^/]+)\/open-host$/.exec(pathname);
+      if (artOpenHostMatch && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "仅允许电脑本机直连时调用宿主机打开文件" });
+          return;
+        }
+        const artId = decodeURIComponent(artOpenHostMatch[1]);
+        const art = db.getArtifact(artId);
+        if (!art) {
+          sendJson(res, 404, { error: "产物不存在" });
+          return;
+        }
+        const conv = db.getConversation(art.conversationId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const safePath = assertPathWithin(art.path, [conv.workDir, path.join(uploadsDir, conv.id)]);
+        spawn("explorer.exe", [safePath], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // Memories
+      if (pathname === "/api/memories" && method === "GET") {
+        const convId = url.searchParams.get("conversationId") ?? undefined;
+        sendJson(res, 200, { memories: db.listMemories(convId) });
+        return;
+      }
+      if (pathname === "/api/memories" && method === "POST") {
+        const body = await readJson<{ scope?: "global" | "conversation"; conversationId?: string; content?: string }>(req);
+        if (!body.content?.trim()) {
+          sendJson(res, 400, { error: "记忆内容不能为空" });
+          return;
+        }
+        const mem = db.insertMemory({
+          scope: body.scope === "global" ? "global" : "conversation",
+          conversationId: body.conversationId ?? null,
+          content: body.content.trim(),
+        });
+        events.publish({ type: "memory.changed", conversationId: mem.conversationId });
+        sendJson(res, 201, { memory: mem });
+        return;
+      }
+      const memDelMatch = /^\/api\/memories\/([^/]+)$/.exec(pathname);
+      if (memDelMatch && method === "DELETE") {
+        db.deleteMemory(decodeURIComponent(memDelMatch[1]));
+        events.publish({ type: "memory.changed" });
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // Safe local skills
+      if (pathname === "/api/skills" && method === "GET") {
+        const skills = scanLocalSkills(powerGate.getConfig().safeSkillDirs);
+        sendJson(res, 200, { skills });
+        return;
+      }
+
+      // Task log reader
+      const taskLogMatch = /^\/api\/tasks\/([^/]+)\/log$/.exec(pathname);
+      if (taskLogMatch && method === "GET") {
+        const taskId = decodeURIComponent(taskLogMatch[1]);
+        const convId = url.searchParams.get("conversationId") ?? "";
+        const task = db.listTasks(convId, 50).find((t) => t.id === taskId);
+        if (!task?.logPath || !fs.existsSync(task.logPath)) {
+          sendJson(res, 200, { log: "（暂无详细日志）" });
+          return;
+        }
+        const safeLog = assertPathWithin(task.logPath, [runsDir]);
+        const text = fs.readFileSync(safeLog, "utf8").slice(-24_000);
+        sendJson(res, 200, { log: text });
+        return;
+      }
+
+      sendJson(res, 404, { error: "API 路由不存在" });
+    } catch (err) {
+      if (err instanceof AgentPowerOffError) {
+        sendJson(res, err.status, { error: err.message, code: err.code, agentId: err.agentId });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 400, { error: message });
+    }
+  });
+
+  const close = async () => {
+    events.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  };
+
+  return { server, db, powerGate, events, chatEngine, moderator, close };
+}
+
+// Direct CLI entrypoint
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const port = Number(process.env.HUB_PORT || 3220);
+  const host = process.env.HUB_HOST || "0.0.0.0";
+  const hub = createHubServer({ port });
+
+  hub.server.listen(port, host, () => {
+    const net = discoverNetworkUrls(port);
+    console.log(`[AI 协作室 Hub] 已启动，监听 ${host}:${port}`);
+    console.log(`  本机访问: ${net.localUrl}`);
+    if (net.tailscaleUrls.length) console.log(`  Tailscale: ${net.tailscaleUrls.join(", ")}`);
+    if (net.lanUrls.length) console.log(`  局域网:    ${net.lanUrls.join(", ")}`);
+    console.log(`  远程访问口令 (PIN): ${hub.powerGate.getConfig().accessPin}`);
+  });
+
+  const shutdown = () => {
+    void hub.close().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}

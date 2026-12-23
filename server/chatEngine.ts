@@ -463,7 +463,7 @@ export class ChatEngine {
     return { userMessage, targets, done };
   }
 
-  async triggerPeerReview(conversationId: string, anchorMessageId?: string): Promise<Promise<Message[]>> {
+  triggerPeerReview(conversationId: string, anchorMessageId?: string): { done: Promise<Message[]> } {
     const conv = this.db.getConversation(conversationId);
     if (!conv) throw new Error("会话不存在");
     const online = this.powerGate.onlineAgentIds();
@@ -492,7 +492,7 @@ export class ChatEngine {
         quoteMessageId: anchor.id,
       });
     });
-    return Promise.all(runs);
+    return { done: Promise.all(runs) };
   }
 
   stopMessage(messageId: string): boolean {
