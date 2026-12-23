@@ -229,6 +229,8 @@ export const api = {
     convId: string,
     input: {
       facilitatorId?: AgentId;
+      facilitatorModel?: string;
+      facilitatorEffort?: string;
       goal: string;
       requireApproval?: boolean;
       participants?: AgentId[];

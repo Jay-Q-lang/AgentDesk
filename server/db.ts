@@ -203,7 +203,9 @@ export class HubDb {
         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         round INTEGER NOT NULL DEFAULT 1,
         phase TEXT NOT NULL,
+        intent TEXT NOT NULL DEFAULT 'work',
         facilitator_id TEXT NOT NULL,
+        facilitator_model TEXT,
         goal TEXT NOT NULL,
         require_approval INTEGER NOT NULL DEFAULT 0,
         subtasks_json TEXT NOT NULL DEFAULT '[]',
@@ -215,6 +217,14 @@ export class HubDb {
 
       CREATE INDEX IF NOT EXISTS idx_orchestrations_conv ON orchestrations(conversation_id, created_at);
     `);
+
+    const orchCols = (this.db.prepare("PRAGMA table_info(orchestrations)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!orchCols.includes("intent")) {
+      this.db.exec("ALTER TABLE orchestrations ADD COLUMN intent TEXT NOT NULL DEFAULT 'work';");
+    }
+    if (!orchCols.includes("facilitator_model")) {
+      this.db.exec("ALTER TABLE orchestrations ADD COLUMN facilitator_model TEXT;");
+    }
   }
 
   private seedHall(defaultWorkDir: string): void {
@@ -614,7 +624,9 @@ export class HubDb {
       conversationId: String(row.conversation_id),
       round: Number(row.round ?? 1),
       phase: String(row.phase) as OrchestrationPhase,
+      intent: row.intent === "discuss" ? "discuss" : "work",
       facilitatorId: String(row.facilitator_id) as AgentId,
+      facilitatorModel: row.facilitator_model ? String(row.facilitator_model) : null,
       goal: String(row.goal ?? ""),
       requireApproval: Boolean(row.require_approval),
       subtasks: parseJson<OrchestrationSubtask[]>(row.subtasks_json, []),
@@ -630,7 +642,9 @@ export class HubDb {
     conversationId: string;
     round?: number;
     phase: OrchestrationPhase;
+    intent?: "work" | "discuss";
     facilitatorId: AgentId;
+    facilitatorModel?: string | null;
     goal: string;
     requireApproval: boolean;
     subtasks?: OrchestrationSubtask[];
@@ -640,15 +654,17 @@ export class HubDb {
     this.db
       .prepare(
         `INSERT INTO orchestrations
-         (id, conversation_id, round, phase, facilitator_id, goal, require_approval, subtasks_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, conversation_id, round, phase, intent, facilitator_id, facilitator_model, goal, require_approval, subtasks_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         input.conversationId,
         input.round ?? 1,
         input.phase,
+        input.intent ?? "work",
         input.facilitatorId,
+        input.facilitatorModel ?? null,
         input.goal,
         input.requireApproval ? 1 : 0,
         JSON.stringify(input.subtasks ?? []),
@@ -675,6 +691,7 @@ export class HubDb {
     patch: Partial<{
       round: number;
       phase: OrchestrationPhase;
+      intent: "work" | "discuss";
       subtasks: OrchestrationSubtask[];
       verdict: OrchestrationVerdict | null;
       errorText: string | null;
@@ -686,12 +703,13 @@ export class HubDb {
     this.db
       .prepare(
         `UPDATE orchestrations
-         SET round = ?, phase = ?, subtasks_json = ?, verdict_json = ?, error_text = ?, updated_at = ?
+         SET round = ?, phase = ?, intent = ?, subtasks_json = ?, verdict_json = ?, error_text = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
         patch.round ?? cur.round,
         patch.phase ?? cur.phase,
+        patch.intent ?? cur.intent ?? "work",
         JSON.stringify(patch.subtasks ?? cur.subtasks),
         patch.verdict !== undefined ? (patch.verdict ? JSON.stringify(patch.verdict) : null) : cur.verdict ? JSON.stringify(cur.verdict) : null,
         patch.errorText !== undefined ? patch.errorText : cur.errorText ?? null,

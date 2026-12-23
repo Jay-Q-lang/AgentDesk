@@ -6,7 +6,6 @@ import type {
   AgentRolePreset,
   Artifact,
   Message,
-  ModeratorConfig,
 } from "../../server/types";
 import { api, type LocalSkill } from "./api/client";
 import { AuthGate } from "./components/AuthGate";
@@ -178,42 +177,41 @@ export function App() {
     }
   };
 
-  const handleStartOrchestration = async (goal: string) => {
+  const captainId: AgentId = hub.settings?.orchestration.defaultFacilitator ?? "doubao";
+  const captainModel = hub.settings?.orchestration.facilitatorModel ?? "";
+  const captainEffort = hub.settings?.orchestration.facilitatorEffort ?? "";
+
+  const handleChangeCaptain = async (agentId: AgentId, model?: string, effort?: string) => {
+    try {
+      await api.patchSettings({
+        orchestration: {
+          defaultFacilitator: agentId,
+          ...(model !== undefined ? { facilitatorModel: model } : {}),
+          ...(effort !== undefined ? { facilitatorEffort: effort } : {}),
+        },
+      });
+      await hub.refreshSettings();
+      const agentName = hub.agents.find((a) => a.id === agentId)?.name ?? agentId;
+      hub.showToast(`主理人已设为 ${agentName}${model ? ` · ${model}` : "（跟随成员模型）"}`);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "切换主理人失败");
+    }
+  };
+
+  const handleStartCaptain = async (goal: string) => {
     try {
       const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
       await api.startOrchestration(hub.activeId, {
-        facilitatorId: hub.settings?.orchestration.defaultFacilitator,
+        facilitatorId: captainId,
+        facilitatorModel: captainModel || undefined,
+        facilitatorEffort: captainEffort || undefined,
         goal,
         requireApproval: hub.settings?.orchestration.requireApprovalBeforeDispatch,
         sourceChannel: isMobile ? "mobile" : "web",
       });
-      hub.showToast("已启动主理人分工并发编排");
+      hub.showToast("已交给主理人智能研判并调度");
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "启动分工失败");
-    }
-  };
-
-  const handleStartDebate = async (topic: string) => {
-    const online = hub.agents.filter((a) => !a.locked && a.power === "on");
-    if (online.length === 0) {
-      hub.showToast("请先在右上角电源启动至少一位 AI");
-      setPowerOpen(true);
-      return;
-    }
-    const defFac = hub.settings?.orchestration.defaultFacilitator;
-    const fac = online.some((a) => a.id === defFac) ? defFac! : online[0].id;
-    const cfg: ModeratorConfig = {
-      enabled: true,
-      facilitator: fac,
-      participants: online.map((a) => a.id),
-      maxRounds: hub.settings?.orchestration.defaultMaxRounds ?? 5,
-      allowWrite: false,
-    };
-    try {
-      await api.startModerator(hub.activeId, cfg, topic);
-      hub.showToast("主理人多轮辩论已开启，随时可插话");
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "开启辩论失败");
+      hub.showToast(err instanceof Error ? err.message : "启动主理人失败");
     }
   };
 
@@ -281,10 +279,10 @@ export function App() {
       hub.showToast("已记录到本话题相关记忆");
     } else if (cmdId === "cmd:moderator") {
       if (argText) {
-        await handleStartOrchestration(argText);
+        await handleStartCaptain(argText);
       } else {
-        setComposerMode("orchestrate");
-        hub.showToast("已切换到「主理人分工并发」模式，直接输入需求即可");
+        setComposerMode("captain");
+        hub.showToast("已切换到「主理人托管」模式，直接输入需求或议题即可");
       }
     }
   };
@@ -310,6 +308,10 @@ export function App() {
         <TopBar
           conversation={hub.activeConversation}
           agents={hub.agents}
+          modelsByAgent={hub.modelsByAgent}
+          captainId={captainId}
+          captainModel={captainModel}
+          captainEffort={captainEffort}
           moderatorStatus={hub.moderatorStatus}
           powerOpen={powerOpen}
           rightOpen={rightOpen}
@@ -319,12 +321,9 @@ export function App() {
           onRename={(title) => void api.patchConversation(hub.activeId, { title })}
           onChangeWorkDir={(workDir) => void api.patchConversation(hub.activeId, { workDir })}
           onBranch={() => void handleBranch(hub.activeId)}
-          onStartModerator={(cfg, topic) => {
-            void api
-              .startModerator(hub.activeId, cfg, topic)
-              .then(() => hub.showToast("主理人模式已启动，可随时插话"))
-              .catch((e) => hub.showToast(e instanceof Error ? e.message : "启动失败"));
-          }}
+          onChangeCaptain={(id, m, ef) => void handleChangeCaptain(id, m, ef)}
+          onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
+          onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
           onStopModerator={() => void api.stopModerator(hub.activeId)}
         />
 
@@ -386,6 +385,10 @@ export function App() {
               skills={hub.skills}
               mode={composerMode}
               onModeChange={setComposerMode}
+              captainId={captainId}
+              captainModel={captainModel}
+              captainEffort={captainEffort}
+              onChangeCaptain={(id, m, ef) => void handleChangeCaptain(id, m, ef)}
               sendShortcut={hub.settings?.orchestration.sendShortcut ?? "enter"}
               quoteMessage={quoteMessage}
               onClearQuote={() => setQuoteMessage(null)}
@@ -396,8 +399,7 @@ export function App() {
               onSelectSkill={setActiveSkill}
               moderatorStatus={hub.moderatorStatus}
               onSend={handleSend}
-              onStartOrchestration={handleStartOrchestration}
-              onStartDebate={handleStartDebate}
+              onStartCaptain={handleStartCaptain}
               onInterject={handleInterject}
               onStopModerator={() => void api.stopModerator(hub.activeId)}
               onExecuteCommand={(id, arg) => void handleExecuteCommand(id, arg)}

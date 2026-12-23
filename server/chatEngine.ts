@@ -72,6 +72,8 @@ export interface ExecuteAgentTurnOptions {
   agentId: AgentId;
   prompt: string | (() => string);
   capabilityOverride?: AgentCapability;
+  modelOverride?: string;
+  effortOverride?: string;
   quoteMessageId?: string | null;
   moderatorMeta?: ModeratorMessageMeta | null;
   displayTransform?: (raw: string) => string;
@@ -207,12 +209,14 @@ export class ChatEngine {
     if (!conv) throw new Error("会话不存在");
 
     const capability = options.capabilityOverride ?? agentCfg.capability;
+    const effectiveModelInit = options.modelOverride?.trim() || agentCfg.model || null;
+    const effectiveEffortInit = options.effortOverride?.trim() || agentCfg.effort || null;
     const msg = this.db.insertMessage({
       conversationId: conv.id,
       role: "assistant",
       agentId: options.agentId,
-      model: agentCfg.model ?? null,
-      effort: agentCfg.effort ?? null,
+      model: effectiveModelInit,
+      effort: effectiveEffortInit,
       capability,
       status: "running",
       content: "",
@@ -272,7 +276,9 @@ export class ChatEngine {
       let accContent = "";
       let accThinking = "";
       let steps = [...runningMsg.steps];
-      let latestModel = liveAgentCfg.model ?? null;
+      const effectiveModel = options.modelOverride?.trim() || liveAgentCfg.model;
+      const effectiveEffort = options.effortOverride?.trim() || liveAgentCfg.effort;
+      let latestModel = effectiveModel ?? null;
       let latestUsage = runningMsg.usage ?? null;
       let errorText: string | null = null;
       let doneReceived = false;
@@ -287,8 +293,8 @@ export class ChatEngine {
           prompt: resolvedPrompt,
           cwd: conv.workDir,
           capability,
-          model: liveAgentCfg.model,
-          effort: liveAgentCfg.effort,
+          model: effectiveModel,
+          effort: effectiveEffort,
           uploadDir: convUploadDir && fs.existsSync(convUploadDir) ? convUploadDir : undefined,
           logFile,
           signal: controller.signal,

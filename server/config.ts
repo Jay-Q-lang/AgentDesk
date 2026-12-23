@@ -92,8 +92,10 @@ export function defaultConfig(): HubConfig {
     powerOffAllOnBoot: false,
     orchestration: {
       defaultFacilitator: "doubao",
+      facilitatorModel: "",
+      facilitatorEffort: "",
       requireApprovalBeforeDispatch: false,
-      defaultMaxRounds: 5,
+      defaultMaxRounds: 8,
       sendShortcut: "enter",
     },
     accessPin,

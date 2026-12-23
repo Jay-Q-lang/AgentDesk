@@ -3,6 +3,7 @@ import path from "node:path";
 import { ChatEngine } from "./chatEngine.ts";
 import { HubDb } from "./db.ts";
 import { EventBus } from "./events.ts";
+import type { ModeratorEngine } from "./moderator.ts";
 import { PowerGate } from "./powerGate.ts";
 import type {
   AgentCapability,
@@ -25,35 +26,61 @@ export interface RawSubtaskPlan {
   ownedPaths: string[];
 }
 
-export function parsePlanJson(raw: string): RawSubtaskPlan[] | null {
+export interface ParsedCaptainPlan {
+  intent: "work" | "discuss";
+  reason?: string;
+  focus?: string;
+  speakers?: AgentId[];
+  subtasks: RawSubtaskPlan[];
+}
+
+export function parsePlanJson(raw: string): ParsedCaptainPlan | null {
   const m = PLAN_JSON_RE.exec(raw);
   if (!m) return null;
   try {
-    const obj = JSON.parse(m[1].trim()) as { subtasks?: unknown };
-    if (!Array.isArray(obj.subtasks)) return null;
-    const out: RawSubtaskPlan[] = [];
-    for (const item of obj.subtasks) {
-      if (!item || typeof item !== "object") continue;
-      const r = item as Record<string, unknown>;
-      if (typeof r.agentId !== "string" || !r.agentId) continue;
-      const role: AgentRolePreset =
-        r.role === "critic" ? "critic" : r.role === "thinker" ? "thinker" : "executor";
-      const capability: AgentCapability = r.capability === "work_chat" ? "work_chat" : "chat_only";
-      const title = typeof r.title === "string" && r.title.trim() ? r.title.trim() : "子任务";
-      const instructions = typeof r.instructions === "string" && r.instructions.trim() ? r.instructions.trim() : title;
-      const ownedPaths = Array.isArray(r.ownedPaths)
-        ? r.ownedPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map((p) => p.trim())
-        : [];
-      out.push({
-        agentId: r.agentId as AgentId,
-        role,
-        capability,
-        title,
-        instructions,
-        ownedPaths,
-      });
+    const obj = JSON.parse(m[1].trim()) as {
+      intent?: unknown;
+      reason?: unknown;
+      focus?: unknown;
+      speakers?: unknown;
+      subtasks?: unknown;
+    };
+    const intent: "work" | "discuss" = obj.intent === "discuss" ? "discuss" : "work";
+    const reason = typeof obj.reason === "string" && obj.reason.trim() ? obj.reason.trim() : undefined;
+    const focus = typeof obj.focus === "string" && obj.focus.trim() ? obj.focus.trim() : undefined;
+    const speakers = Array.isArray(obj.speakers)
+      ? obj.speakers.filter((s): s is AgentId => typeof s === "string" && s.trim().length > 0)
+      : undefined;
+
+    const subtasks: RawSubtaskPlan[] = [];
+    if (Array.isArray(obj.subtasks)) {
+      for (const item of obj.subtasks) {
+        if (!item || typeof item !== "object") continue;
+        const r = item as Record<string, unknown>;
+        if (typeof r.agentId !== "string" || !r.agentId) continue;
+        const role: AgentRolePreset =
+          r.role === "critic" ? "critic" : r.role === "thinker" ? "thinker" : "executor";
+        const capability: AgentCapability = r.capability === "work_chat" ? "work_chat" : "chat_only";
+        const title = typeof r.title === "string" && r.title.trim() ? r.title.trim() : "子任务";
+        const instructions = typeof r.instructions === "string" && r.instructions.trim() ? r.instructions.trim() : title;
+        const ownedPaths = Array.isArray(r.ownedPaths)
+          ? r.ownedPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map((p) => p.trim())
+          : [];
+        subtasks.push({
+          agentId: r.agentId as AgentId,
+          role,
+          capability,
+          title,
+          instructions,
+          ownedPaths,
+        });
+      }
     }
-    return out.length > 0 ? out : null;
+
+    if (intent === "discuss") {
+      return { intent: "discuss", reason, focus, speakers, subtasks };
+    }
+    return subtasks.length > 0 ? { intent: "work", reason, focus, speakers, subtasks } : null;
   } catch {
     return null;
   }
@@ -102,10 +129,13 @@ export interface LeadOrchestratorDeps {
   powerGate: PowerGate;
   events: EventBus;
   chatEngine: ChatEngine;
+  moderator?: ModeratorEngine;
 }
 
 export interface StartOrchestrationInput {
   facilitatorId: AgentId;
+  facilitatorModel?: string;
+  facilitatorEffort?: string;
   goal: string;
   requireApproval?: boolean;
   participants?: AgentId[];
@@ -117,13 +147,16 @@ export class LeadOrchestrator {
   private readonly powerGate: PowerGate;
   private readonly events: EventBus;
   private readonly chatEngine: ChatEngine;
+  private readonly moderator?: ModeratorEngine;
   private readonly stoppedIds = new Set<string>();
+  private readonly captainOverrides = new Map<string, { model?: string; effort?: string }>();
 
   constructor(deps: LeadOrchestratorDeps) {
     this.db = deps.db;
     this.powerGate = deps.powerGate;
     this.events = deps.events;
     this.chatEngine = deps.chatEngine;
+    this.moderator = deps.moderator;
   }
 
   private emit(run: OrchestrationRun): OrchestrationRun {
@@ -175,35 +208,44 @@ export class LeadOrchestrator {
       if (renamed) this.events.publish({ type: "conversation.upsert", conversation: renamed });
     }
 
+    const facilitatorModel = input.facilitatorModel?.trim() || undefined;
+    const facilitatorEffort = input.facilitatorEffort?.trim() || undefined;
+
     let run = this.db.insertOrchestration({
       conversationId,
       round: 1,
       phase: "decomposing",
+      intent: "work",
       facilitatorId: input.facilitatorId,
+      facilitatorModel: facilitatorModel ?? this.powerGate.getAgent(input.facilitatorId).model ?? null,
       goal,
       requireApproval: Boolean(input.requireApproval),
       subtasks: [],
     });
+    this.captainOverrides.set(run.id, { model: facilitatorModel, effort: facilitatorEffort });
     this.emit(run);
 
-    // Phase 1: Captain decomposes into non-overlapping subtasks with file ownership
+    // Phase 1: Smart Captain judges intent ("work" vs "discuss") automatically!
     const rosterDesc = participants
       .map((id) => {
         const a = this.powerGate.getAgent(id);
-        return `- ${id}（名称：${a.name}，默认角色：${a.defaultRole ?? "executor"}，默认能力：${a.capability}）`;
+        return `- ${id}（名称：${a.name}，成员模型：${a.model || "默认"}，默认角色：${a.defaultRole ?? "executor"}，默认能力：${a.capability}）`;
       })
       .join("\n");
 
     const planPrompt = this.chatEngine.buildContextPrompt(conv, input.facilitatorId, "chat_only", {
       excludeMessageId: userMsg.id,
       extraInstruction: [
-        `你是本轮「主理人（Captain）」。请将用户需求拆解为可并行执行、互不重叠的子任务，分配给以下在线成员：`,
+        `你是本群的「智能主理人（Captain）」。你的职责是先判断用户意图，再决定最合适的协作方式。`,
+        `当前在线成员（注意：你可以同时担任主理人，也把同名成员列入分工或发言队列）：`,
         rosterDesc,
-        `用户需求：${goal}`,
-        `核心规则：`,
-        `1. 避免重复劳动，每人负责独立职责（例如一位负责执行写代码 work_chat，另一位负责 Critic 安全/逻辑复核 chat_only，或各自负责不同文件）。`,
-        `2. 严禁把同一个文件分给两位 work_chat 成员同时修改，必须在 ownedPaths 中划清文件边界。`,
-        `3. 回复末尾必须附带严格 JSON 代码块：\n\`\`\`plan-json\n{"subtasks":[{"agentId":"doubao","role":"executor","capability":"work_chat","title":"简短任务名","instructions":"给该成员的清晰指令","ownedPaths":["示例.ts"]}]}\n\`\`\``,
+        `用户输入：${goal}`,
+        `智能意图判断规则：`,
+        `A. 如果用户在探讨方案、头脑风暴、对比利弊、辩论观点、闲聊咨询，并不需要立刻写文件或跑命令 → 判定 intent="discuss"（自动进入纯 Chat 多轮自主讨论，聊透自动收口）。`,
+        `B. 如果用户要求写代码、改文件、生成脚本/文档/产物、做代码审计或明确的多步干活任务 → 判定 intent="work"（拆解互不重叠的并发子任务，在 ownedPaths 划清文件边界，严禁把同一文件分给两位 work_chat 成员同时修改）。`,
+        `回复末尾必须附带严格 JSON 代码块（二选一）：`,
+        `讨论型：\n\`\`\`plan-json\n{"intent":"discuss","reason":"一句话说明判定原因","focus":"首轮讨论聚焦点","speakers":["doubao","workbuddy"]}\n\`\`\``,
+        `干活型：\n\`\`\`plan-json\n{"intent":"work","reason":"一句话说明分工思路","subtasks":[{"agentId":"doubao","role":"executor","capability":"work_chat","title":"简短任务名","instructions":"给该成员的清晰指令","ownedPaths":["示例.ts"]}]}\n\`\`\``,
       ].join("\n"),
     });
 
@@ -213,16 +255,52 @@ export class LeadOrchestrator {
       agentId: input.facilitatorId,
       prompt: planPrompt,
       capabilityOverride: "chat_only",
+      modelOverride: facilitatorModel,
+      effortOverride: facilitatorEffort,
       displayTransform: (raw) => {
         rawPlan = raw;
-        return raw.replace(PLAN_JSON_RE, "").trim() || "主理人已完成本轮分工拆解。";
+        return raw.replace(PLAN_JSON_RE, "").trim() || "主理人已完成意图研判。";
       },
     });
 
     if (this.stoppedIds.has(run.id)) return this.db.getOrchestration(run.id)!;
 
     const parsed = parsePlanJson(rawPlan || planMsg.content);
-    const validRaw = (parsed ?? []).filter((st) => participants.includes(st.agentId));
+
+    // Smart auto-route to pure-Chat multi-round autonomous discussion!
+    if (parsed?.intent === "discuss" && this.moderator) {
+      const discussSummary = parsed.reason || "主理人判定为探讨/争论型议题，已自动切入纯 Chat 多轮自主讨论（聊透自动收口，随时可插话）";
+      run = this.db.updateOrchestration(run.id, {
+        intent: "discuss",
+        phase: "concluded",
+        subtasks: [],
+        verdict: {
+          summary: discussSummary,
+          lockedItems: [],
+          reworkItems: [],
+        },
+      })!;
+      this.emit(run);
+
+      const discussParticipants =
+        parsed.speakers && parsed.speakers.filter((id) => participants.includes(id)).length > 0
+          ? parsed.speakers.filter((id) => participants.includes(id))
+          : participants;
+
+      await this.moderator.start(conversationId, {
+        enabled: true,
+        facilitator: input.facilitatorId,
+        facilitatorModel,
+        facilitatorEffort,
+        participants: discussParticipants,
+        maxRounds: 8, // Silent internal safety ceiling — never exposed to user UI
+        allowWrite: false,
+        goal: parsed.focus ? `${goal}（聚焦：${parsed.focus}）` : goal,
+      });
+      return run;
+    }
+
+    const validRaw = (parsed?.subtasks ?? []).filter((st) => participants.includes(st.agentId));
 
     // Graceful fallback if captain omitted JSON
     const subtasks: OrchestrationSubtask[] =
@@ -408,11 +486,14 @@ export class LeadOrchestrator {
     });
 
     let rawVerdict = "";
+    const capOverride = this.captainOverrides.get(orchId);
     const verdictMsg = await this.chatEngine.executeAgentTurn({
       conversationId: conv.id,
       agentId: run.facilitatorId,
       prompt: verdictPrompt,
       capabilityOverride: "chat_only",
+      modelOverride: capOverride?.model ?? run.facilitatorModel ?? undefined,
+      effortOverride: capOverride?.effort,
       moderatorMeta: { round: run.round, part: "conclude" },
       displayTransform: (raw) => {
         rawVerdict = raw;

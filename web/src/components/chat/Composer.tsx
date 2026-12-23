@@ -2,14 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
   ChevronDown,
+  Crown,
   Maximize2,
-  MessageSquare,
   Minimize2,
   Paperclip,
   SendHorizontal,
   Slash,
   Square,
-  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -28,7 +27,7 @@ import { ArtifactFileIcon } from "./MessageBubble";
 import { buildMentionOptions, MentionMenu, type MentionOption } from "./MentionMenu";
 import { filterSlashItems, SlashMenu, type SlashItem } from "./SlashMenu";
 
-export type ComposerMode = "chat" | "orchestrate" | "debate";
+export type ComposerMode = "chat" | "captain";
 
 export function Composer({
   agents,
@@ -36,6 +35,10 @@ export function Composer({
   skills,
   mode,
   onModeChange,
+  captainId,
+  captainModel,
+  captainEffort,
+  onChangeCaptain,
   sendShortcut,
   quoteMessage,
   onClearQuote,
@@ -46,8 +49,7 @@ export function Composer({
   onSelectSkill,
   moderatorStatus,
   onSend,
-  onStartOrchestration,
-  onStartDebate,
+  onStartCaptain,
   onInterject,
   onStopModerator,
   onExecuteCommand,
@@ -60,6 +62,10 @@ export function Composer({
   skills: LocalSkill[];
   mode: ComposerMode;
   onModeChange: (m: ComposerMode) => void;
+  captainId: AgentId;
+  captainModel: string;
+  captainEffort: string;
+  onChangeCaptain: (agentId: AgentId, model?: string, effort?: string) => void;
   sendShortcut: "enter" | "ctrl_enter";
   quoteMessage: Message | null;
   onClearQuote: () => void;
@@ -70,8 +76,7 @@ export function Composer({
   onSelectSkill: (skill: LocalSkill | null) => void;
   moderatorStatus: ModeratorStatus;
   onSend: (text: string) => Promise<void>;
-  onStartOrchestration: (goal: string) => Promise<void>;
-  onStartDebate: (topic: string) => Promise<void>;
+  onStartCaptain: (goal: string) => Promise<void>;
   onInterject: (text: string, mode: "gentle" | "force") => Promise<void>;
   onStopModerator: () => void;
   onExecuteCommand: (cmdId: string, argText: string) => void;
@@ -90,6 +95,7 @@ export function Composer({
   const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
   const [pickerAgentId, setPickerAgentId] = useState<AgentId>("doubao");
   const activePickerAgent = onlineAgents.find((a) => a.id === pickerAgentId) ?? onlineAgents[0] ?? agents[0];
+  const captainAgent = agents.find((a) => a.id === captainId) ?? onlineAgents[0] ?? agents[0];
 
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -184,10 +190,8 @@ export function Composer({
     try {
       if (moderatorStatus.running) {
         await onInterject(trimmed, forceInterject ? "force" : "gentle");
-      } else if (mode === "orchestrate") {
-        await onStartOrchestration(trimmed);
-      } else if (mode === "debate") {
-        await onStartDebate(trimmed);
+      } else if (mode === "captain") {
+        await onStartCaptain(trimmed);
       } else {
         await onSend(trimmed);
       }
@@ -271,11 +275,9 @@ export function Composer({
 
   const placeholder = moderatorStatus.running
     ? "直接输入插话内容（发送=温和插话，点闪电=立即打断当前发言）..."
-    : mode === "orchestrate"
-      ? "描述你的完整任务需求，主理人将自动拆解分工、划定文件边界并并发执行..."
-      : mode === "debate"
-        ? "输入讨论议题，主理人将组织在线 AI 多轮深度辩论并自动收尾总结..."
-        : "输入消息或长需求（打 / 呼出技能与命令，打 @ 点名在线 AI，支持粘贴截图）...";
+    : mode === "captain"
+      ? "直接说出需求或议题：主理人会自动分辨干活还是讨论，分工并发或组织辩论并自动收口..."
+      : "输入消息或长需求（打 / 呼出技能与命令，打 @ 点名在线 AI，支持粘贴截图）...";
 
   const composerCard = (
     <div
@@ -383,13 +385,12 @@ export function Composer({
 
           <span className="mx-0.5 hidden h-4 w-px sm:inline-block" style={{ background: "var(--hub-border)" }} />
 
-          {/* 3-segment mode pill switcher */}
+          {/* Clean 2-Segment Mode Switcher: Direct Concurrent vs Smart Captain */}
           <div className="inline-flex rounded-xl p-0.5 text-[11px]" style={{ background: "var(--hub-surface-soft)" }}>
             {(
               [
-                ["chat", "并发直聊", Zap],
-                ["orchestrate", "主理人分工", Wrench],
-                ["debate", "主理人辩论", MessageSquare],
+                ["chat", "自由并发", Zap],
+                ["captain", "主理人托管", Crown],
               ] as const
             ).map(([k, label, Icon]) => {
               const on = mode === k;
@@ -413,9 +414,45 @@ export function Composer({
           </div>
         </div>
 
-        {/* Right: Inline Custom Model Picker Pill + Send / Interject */}
+        {/* Right: Context-Aware Model Picker Pill (Captain model in Captain mode, Member model in Direct mode) + Send */}
         <div className="flex items-center gap-1.5">
-          {activePickerAgent && !activePickerAgent.locked && activePickerAgent.power === "on" && (
+          {mode === "captain" && captainAgent && onlineAgents.length > 0 ? (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setModelPickerOpen((v) => !v)}
+                className="inline-flex max-w-[200px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+                style={{
+                  borderColor: "rgba(245, 158, 11, 0.4)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  color: "var(--hub-text)",
+                }}
+              >
+                <Crown size={12} className="shrink-0" style={{ color: "#D97706" }} />
+                <span className="truncate">
+                  {captainAgent.name} · {captainModel || captainAgent.model || "默认"}
+                </span>
+                <ChevronDown size={12} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
+              </button>
+              <ModelPickerPopover
+                open={modelPickerOpen}
+                onClose={() => setModelPickerOpen(false)}
+                agents={agents}
+                activeAgentId={captainAgent.id}
+                onSwitchAgent={(nextId) => onChangeCaptain(nextId, "", "")}
+                modelsByAgent={modelsByAgent}
+                onLoadModels={onLoadModels}
+                onPickModel={(id, m, ef) => onChangeCaptain(id, m, ef ?? "")}
+                onToggleFavorite={onToggleFavorite}
+                selectedModelOverride={captainModel}
+                selectedEffortOverride={captainEffort}
+                defaultOptionLabel={`跟随 ${captainAgent.name} 成员当前模型`}
+                headerNote="👑 主理人专属模型（可与同名群聊成员使用不同模型）"
+                align="right"
+                placement="above"
+              />
+            </div>
+          ) : activePickerAgent && !activePickerAgent.locked && activePickerAgent.power === "on" ? (
             <div className="relative">
               <button
                 type="button"
@@ -443,7 +480,7 @@ export function Composer({
                 placement="above"
               />
             </div>
-          )}
+          ) : null}
 
           {moderatorStatus.running && text.trim() && (
             <button
@@ -470,11 +507,9 @@ export function Composer({
             <span className="hidden sm:inline">
               {moderatorStatus.running
                 ? "温和插话"
-                : mode === "orchestrate"
-                  ? "派单分工"
-                  : mode === "debate"
-                    ? "开始辩论"
-                    : "发送"}
+                : mode === "captain"
+                  ? "交给主理人"
+                  : "发送"}
             </span>
           </button>
         </div>
@@ -503,7 +538,7 @@ export function Composer({
             >
               <span className="flex items-center gap-2 font-medium">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-current" />
-                主理人自主辩论中（第 {moderatorStatus.round}/{moderatorStatus.maxRounds} 轮）· 输入即可随时插话
+                主理人正在主持讨论（第 {moderatorStatus.round} 轮）· 输入即可随时插话，聊透自动收口
               </span>
               <button
                 type="button"

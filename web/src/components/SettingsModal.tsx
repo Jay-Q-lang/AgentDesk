@@ -112,6 +112,10 @@ export function SettingsModal({
   const activeModels = activeAgent ? modelsByAgent[activeAgent.id]?.models ?? [] : [];
   const favSet = useMemo(() => new Set(activeAgent?.favoriteModels ?? []), [activeAgent?.favoriteModels]);
 
+  const captainId = settings?.orchestration.defaultFacilitator ?? "doubao";
+  const captainAgent = agents.find((a) => a.id === captainId) ?? agents[0];
+  const captainModels = captainAgent ? modelsByAgent[captainAgent.id]?.models ?? [] : [];
+
   useEffect(() => {
     if (!open || section !== "agents" || !activeAgent || activeAgent.locked || activeAgent.power !== "on") return;
     if (activeModels.length === 0) {
@@ -119,6 +123,13 @@ export function SettingsModal({
       void onLoadModels(activeAgent.id).finally(() => setLoadingModels(false));
     }
   }, [open, section, activeAgent, activeModels.length, onLoadModels]);
+
+  useEffect(() => {
+    if (!open || section !== "orchestration" || !captainAgent || captainAgent.locked || captainAgent.power !== "on") return;
+    if (captainModels.length === 0) {
+      void onLoadModels(captainAgent.id);
+    }
+  }, [open, section, captainAgent, captainModels.length, onLoadModels]);
 
   const filteredModels = useMemo(() => {
     const q = modelQuery.trim().toLowerCase();
@@ -528,12 +539,12 @@ export function SettingsModal({
             {/* 2. Lead Orchestration Settings */}
             {section === "orchestration" && (
               <div className="space-y-4">
-                <div className="rounded-2xl border p-4 space-y-3" style={{ borderColor: "var(--hub-border)" }}>
-                  <div className="flex items-center justify-between">
+                <div className="rounded-2xl border p-4 space-y-3.5" style={{ borderColor: "var(--hub-border)" }}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <div className="font-semibold">默认主理人（Captain）</div>
+                      <div className="font-semibold">主理人席位（Captain）· 智能意图路由</div>
                       <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        负责拆解子任务、划定文件边界、最终验收与定向返工（可任选任意已接入 AI）
+                        主理人自动判断「干活分工」还是「多轮讨论」并自主收口，且与群聊成员席位完全独立（同名 AI 可同时担任主理人与普通成员）
                       </div>
                     </div>
                     <div className="inline-flex gap-1.5">
@@ -543,7 +554,7 @@ export function SettingsModal({
                           <button
                             key={a.id}
                             type="button"
-                            onClick={() => void patchOrch({ defaultFacilitator: a.id })}
+                            onClick={() => void patchOrch({ defaultFacilitator: a.id, facilitatorModel: "", facilitatorEffort: "" })}
                             className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-medium"
                             style={
                               settings.orchestration.defaultFacilitator === a.id
@@ -558,11 +569,79 @@ export function SettingsModal({
                     </div>
                   </div>
 
+                  {/* Independent Captain Model Picker */}
+                  {captainAgent && !captainAgent.locked && (
+                    <div className="border-t pt-3 space-y-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="font-semibold">主理人专属模型（当前：{settings.orchestration.facilitatorModel || `跟随 ${captainAgent.name} 成员模型`}）</div>
+                          <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                            比如让 {captainAgent.name} 用强模型做主理人调度验收，同时普通成员仍用免费快速模型并发干活
+                          </div>
+                        </div>
+                        {captainAgent.power === "on" && (
+                          <button
+                            type="button"
+                            onClick={() => void onLoadModels(captainAgent.id, true)}
+                            className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] hover:bg-[var(--hub-surface-hover)]"
+                            style={{ borderColor: "var(--hub-border)" }}
+                          >
+                            <RefreshCw size={11} /> 刷新
+                          </button>
+                        )}
+                      </div>
+
+                      {captainAgent.power !== "on" ? (
+                        <div className="rounded-xl border border-dashed px-3 py-3 text-[11px]" style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }}>
+                          请先在「AI 成员与模型库」启动 {captainAgent.name} 电源，即可为主理人单独指定模型。
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void patchOrch({ facilitatorModel: "", facilitatorEffort: "" })}
+                            className="rounded-xl border px-2.5 py-1.5 text-[11px] font-medium"
+                            style={
+                              !settings.orchestration.facilitatorModel
+                                ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
+                                : { borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }
+                            }
+                          >
+                            跟随成员当前模型
+                          </button>
+                          {captainModels.map((m) => {
+                            const picked = settings.orchestration.facilitatorModel === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => void patchOrch({ facilitatorModel: m.id })}
+                                className="inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium"
+                                style={
+                                  picked
+                                    ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
+                                    : { borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }
+                                }
+                              >
+                                <span>{m.label}</span>
+                                {m.free && (
+                                  <span className="rounded-full px-1 text-[9px]" style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}>
+                                    免费
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <label className="flex cursor-pointer items-center justify-between border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
                     <div>
                       <div className="font-semibold">派单前先等我审批分工（Fail-Closed 审批闸）</div>
                       <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        开启后，主理人拆完分工卡先暂停，等你点「批准并发开工」再全员启动；关闭则全自动并发执行
+                        开启后，主理人拆完干活分工卡先暂停，等你点「批准并发开工」再全员启动；关闭则全自动并发执行
                       </div>
                     </div>
                     <input
@@ -575,32 +654,6 @@ export function SettingsModal({
                       }
                     />
                   </label>
-
-                  <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
-                    <div>
-                      <div className="font-semibold">主理人辩论默认轮数上限</div>
-                      <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        范围 1~12 轮，防止自主讨论无限循环
-                      </div>
-                    </div>
-                    <div className="inline-flex items-center gap-2">
-                      {[3, 5, 8, 10].map((n) => (
-                        <button
-                          key={n}
-                          type="button"
-                          onClick={() => void patchOrch({ defaultMaxRounds: n })}
-                          className="rounded-lg border px-2.5 py-1 font-semibold"
-                          style={
-                            settings.orchestration.defaultMaxRounds === n
-                              ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
-                              : { borderColor: "var(--hub-border)" }
-                          }
-                        >
-                          {n} 轮
-                        </button>
-                      ))}
-                    </div>
-                  </div>
                 </div>
 
                 <div className="rounded-2xl border p-4 space-y-2.5" style={{ borderColor: "var(--hub-border)" }}>

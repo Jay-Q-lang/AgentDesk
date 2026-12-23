@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { GitBranch, MessageSquare, Sparkles, Wrench, Zap } from "lucide-react";
+import { Crown, GitBranch, Sparkles, Zap } from "lucide-react";
 import type { AgentConfig, Artifact, Conversation, Message, OrchestrationRun } from "../../../../server/types";
 import type { ComposerMode } from "./Composer";
 import { MessageBubble } from "./MessageBubble";
@@ -126,28 +126,21 @@ export function ChatArea({
               </div>
             )}
 
-            <div className="mt-6 grid w-full max-w-2xl grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
+            <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-3 text-left sm:grid-cols-2">
               {[
                 {
                   mode: "chat" as const,
                   icon: Zap,
                   color: "var(--hub-accent)",
-                  title: "并发直聊",
-                  desc: "多 AI 同时并发回复，适合快速对比思路与日常提问",
+                  title: "自由并发直聊",
+                  desc: "多 AI 同时并发回复，打 @ 精准点名，适合快速问思路与日常交流",
                 },
                 {
-                  mode: "orchestrate" as const,
-                  icon: Wrench,
-                  color: "var(--hub-emerald)",
-                  title: "主理人分工并发",
-                  desc: "Grok 式拆子任务 + 文件边界防冲突 + 定向局部返工",
-                },
-                {
-                  mode: "debate" as const,
-                  icon: MessageSquare,
+                  mode: "captain" as const,
+                  icon: Crown,
                   color: "#D97706",
-                  title: "主理人多轮辩论",
-                  desc: "AI 自主多轮交叉质疑与收尾，期间你随时可插话改向",
+                  title: "主理人智能托管",
+                  desc: "自动识别干活还是讨论：任务自动拆单防冲突，探讨自动多轮辩论并收口",
                 },
               ].map((card) => {
                 const Icon = card.icon;

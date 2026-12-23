@@ -173,7 +173,7 @@ export function createHubServer(options: HubServerOptions = {}) {
     adapterResolver,
   });
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
-  const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine });
+  const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator });
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
@@ -295,6 +295,12 @@ export function createHubServer(options: HubServerOptions = {}) {
             ...next.orchestration,
             ...(body.orchestration.defaultFacilitator && isAgentId(body.orchestration.defaultFacilitator)
               ? { defaultFacilitator: body.orchestration.defaultFacilitator }
+              : {}),
+            ...(typeof body.orchestration.facilitatorModel === "string"
+              ? { facilitatorModel: body.orchestration.facilitatorModel.trim() }
+              : {}),
+            ...(typeof body.orchestration.facilitatorEffort === "string"
+              ? { facilitatorEffort: body.orchestration.facilitatorEffort.trim() }
               : {}),
             ...(typeof body.orchestration.requireApprovalBeforeDispatch === "boolean"
               ? { requireApprovalBeforeDispatch: body.orchestration.requireApprovalBeforeDispatch }
@@ -600,12 +606,14 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
-      // Grok-style Lead Orchestration endpoints
+      // Grok-style Smart Unified Lead Orchestration endpoint
       const orchStartMatch = /^\/api\/conversations\/([^/]+)\/orchestrate$/.exec(pathname);
       if (orchStartMatch && method === "POST") {
         const id = decodeURIComponent(orchStartMatch[1]);
         const body = await readJson<{
           facilitatorId?: AgentId;
+          facilitatorModel?: string;
+          facilitatorEffort?: string;
           goal?: string;
           requireApproval?: boolean;
           participants?: AgentId[];
@@ -627,6 +635,10 @@ export function createHubServer(options: HubServerOptions = {}) {
         void orchestrator
           .start(id, {
             facilitatorId: facId,
+            facilitatorModel:
+              typeof body.facilitatorModel === "string" ? body.facilitatorModel : cfg.orchestration.facilitatorModel,
+            facilitatorEffort:
+              typeof body.facilitatorEffort === "string" ? body.facilitatorEffort : cfg.orchestration.facilitatorEffort,
             goal: String(body.goal ?? ""),
             requireApproval:
               typeof body.requireApproval === "boolean"

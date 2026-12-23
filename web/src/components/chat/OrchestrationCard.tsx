@@ -61,6 +61,39 @@ export function OrchestrationCard({
   const [reworkNote, setReworkNote] = useState("");
 
   const agentName = (id: string) => agents.find((a) => a.id === id)?.name ?? id;
+
+  // Compact smart-routing pill card when Captain auto-routed to pure-Chat discussion!
+  if (run.intent === "discuss") {
+    return (
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-3 text-xs"
+        style={{
+          borderColor: "var(--hub-border)",
+          background: "var(--hub-surface)",
+          boxShadow: "var(--hub-shadow-card)",
+        }}
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+            style={{ background: "rgba(245, 158, 11, 0.14)", color: "#B45309" }}
+          >
+            <Crown size={11} />
+            主理人：{agentName(run.facilitatorId)}
+            {run.facilitatorModel ? ` · ${run.facilitatorModel}` : ""}
+          </span>
+          <span className="font-medium" style={{ color: "var(--hub-accent)" }}>
+            已识别为探讨/辩论议题 → 自动切入纯 Chat 多轮自主讨论
+          </span>
+        </div>
+        {run.verdict?.summary && (
+          <span className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+            {run.verdict.summary}
+          </span>
+        )}
+      </div>
+    );
+  }
   const activeStep = stepIndex(run.phase);
   const doneCount = run.subtasks.filter((s) => s.status === "done").length;
   const lockedCount = run.verdict?.lockedItems.length ?? run.subtasks.filter((s) => s.locked).length;
@@ -118,6 +151,7 @@ export function OrchestrationCard({
           >
             <Crown size={11} />
             主理人：{agentName(run.facilitatorId)}
+            {run.facilitatorModel ? ` · ${run.facilitatorModel}` : ""}
           </span>
         </div>
 

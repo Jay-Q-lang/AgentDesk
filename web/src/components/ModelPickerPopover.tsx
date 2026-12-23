@@ -13,6 +13,10 @@ export function ModelPickerPopover({
   onLoadModels,
   onPickModel,
   onToggleFavorite,
+  selectedModelOverride,
+  selectedEffortOverride,
+  defaultOptionLabel = "自动 / 默认模型",
+  headerNote,
   align = "right",
   placement = "above",
 }: {
@@ -25,6 +29,10 @@ export function ModelPickerPopover({
   onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
   onPickModel: (agentId: AgentId, model: string, effort?: string) => void;
   onToggleFavorite: (agentId: AgentId, modelId: string) => void;
+  selectedModelOverride?: string;
+  selectedEffortOverride?: string;
+  defaultOptionLabel?: string;
+  headerNote?: string;
   align?: "left" | "right";
   placement?: "above" | "below";
 }) {
@@ -76,7 +84,9 @@ export function ModelPickerPopover({
 
   if (!open || !agent) return null;
 
-  const selectedModel = models.find((m) => m.id === agent.model) ?? models.find((m) => m.id === modelResult?.defaultModel);
+  const currentModel = selectedModelOverride !== undefined ? selectedModelOverride : agent.model ?? "";
+  const currentEffort = selectedEffortOverride !== undefined ? selectedEffortOverride : agent.effort ?? "";
+  const selectedModel = models.find((m) => m.id === currentModel) ?? models.find((m) => m.id === modelResult?.defaultModel);
   const efforts = selectedModel?.efforts ?? [];
 
   const handleRefresh = async () => {
@@ -96,6 +106,14 @@ export function ModelPickerPopover({
       } ${align === "right" ? "right-0" : "left-0"}`}
       style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
     >
+      {headerNote && (
+        <div
+          className="mb-2 rounded-xl px-2.5 py-1.5 text-[11px] font-medium"
+          style={{ background: "rgba(245, 158, 11, 0.12)", color: "#B45309" }}
+        >
+          {headerNote}
+        </div>
+      )}
       {/* Optional quick agent tab strip */}
       {onSwitchAgent && (
         <div className="mb-2 flex items-center gap-1 overflow-x-auto pb-1">
@@ -180,12 +198,12 @@ export function ModelPickerPopover({
         {!query && filter === "all" && (
           <button
             type="button"
-            onClick={() => onPickModel(agent.id, "", agent.effort)}
+            onClick={() => onPickModel(agent.id, "", currentEffort)}
             className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--hub-surface-hover)]"
-            style={!agent.model ? { background: "var(--hub-accent-soft)" } : undefined}
+            style={!currentModel ? { background: "var(--hub-accent-soft)" } : undefined}
           >
-            <span className="font-medium">自动 / 默认模型</span>
-            {!agent.model && <Check size={13} style={{ color: "var(--hub-accent)" }} />}
+            <span className="font-medium">{defaultOptionLabel}</span>
+            {!currentModel && <Check size={13} style={{ color: "var(--hub-accent)" }} />}
           </button>
         )}
 
@@ -199,7 +217,7 @@ export function ModelPickerPopover({
           </div>
         ) : (
           filtered.map((m) => {
-            const on = agent.model === m.id;
+            const on = currentModel === m.id;
             const isFav = favs.has(m.id);
             return (
               <div
@@ -209,7 +227,7 @@ export function ModelPickerPopover({
               >
                 <button
                   type="button"
-                  onClick={() => onPickModel(agent.id, m.id, agent.effort)}
+                  onClick={() => onPickModel(agent.id, m.id, currentEffort)}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
                   <span className="truncate font-medium" style={{ color: on ? "var(--hub-accent)" : "var(--hub-text)" }}>
@@ -247,12 +265,12 @@ export function ModelPickerPopover({
             推理深度
           </span>
           {["", ...efforts].map((ef) => {
-            const on = (agent.effort ?? "") === ef;
+            const on = currentEffort === ef;
             return (
               <button
                 key={ef || "default"}
                 type="button"
-                onClick={() => onPickModel(agent.id, agent.model ?? selectedModel?.id ?? "", ef)}
+                onClick={() => onPickModel(agent.id, currentModel || selectedModel?.id || "", ef)}
                 className="rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors"
                 style={
                   on

@@ -8,6 +8,7 @@ import { HubDb } from "../server/db.ts";
 import { EventBus } from "../server/events.ts";
 import { PowerGate } from "../server/powerGate.ts";
 import { ChatEngine } from "../server/chatEngine.ts";
+import { ModeratorEngine } from "../server/moderator.ts";
 import { LeadOrchestrator, parsePlanJson, parseVerdictJson } from "../server/orchestrator.ts";
 import type { CliAdapter } from "../server/adapters/types.ts";
 import type { AgentId } from "../server/types.ts";
@@ -31,11 +32,13 @@ function setup(adapters: Partial<Record<AgentId, CliAdapter>>) {
     runsDir: path.join(dir, "runs"),
     adapterResolver: (id) => adapters[id] ?? null,
   });
-  const orch = new LeadOrchestrator({ db, powerGate: gate, events: bus, chatEngine: chat });
+  const moderator = new ModeratorEngine({ db, powerGate: gate, events: bus, chatEngine: chat });
+  const orch = new LeadOrchestrator({ db, powerGate: gate, events: bus, chatEngine: chat, moderator });
   return {
     workDir,
     db,
     gate,
+    moderator,
     orch,
     cleanup: () => {
       bus.close();
@@ -46,9 +49,14 @@ function setup(adapters: Partial<Record<AgentId, CliAdapter>>) {
 }
 
 test("parsePlanJson and parseVerdictJson extract structured captain plans and verdicts cleanly", () => {
-  const plan = parsePlanJson(`分工如下：\n\`\`\`plan-json\n{"subtasks":[{"agentId":"doubao","role":"executor","capability":"work_chat","title":"写 AuthGate","instructions":"创建 AuthGate.tsx","ownedPaths":["AuthGate.tsx"]},{"agentId":"workbuddy","role":"critic","capability":"chat_only","title":"安全复核","instructions":"审查 CSRF","ownedPaths":[]}]}\n\`\`\``);
-  assert.equal(plan?.length, 2);
-  assert.equal(plan?.[0].ownedPaths[0], "AuthGate.tsx");
+  const plan = parsePlanJson(`分工如下：\n\`\`\`plan-json\n{"intent":"work","subtasks":[{"agentId":"doubao","role":"executor","capability":"work_chat","title":"写 AuthGate","instructions":"创建 AuthGate.tsx","ownedPaths":["AuthGate.tsx"]},{"agentId":"workbuddy","role":"critic","capability":"chat_only","title":"安全复核","instructions":"审查 CSRF","ownedPaths":[]}]}\n\`\`\``);
+  assert.equal(plan?.intent, "work");
+  assert.equal(plan?.subtasks.length, 2);
+  assert.equal(plan?.subtasks[0].ownedPaths[0], "AuthGate.tsx");
+
+  const discussPlan = parsePlanJson(`探讨型：\n\`\`\`plan-json\n{"intent":"discuss","reason":"方案利弊讨论","focus":"权衡成本","speakers":["doubao","workbuddy"]}\n\`\`\``);
+  assert.equal(discussPlan?.intent, "discuss");
+  assert.equal(discussPlan?.focus, "权衡成本");
 
   const verdict = parseVerdictJson(`验收完毕：\n\`\`\`verdict-json\n{"summary":"AuthGate 已通过","lockedItems":["AuthGate.tsx 实现"],"reworkItems":[]}\n\`\`\``);
   assert.equal(verdict?.summary, "AuthGate 已通过");
@@ -161,6 +169,128 @@ test("LeadOrchestrator pauses at awaiting_approval when requireApproval=true and
     assert.equal(reworked.phase, "concluded");
     assert.equal(wbRuns, 2);
     assert.ok(reworked.subtasks[0].summary?.includes("含Cookie"));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("Captain uses its own facilitatorModel/effort independently from the SAME AI's participant model", async () => {
+  const doubaoModelsUsed: Array<{ phase: string; model?: string; effort?: string }> = [];
+
+  const env = setup({
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ prompt, model, effort, onEvent }) => {
+        if (prompt.includes("plan-json")) {
+          doubaoModelsUsed.push({ phase: "plan", model, effort });
+          onEvent({
+            type: "done",
+            finalText: `\`\`\`plan-json\n{"intent":"work","subtasks":[{"agentId":"doubao","role":"executor","capability":"chat_only","title":"成员干活","instructions":"输出初稿","ownedPaths":[]}]}\n\`\`\``,
+          });
+        } else if (prompt.includes("verdict-json")) {
+          doubaoModelsUsed.push({ phase: "verdict", model, effort });
+          onEvent({
+            type: "done",
+            finalText: `\`\`\`verdict-json\n{"summary":"验收完成","lockedItems":["成员干活"],"reworkItems":[]}\n\`\`\``,
+          });
+        } else {
+          doubaoModelsUsed.push({ phase: "worker", model, effort });
+          onEvent({ type: "done", finalText: "成员豆包用快速模型完成初稿" });
+        }
+      },
+    },
+    workbuddy: {
+      id: "workbuddy",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ onEvent }) => {
+        onEvent({ type: "done", finalText: "ok" });
+      },
+    },
+  });
+
+  try {
+    // Member Doubao uses a fast free model
+    env.gate.setModel("doubao", "person-deepseek-v4-1-flash", "low");
+    // Captain Doubao uses a stronger dedicated model!
+    const run = await env.orch.start("hall", {
+      facilitatorId: "doubao",
+      facilitatorModel: "seed-2-2",
+      facilitatorEffort: "high",
+      goal: "写一个接口文档初稿",
+      requireApproval: false,
+    });
+    assert.equal(run.phase, "concluded");
+    assert.equal(run.facilitatorModel, "seed-2-2");
+    assert.deepEqual(doubaoModelsUsed, [
+      { phase: "plan", model: "seed-2-2", effort: "high" },
+      { phase: "worker", model: "person-deepseek-v4-1-flash", effort: "low" },
+      { phase: "verdict", model: "seed-2-2", effort: "high" },
+    ]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("LeadOrchestrator automatically routes discussion intents to pure-Chat ModeratorEngine with Captain model", async () => {
+  const captainModels: Array<string | undefined> = [];
+  const capabilitiesUsed: string[] = [];
+  let modFacTurns = 0;
+
+  const env = setup({
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ prompt, model, capability, onEvent }) => {
+        capabilitiesUsed.push(capability);
+        if (prompt.includes("plan-json")) {
+          captainModels.push(model);
+          onEvent({
+            type: "done",
+            finalText: `这是方案探讨，转入纯聊辩论。\n\`\`\`plan-json\n{"intent":"discuss","reason":"开放架构讨论无需改文件","focus":"对比优缺点","speakers":["workbuddy"]}\n\`\`\``,
+          });
+        } else if (prompt.includes("moderator-json")) {
+          captainModels.push(model);
+          modFacTurns += 1;
+          if (modFacTurns === 1) {
+            onEvent({
+              type: "done",
+              finalText: `请 WorkBuddy 先发表看法。\n\`\`\`moderator-json\n{"next":"continue","speakers":["workbuddy"],"focus":"优缺点"}\n\`\`\``,
+            });
+          } else {
+            onEvent({
+              type: "done",
+              finalText: `观点已充分收敛，总结完毕。\n\`\`\`moderator-json\n{"next":"conclude","speakers":[],"focus":"结论"}\n\`\`\``,
+            });
+          }
+        } else {
+          onEvent({ type: "done", finalText: "成员观点" });
+        }
+      },
+    },
+    workbuddy: {
+      id: "workbuddy",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ capability, onEvent }) => {
+        capabilitiesUsed.push(capability);
+        onEvent({ type: "done", finalText: "WorkBuddy 认为方案 A 更轻量" });
+      },
+    },
+  });
+
+  try {
+    env.gate.setModel("doubao", "person-deepseek-v4-1-flash");
+    const run = await env.orch.start("hall", {
+      facilitatorId: "doubao",
+      facilitatorModel: "seed-2-2",
+      goal: "聊聊单体架构和微服务在个人项目里哪个更合适",
+      requireApproval: false,
+    });
+    assert.equal(run.intent, "discuss");
+    assert.equal(run.phase, "concluded");
+    assert.equal(capabilitiesUsed.every((c) => c === "chat_only"), true);
+    assert.deepEqual(captainModels, ["seed-2-2", "seed-2-2", "seed-2-2"]);
+    assert.equal(env.moderator.getStatus("hall").running, false);
   } finally {
     env.cleanup();
   }

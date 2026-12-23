@@ -27,6 +27,8 @@ export interface AgentConfig {
 
 export interface OrchestrationDefaults {
   defaultFacilitator: AgentId;
+  facilitatorModel?: string;
+  facilitatorEffort?: string;
   requireApprovalBeforeDispatch: boolean;
   defaultMaxRounds: number;
   sendShortcut: "enter" | "ctrl_enter";
@@ -50,6 +52,8 @@ export interface HubConfig {
 export interface ModeratorConfig {
   enabled: boolean;
   facilitator: AgentId;
+  facilitatorModel?: string;
+  facilitatorEffort?: string;
   participants: AgentId[];
   maxRounds: number;
   allowWrite: boolean;
@@ -230,7 +234,9 @@ export interface OrchestrationRun {
   conversationId: string;
   round: number;
   phase: OrchestrationPhase;
+  intent?: "work" | "discuss";
   facilitatorId: AgentId;
+  facilitatorModel?: string | null;
   goal: string;
   requireApproval: boolean;
   subtasks: OrchestrationSubtask[];
