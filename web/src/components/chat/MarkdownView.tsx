@@ -1,0 +1,97 @@
+import { useMemo, useRef, useState } from "react";
+import DOMPurify from "dompurify";
+import hljs from "highlight.js";
+import { Marked } from "marked";
+import { X } from "lucide-react";
+import { copyText } from "../../api/client";
+
+const markedInstance = new Marked({
+  gfm: true,
+  breaks: true,
+  renderer: {
+    code({ text, lang }) {
+      const language = lang && hljs.getLanguage(lang) ? lang : "";
+      const highlighted = language
+        ? hljs.highlight(text, { language }).value
+        : hljs.highlightAuto(text).value;
+      const safeLang = (lang || "code").replace(/[<>"'&]/g, "");
+      const encoded = encodeURIComponent(text);
+      return `<div class="hub-code-wrap my-2.5 overflow-hidden rounded-xl border" style="border-color:var(--hub-border);background:var(--hub-code-bg)">
+        <div class="flex items-center justify-between px-3 py-1.5 text-[11px]" style="background:var(--hub-code-header);color:var(--hub-text-secondary)">
+          <span class="font-mono font-medium">${safeLang}</span>
+          <button type="button" data-copy-code="${encoded}" class="hub-copy-btn rounded-md px-2 py-0.5 text-[11px] hover:opacity-80" style="color:var(--hub-accent)">复制</button>
+        </div>
+        <pre class="overflow-x-auto p-3 text-[12.5px] leading-5"><code class="font-mono">${highlighted}</code></pre>
+      </div>`;
+    },
+    link({ href, title, tokens }) {
+      const text = this.parser.parseInline(tokens);
+      const safeHref = /^https?:\/\//i.test(href || "") || (href || "").startsWith("/api/") ? href : "#";
+      const tAttr = title ? ` title="${title.replace(/"/g, "&quot;")}"` : "";
+      return `<a href="${safeHref}"${tAttr} target="_blank" rel="noreferrer noopener">${text}</a>`;
+    },
+  },
+});
+
+export function MarkdownView({ content }: { content: string }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+
+  const html = useMemo(() => {
+    const raw = markedInstance.parse(content || "") as string;
+    return DOMPurify.sanitize(raw, {
+      ADD_ATTR: ["target", "rel", "data-copy-code", "style"],
+    });
+  }, [content]);
+
+  const handleClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    const copyBtn = target.closest<HTMLButtonElement>("[data-copy-code]");
+    if (copyBtn) {
+      const code = decodeURIComponent(copyBtn.dataset.copyCode || "");
+      const ok = await copyText(code);
+      if (ok) {
+        copyBtn.textContent = "已复制";
+        window.setTimeout(() => {
+          copyBtn.textContent = "复制";
+        }, 1500);
+      }
+      return;
+    }
+    if (target.tagName === "IMG") {
+      const img = target as HTMLImageElement;
+      if (img.src) setLightboxSrc(img.src);
+    }
+  };
+
+  return (
+    <>
+      <div
+        ref={containerRef}
+        onClick={(e) => void handleClick(e)}
+        className="hub-md"
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+      {lightboxSrc && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          onClick={() => setLightboxSrc(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxSrc(null)}
+            className="absolute right-4 top-4 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
+          >
+            <X size={20} />
+          </button>
+          <img
+            src={lightboxSrc}
+            alt="预览大图"
+            className="max-h-[90vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,17 @@
+{
+  "name": "AI 协作室",
+  "short_name": "AI 协作室",
+  "description": "纯本地可控多 AI 群聊与 Agent 协作工作台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F8FA",
+  "theme_color": "#F7F8FA",
+  "icons": [
+    {
+      "src": "/brands/hub-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
