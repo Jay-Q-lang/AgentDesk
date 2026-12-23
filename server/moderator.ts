@@ -144,6 +144,9 @@ export class ModeratorEngine {
       maxRounds: Math.max(1, Math.min(12, Math.round(config.maxRounds || 8))),
       allowWrite: Boolean(config.allowWrite),
       goal: config.goal?.trim() || "围绕用户最新话题充分讨论、互相质疑与补充，聊透达成清晰结论后主动收口。",
+      stances: config.stances,
+      initialSpeakers: config.initialSpeakers?.filter((id) => participants.includes(id)),
+      initialFocus: config.initialFocus?.trim() || undefined,
     };
 
     // Stop any previous loop on this conversation cleanly
@@ -178,14 +181,81 @@ export class ModeratorEngine {
     this.emitStatus(session);
 
     const capability = normalized.allowWrite ? "work_chat" : "chat_only";
+    // Include ALL participants (including same-AI chatter seat if user assigned roles/stances!)
     const nonFacilitators = normalized.participants.filter((id) => id !== normalized.facilitator);
-    const fallbackSpeakers = nonFacilitators.length > 0 ? nonFacilitators : [normalized.facilitator];
+    const fallbackSpeakers =
+      normalized.stances && Object.keys(normalized.stances).length > 0
+        ? normalized.participants
+        : nonFacilitators.length > 0
+          ? nonFacilitators
+          : [normalized.facilitator];
 
     let effectiveMaxRounds = normalized.maxRounds;
     let bonusGranted = false;
 
+    const runSpeakersRound = async (
+      round: number,
+      roundGen: number,
+      speakers: AgentId[],
+      focus?: string
+    ): Promise<void> => {
+      if (session.stopped || session.forceRedirected || session.generation !== roundGen || session.pendingInterjectText) {
+        return;
+      }
+      session.currentSpeaker = speakers[0] ?? null;
+      this.emitStatus(session);
+
+      const speakerConv = this.db.getConversation(conversationId)!;
+      const focusLine = focus ? `本轮聚焦：${focus}。` : "";
+      const speakerGen = session.generation;
+
+      await Promise.all(
+        speakers.map(async (speakerId) => {
+          if (session.stopped || session.generation !== speakerGen || session.forceRedirected) return;
+          const myStance = normalized.stances?.[speakerId];
+          const stanceLine = myStance ? `【你的固定立场/角色】${myStance}（请牢记并坚决站在你的立场发言，不要替对方说话）。` : "";
+          const speakerPrompt = this.chatEngine.buildContextPrompt(speakerConv, speakerId, capability, {
+            extraInstruction: [
+              `当前是群聊自由交锋第 ${round} 轮。${focusLine}`,
+              stanceLine,
+              round === 1
+                ? "请直接亮出你的 1~2 个核心观点（口语化、像群聊辩论发言，控制在 3~5 句话、150~240 字以内，严禁写长篇论文或大表格）。"
+                : "请直接针对对方刚才说的具体观点进行反驳、追问或补刀（口语化、犀利直接，控制在 3~5 句话、150~240 字以内，不要重复上一轮说过的话，不要写长文）。",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          });
+          try {
+            await this.chatEngine.executeAgentTurn({
+              conversationId,
+              agentId: speakerId,
+              prompt: speakerPrompt,
+              capabilityOverride: capability,
+              moderatorMeta: { round, part: "speak", focus },
+            });
+          } catch (err) {
+            const notice = this.db.insertMessage({
+              conversationId,
+              role: "system",
+              content: `成员发言异常，已暂停本轮：${err instanceof Error ? err.message : String(err)}`,
+            });
+            this.events.publish({ type: "message.upsert", message: notice });
+            session.stopped = true;
+          }
+        })
+      );
+    };
+
     try {
-      for (let round = 1; round <= effectiveMaxRounds; round++) {
+      // If LeadOrchestrator already opened Round 1, kick off the debaters/participants immediately!
+      let startRound = 1;
+      if (normalized.initialSpeakers && normalized.initialSpeakers.length > 0) {
+        session.round = 1;
+        await runSpeakersRound(1, session.generation, normalized.initialSpeakers, normalized.initialFocus);
+        startRound = 2;
+      }
+
+      for (let round = startRound; round <= effectiveMaxRounds; round++) {
         if (session.stopped) break;
         session.round = round;
         const roundGen = session.generation;
@@ -202,13 +272,20 @@ export class ModeratorEngine {
         this.emitStatus(session);
 
         const latestConv = this.db.getConversation(conversationId)!;
+        const stanceSummary = normalized.stances
+          ? `成员立场：${Object.entries(normalized.stances)
+              .map(([k, v]) => `${k}=${v}`)
+              .join("；")}。`
+          : "";
         const facilitatorInstruction = [
           `你现在是本群的「主理人」（第 ${round} 轮）。讨论目标：${normalized.goal}`,
-          `可选发言成员 ID：${normalized.participants.join(", ")}。`,
+          `可选发言成员 ID：${normalized.participants.join(", ")}。${stanceSummary}`,
           interjectNote,
           isLastRound
-            ? "讨论已充分展开，请直接给出最终总结与可执行结论，并在回复最末尾附上控制块。"
-            : "请先用简洁自然语言做本轮主持/点评：如果还有未聊透的分歧或值得补充的角度，请点名成员继续；如果观点已经充分收敛，请果断给出最终结论并收口，不要为了凑轮数硬拖。",
+            ? "讨论已充分展开，请用简明犀利的 4~6 句话做最终总结，并在回复最末尾附上控制块。"
+            : round <= 2
+              ? "请用 2~3 句简短的话点评刚才的交锋（绝不要替双方长篇大论！），抛出一个更尖锐的交锋焦点，让双方继续来回交锋（speakers 里可包含所有参与辩论的成员 ID）。如果观点已经彻底聊透再选 conclude。"
+              : "请用 2~3 句简短的话点评本轮交锋：如果还有未聊透的核心分歧就点名继续下一轮；如果双方观点已经充分交锋、核心洞察已出，请果断选 conclude 并用 4~6 句话做最终收口总结。",
           '必须在回复最末尾附上如下格式的控制块（不要解释这个块）：\n```moderator-json\n{"next":"continue"或"conclude","speakers":["member_id"],"focus":"本轮聚焦点"}\n```',
         ]
           .filter(Boolean)
@@ -273,43 +350,7 @@ export class ModeratorEngine {
           normalized.participants.includes(id)
         );
         const speakers = requestedSpeakers.length > 0 ? requestedSpeakers : fallbackSpeakers;
-
-        if (session.stopped || session.forceRedirected || session.generation !== roundGen || session.pendingInterjectText) {
-          continue;
-        }
-
-        session.currentSpeaker = speakers[0] ?? null;
-        this.emitStatus(session);
-
-        const speakerConv = this.db.getConversation(conversationId)!;
-        const focusLine = parsed.decision?.focus ? `主理人要求本轮聚焦：${parsed.decision.focus}。` : "";
-        const speakerGen = session.generation;
-
-        await Promise.all(
-          speakers.map(async (speakerId) => {
-            if (session.stopped || session.generation !== speakerGen || session.forceRedirected) return;
-            const speakerPrompt = this.chatEngine.buildContextPrompt(speakerConv, speakerId, capability, {
-              extraInstruction: `当前是自主讨论第 ${round} 轮。${focusLine}请直接回应前序成员和主理人的观点，给出你的独立判断、补充或质疑。`,
-            });
-            try {
-              await this.chatEngine.executeAgentTurn({
-                conversationId,
-                agentId: speakerId,
-                prompt: speakerPrompt,
-                capabilityOverride: capability,
-                moderatorMeta: { round, part: "speak", focus: parsed.decision?.focus },
-              });
-            } catch (err) {
-              const notice = this.db.insertMessage({
-                conversationId,
-                role: "system",
-                content: `成员发言异常，已暂停本轮：${err instanceof Error ? err.message : String(err)}`,
-              });
-              this.events.publish({ type: "message.upsert", message: notice });
-              session.stopped = true;
-            }
-          })
-        );
+        await runSpeakersRound(round, roundGen, speakers, parsed.decision?.focus);
       }
     } finally {
       // Only clear live state if this session is still the active session for this conversation!

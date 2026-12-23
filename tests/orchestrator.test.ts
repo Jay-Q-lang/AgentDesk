@@ -232,9 +232,10 @@ test("Captain uses its own facilitatorModel/effort independently from the SAME A
   }
 });
 
-test("LeadOrchestrator automatically routes discussion intents to pure-Chat ModeratorEngine with Captain model", async () => {
+test("LeadOrchestrator automatically routes discussion intents to pure-Chat ModeratorEngine with stances & Captain model", async () => {
   const captainModels: Array<string | undefined> = [];
   const capabilitiesUsed: string[] = [];
+  const speakerPrompts: string[] = [];
   let modFacTurns = 0;
 
   const env = setup({
@@ -247,7 +248,7 @@ test("LeadOrchestrator automatically routes discussion intents to pure-Chat Mode
           captainModels.push(model);
           onEvent({
             type: "done",
-            finalText: `这是方案探讨，转入纯聊辩论。\n\`\`\`plan-json\n{"intent":"discuss","reason":"开放架构讨论无需改文件","focus":"对比优缺点","speakers":["workbuddy"]}\n\`\`\``,
+            finalText: `正反方确定，第一轮开辩！\n\`\`\`plan-json\n{"intent":"discuss","reason":"开放辩论无需改文件","focus":"对比利弊","speakers":["doubao","workbuddy"],"stances":{"doubao":"正方：支持","workbuddy":"反方：反对"}}\n\`\`\``,
           });
         } else if (prompt.includes("moderator-json")) {
           captainModels.push(model);
@@ -255,25 +256,27 @@ test("LeadOrchestrator automatically routes discussion intents to pure-Chat Mode
           if (modFacTurns === 1) {
             onEvent({
               type: "done",
-              finalText: `请 WorkBuddy 先发表看法。\n\`\`\`moderator-json\n{"next":"continue","speakers":["workbuddy"],"focus":"优缺点"}\n\`\`\``,
+              finalText: `第一轮交锋很精彩，进入第二轮针对反击。\n\`\`\`moderator-json\n{"next":"continue","speakers":["doubao","workbuddy"],"focus":"正面反驳对方论点"}\n\`\`\``,
             });
           } else {
             onEvent({
               type: "done",
-              finalText: `观点已充分收敛，总结完毕。\n\`\`\`moderator-json\n{"next":"conclude","speakers":[],"focus":"结论"}\n\`\`\``,
+              finalText: `观点已充分交锋，总结完毕。\n\`\`\`moderator-json\n{"next":"conclude","speakers":[],"focus":"结论"}\n\`\`\``,
             });
           }
         } else {
-          onEvent({ type: "done", finalText: "成员观点" });
+          speakerPrompts.push(`doubao:${model}:${prompt.includes("正方：支持")}`);
+          onEvent({ type: "done", finalText: "豆包正方短评" });
         }
       },
     },
     workbuddy: {
       id: "workbuddy",
       listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ capability, onEvent }) => {
+      run: async ({ prompt, capability, onEvent }) => {
         capabilitiesUsed.push(capability);
-        onEvent({ type: "done", finalText: "WorkBuddy 认为方案 A 更轻量" });
+        speakerPrompts.push(`workbuddy:${prompt.includes("反方：反对")}`);
+        onEvent({ type: "done", finalText: "WorkBuddy 反方短评" });
       },
     },
   });
@@ -283,14 +286,52 @@ test("LeadOrchestrator automatically routes discussion intents to pure-Chat Mode
     const run = await env.orch.start("hall", {
       facilitatorId: "doubao",
       facilitatorModel: "seed-2-2",
-      goal: "聊聊单体架构和微服务在个人项目里哪个更合适",
+      goal: "辩论大学该不该谈恋爱，豆包正方，WorkBuddy反方",
       requireApproval: false,
     });
     assert.equal(run.intent, "discuss");
     assert.equal(run.phase, "concluded");
     assert.equal(capabilitiesUsed.every((c) => c === "chat_only"), true);
+    // Captain used seed-2-2 on Plan + Round 2 facilitate + Round 3 conclude
     assert.deepEqual(captainModels, ["seed-2-2", "seed-2-2", "seed-2-2"]);
+    // Both debaters clashed for 2 full rounds, and Doubao debater used its member model + received stance!
+    assert.equal(speakerPrompts.filter((s) => s === "doubao:person-deepseek-v4-1-flash:true").length, 2);
+    assert.equal(speakerPrompts.filter((s) => s === "workbuddy:true").length, 2);
     assert.equal(env.moderator.getStatus("hall").running, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("LeadOrchestrator marks phase=error instead of silently running fake work subtasks when Captain Phase 1 fails", async () => {
+  let workerCalled = false;
+  const env = setup({
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ onEvent }) => {
+        onEvent({ type: "error", message: "模拟上游错误" });
+      },
+    },
+    workbuddy: {
+      id: "workbuddy",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ onEvent }) => {
+        workerCalled = true;
+        onEvent({ type: "done", finalText: "不应被误触发" });
+      },
+    },
+  });
+
+  try {
+    const run = await env.orch.start("hall", {
+      facilitatorId: "doubao",
+      goal: "辩论一下",
+      requireApproval: false,
+    });
+    assert.equal(run.phase, "error");
+    assert.equal(run.errorText, "模拟上游错误");
+    assert.equal(workerCalled, false);
   } finally {
     env.cleanup();
   }

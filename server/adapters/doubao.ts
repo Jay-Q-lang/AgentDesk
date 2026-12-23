@@ -7,7 +7,7 @@ import { buildChildEnv, killProcessTree, resolveLaunchSpec } from "./windowsLaun
 
 export const DEFAULT_DOUBAO_BIN = "D:\\work\\openclaw-hub\\tools\\doubao-runtime\\doubao-cli-2.41.1-win-x64\\doubao.exe";
 export const DEFAULT_CHAT_SANDBOX = "D:\\work\\openclaw-hub\\data\\hub\\chat-sandbox";
-const AUTH_RETRY_RE = /auth_unavailable|无法连接身份验证服务/i;
+const AUTH_RETRY_RE = /auth_unavailable|无法连接身份验证服务|cli_input_skills_query_failed|所选权限模式不可用/i;
 const MODEL_CACHE_OK_MS = 10 * 60_000;
 const MODEL_CACHE_FAIL_MS = 15_000;
 
@@ -56,7 +56,10 @@ export function parseDoubaoLine(line: string): AdapterEvent[] {
   }
   if (type === "result") {
     const resObj = asObj(obj.result);
-    const resultText = asStr(obj.result) ?? asStr(resObj?.content);
+    const errorsArr = Array.isArray(obj.errors)
+      ? obj.errors.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+      : [];
+    const resultText = asStr(obj.result) ?? asStr(resObj?.content) ?? (errorsArr.length > 0 ? errorsArr.join("；") : null);
     const isError = obj.is_error === true || (typeof obj.subtype === "string" && obj.subtype !== "success");
     if (isError) {
       return [{ type: "error", message: resultText?.trim() || "豆包执行失败" }];
@@ -108,11 +111,9 @@ export function buildDoubaoArgs(opts: {
   effort?: string;
   sandboxDir: string;
 }): string[] {
+  // In chat_only mode, isolate cwd to the empty sandboxDir (avoiding --permission-mode ask_always which fails in headless -p mode!)
   const effectiveCwd = opts.capability === "chat_only" ? opts.sandboxDir : opts.cwd;
   const args = ["-p", opts.prompt, "--output-format", "stream-json", "-C", effectiveCwd];
-  if (opts.capability === "chat_only") {
-    args.push("--permission-mode", "ask_always");
-  }
   if (opts.model) args.push("--model", opts.model);
   if (opts.effort) args.push("--effort", opts.effort);
   return args;

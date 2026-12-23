@@ -31,7 +31,15 @@ export interface ParsedCaptainPlan {
   reason?: string;
   focus?: string;
   speakers?: AgentId[];
+  stances?: Partial<Record<AgentId, string>>;
   subtasks: RawSubtaskPlan[];
+}
+
+const DISCUSS_HINT_RE = /辩论|讨论|聊聊|怎么看|探讨|正方|反方|对比|利弊|头脑风暴|吵一架|杠一杠|观点|看法/i;
+const WORK_HINT_RE = /写个|改一下|创建文件|生成脚本|写代码|实现.*组件|修改.*文件|重构|修\s*bug|排查.*日志|生成文档/i;
+
+export function looksLikeDiscussion(goal: string): boolean {
+  return DISCUSS_HINT_RE.test(goal) && !WORK_HINT_RE.test(goal);
 }
 
 export function parsePlanJson(raw: string): ParsedCaptainPlan | null {
@@ -43,6 +51,7 @@ export function parsePlanJson(raw: string): ParsedCaptainPlan | null {
       reason?: unknown;
       focus?: unknown;
       speakers?: unknown;
+      stances?: unknown;
       subtasks?: unknown;
     };
     const intent: "work" | "discuss" = obj.intent === "discuss" ? "discuss" : "work";
@@ -51,6 +60,16 @@ export function parsePlanJson(raw: string): ParsedCaptainPlan | null {
     const speakers = Array.isArray(obj.speakers)
       ? obj.speakers.filter((s): s is AgentId => typeof s === "string" && s.trim().length > 0)
       : undefined;
+    let stances: Partial<Record<AgentId, string>> | undefined;
+    if (obj.stances && typeof obj.stances === "object" && !Array.isArray(obj.stances)) {
+      const map: Partial<Record<AgentId, string>> = {};
+      for (const [k, v] of Object.entries(obj.stances as Record<string, unknown>)) {
+        if (typeof v === "string" && v.trim()) {
+          map[k as AgentId] = v.trim();
+        }
+      }
+      if (Object.keys(map).length > 0) stances = map;
+    }
 
     const subtasks: RawSubtaskPlan[] = [];
     if (Array.isArray(obj.subtasks)) {
@@ -78,9 +97,9 @@ export function parsePlanJson(raw: string): ParsedCaptainPlan | null {
     }
 
     if (intent === "discuss") {
-      return { intent: "discuss", reason, focus, speakers, subtasks };
+      return { intent: "discuss", reason, focus, speakers, stances, subtasks };
     }
-    return subtasks.length > 0 ? { intent: "work", reason, focus, speakers, subtasks } : null;
+    return subtasks.length > 0 ? { intent: "work", reason, focus, speakers, stances, subtasks } : null;
   } catch {
     return null;
   }
@@ -236,16 +255,16 @@ export class LeadOrchestrator {
     const planPrompt = this.chatEngine.buildContextPrompt(conv, input.facilitatorId, "chat_only", {
       excludeMessageId: userMsg.id,
       extraInstruction: [
-        `你是本群的「智能主理人（Captain）」。你的职责是先判断用户意图，再决定最合适的协作方式。`,
-        `当前在线成员（注意：你可以同时担任主理人，也把同名成员列入分工或发言队列）：`,
+        `你是本群的「智能主理人（Captain）」。你的职责是先判断用户意图，再用 1~2 句简短自然的话开场/定调（千万别自己写长文把辩论或任务直接做了！）。`,
+        `当前在线成员（注意：你可以同时担任主理人，也把同名成员列入分工或辩手名单）：`,
         rosterDesc,
         `用户输入：${goal}`,
         `智能意图判断规则：`,
-        `A. 如果用户在探讨方案、头脑风暴、对比利弊、辩论观点、闲聊咨询，并不需要立刻写文件或跑命令 → 判定 intent="discuss"（自动进入纯 Chat 多轮自主讨论，聊透自动收口）。`,
-        `B. 如果用户要求写代码、改文件、生成脚本/文档/产物、做代码审计或明确的多步干活任务 → 判定 intent="work"（拆解互不重叠的并发子任务，在 ownedPaths 划清文件边界，严禁把同一文件分给两位 work_chat 成员同时修改）。`,
+        `A. 如果用户在探讨方案、辩论、头脑风暴、对比利弊、聊观点，不需要写代码改文件 → 必须判定 intent="discuss"（自动进入纯 Chat 多轮来回交锋）。把参与发言的成员 ID 放进 speakers，如果用户指定了立场（如正方/反方），填进 stances！`,
+        `B. 如果用户明确要求写代码、改文件、生成脚本/文档、代码审计等干活任务 → 判定 intent="work"（拆解互不重叠的并发子任务，在 ownedPaths 划清文件边界）。`,
         `回复末尾必须附带严格 JSON 代码块（二选一）：`,
-        `讨论型：\n\`\`\`plan-json\n{"intent":"discuss","reason":"一句话说明判定原因","focus":"首轮讨论聚焦点","speakers":["doubao","workbuddy"]}\n\`\`\``,
-        `干活型：\n\`\`\`plan-json\n{"intent":"work","reason":"一句话说明分工思路","subtasks":[{"agentId":"doubao","role":"executor","capability":"work_chat","title":"简短任务名","instructions":"给该成员的清晰指令","ownedPaths":["示例.ts"]}]}\n\`\`\``,
+        `讨论/辩论型：\n\`\`\`plan-json\n{"intent":"discuss","reason":"一句话原因","focus":"首轮交锋焦点","speakers":["doubao","workbuddy"],"stances":{"doubao":"正方（如适用）","workbuddy":"反方（如适用）"}}\n\`\`\``,
+        `干活型：\n\`\`\`plan-json\n{"intent":"work","reason":"一句话分工思路","subtasks":[{"agentId":"doubao","role":"executor","capability":"work_chat","title":"简短任务名","instructions":"给该成员的清晰指令","ownedPaths":["示例.ts"]}]}\n\`\`\``,
       ].join("\n"),
     });
 
@@ -265,11 +284,20 @@ export class LeadOrchestrator {
 
     if (this.stoppedIds.has(run.id)) return this.db.getOrchestration(run.id)!;
 
+    // Never silently fall back to fake work subtasks if Captain itself errored!
+    if (planMsg.status === "error") {
+      const failed = this.db.updateOrchestration(run.id, {
+        phase: "error",
+        errorText: planMsg.errorText || "主理人启动失败，请重试或切换主理人模型",
+      })!;
+      return this.emit(failed);
+    }
+
     const parsed = parsePlanJson(rawPlan || planMsg.content);
 
     // Smart auto-route to pure-Chat multi-round autonomous discussion!
-    if (parsed?.intent === "discuss" && this.moderator) {
-      const discussSummary = parsed.reason || "主理人判定为探讨/争论型议题，已自动切入纯 Chat 多轮自主讨论（聊透自动收口，随时可插话）";
+    if ((parsed?.intent === "discuss" || (!parsed && looksLikeDiscussion(goal))) && this.moderator) {
+      const discussSummary = parsed?.reason || "主理人判定为探讨/辩论议题，已自动切入纯 Chat 多轮交锋（聊透自动收口，随时可插话）";
       run = this.db.updateOrchestration(run.id, {
         intent: "discuss",
         phase: "concluded",
@@ -283,7 +311,7 @@ export class LeadOrchestrator {
       this.emit(run);
 
       const discussParticipants =
-        parsed.speakers && parsed.speakers.filter((id) => participants.includes(id)).length > 0
+        parsed?.speakers && parsed.speakers.filter((id) => participants.includes(id)).length > 0
           ? parsed.speakers.filter((id) => participants.includes(id))
           : participants;
 
@@ -295,7 +323,10 @@ export class LeadOrchestrator {
         participants: discussParticipants,
         maxRounds: 8, // Silent internal safety ceiling — never exposed to user UI
         allowWrite: false,
-        goal: parsed.focus ? `${goal}（聚焦：${parsed.focus}）` : goal,
+        goal: parsed?.focus ? `${goal}（聚焦：${parsed.focus}）` : goal,
+        stances: parsed?.stances,
+        initialSpeakers: discussParticipants,
+        initialFocus: parsed?.focus,
       });
       return run;
     }

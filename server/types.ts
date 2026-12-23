@@ -58,6 +58,9 @@ export interface ModeratorConfig {
   maxRounds: number;
   allowWrite: boolean;
   goal?: string;
+  stances?: Partial<Record<AgentId, string>>;
+  initialSpeakers?: AgentId[];
+  initialFocus?: string;
 }
 
 export interface Conversation {

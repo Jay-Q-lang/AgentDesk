@@ -194,6 +194,16 @@ export function OrchestrationCard({
 
       {/* Subtask rows */}
       <div className="space-y-2.5 p-3.5">
+        {run.phase === "error" && (
+          <div
+            className="flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs font-medium"
+            style={{ background: "var(--hub-danger-soft)", color: "var(--hub-danger)" }}
+          >
+            <AlertTriangle size={14} className="shrink-0" />
+            <span>主理人研判出错：{run.errorText || "请重试或切换主理人模型"}</span>
+          </div>
+        )}
+
         {run.subtasks.length === 0 && run.phase === "decomposing" && (
           <div className="flex items-center gap-2 rounded-xl px-3 py-3 text-xs" style={{ background: "var(--hub-surface-soft)", color: "var(--hub-text-secondary)" }}>
             <span className="h-2 w-2 animate-pulse rounded-full" style={{ background: "var(--hub-accent)" }} />

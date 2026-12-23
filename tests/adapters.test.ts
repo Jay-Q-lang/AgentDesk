@@ -66,7 +66,7 @@ test("parseDoubaoModels parses trailing JSON result line after [cli-chat] logs",
   assert.equal(parsed.defaultModel, "seed-lite-7b");
 });
 
-test("buildDoubaoArgs switches between work_chat (-C cwd) and chat_only (sandbox + ask_always)", () => {
+test("buildDoubaoArgs isolates chat_only in sandboxDir without ask_always (which fails in -p mode)", () => {
   const workArgs = buildDoubaoArgs({
     prompt: "改脚本",
     cwd: "D:\\work\\openclaw-hub",
@@ -86,7 +86,17 @@ test("buildDoubaoArgs switches between work_chat (-C cwd) and chat_only (sandbox
     sandboxDir: "D:\\work\\openclaw-hub\\data\\hub\\chat-sandbox",
   });
   assert.equal(chatArgs[chatArgs.indexOf("-C") + 1], "D:\\work\\openclaw-hub\\data\\hub\\chat-sandbox");
-  assert.equal(chatArgs[chatArgs.indexOf("--permission-mode") + 1], "ask_always");
+  assert.equal(chatArgs.includes("--permission-mode"), false);
+
+  const errEv = parseDoubaoLine(
+    JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["所选权限模式不可用。"],
+    })
+  );
+  assert.deepEqual(errEv, [{ type: "error", message: "所选权限模式不可用。" }]);
 });
 
 function createFakeProcess(script: (stdout: PassThrough, stderr: PassThrough, finish: (code: number) => void) => void) {
