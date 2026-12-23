@@ -321,7 +321,7 @@ export class LeadOrchestrator {
         facilitatorModel,
         facilitatorEffort,
         participants: discussParticipants,
-        maxRounds: 8, // Silent internal safety ceiling — never exposed to user UI
+        maxRounds: 12, // Silent internal safety ceiling — never exposed to user UI
         allowWrite: false,
         goal: parsed?.focus ? `${goal}（聚焦：${parsed.focus}）` : goal,
         stances: parsed?.stances,

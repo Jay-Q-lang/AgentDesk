@@ -141,7 +141,7 @@ export class ModeratorEngine {
       facilitatorModel: config.facilitatorModel?.trim() || undefined,
       facilitatorEffort: config.facilitatorEffort?.trim() || undefined,
       participants,
-      maxRounds: Math.max(1, Math.min(12, Math.round(config.maxRounds || 8))),
+      maxRounds: Math.max(1, Math.min(20, Math.round(config.maxRounds || 12))),
       allowWrite: Boolean(config.allowWrite),
       goal: config.goal?.trim() || "围绕用户最新话题充分讨论、互相质疑与补充，聊透达成清晰结论后主动收口。",
       stances: config.stances,
@@ -282,10 +282,10 @@ export class ModeratorEngine {
           `可选发言成员 ID：${normalized.participants.join(", ")}。${stanceSummary}`,
           interjectNote,
           isLastRound
-            ? "讨论已充分展开，请用简明犀利的 4~6 句话做最终总结，并在回复最末尾附上控制块。"
-            : round <= 2
-              ? "请用 2~3 句简短的话点评刚才的交锋（绝不要替双方长篇大论！），抛出一个更尖锐的交锋焦点，让双方继续来回交锋（speakers 里可包含所有参与辩论的成员 ID）。如果观点已经彻底聊透再选 conclude。"
-              : "请用 2~3 句简短的话点评本轮交锋：如果还有未聊透的核心分歧就点名继续下一轮；如果双方观点已经充分交锋、核心洞察已出，请果断选 conclude 并用 4~6 句话做最终收口总结。",
+            ? "讨论已经历充分交锋，请用简明犀利的 4~6 句话做最终总结，并在回复最末尾附上控制块。"
+            : round <= 3
+              ? "【主持铁律】讨论才刚开始深入，**不要急着总结收尾！**只需用 1~2 句极简的话抓住刚才双方没回应的痛点或新矛盾，把麦交回给双方继续交锋（除非用户刚刚明确插话要求立刻结束，否则 next 必须选 \"continue\"，speakers 填上参与辩论的成员 ID）。千万别自己长篇大论抢辩手的戏！"
+              : "【主持铁律】先判断双方是否真的聊透了：只要刚才还有一方抛出了未回应的尖锐质问、新案例或分歧仍在升级，就用 1~2 句极简串场把麦交回去继续打（选 \"continue\"）；**只有当双方明显开始车轱辘话重复旧观点、再聊已无新意，或已达成实质共识时**，才选 \"conclude\" 并给出 4~6 句最终总结。",
           '必须在回复最末尾附上如下格式的控制块（不要解释这个块）：\n```moderator-json\n{"next":"continue"或"conclude","speakers":["member_id"],"focus":"本轮聚焦点"}\n```',
         ]
           .filter(Boolean)
