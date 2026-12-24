@@ -8,6 +8,27 @@ import { acceptWebSocketUpgrade, type SimpleWsSocket } from "./wsServer.ts";
 
 export const BROWSER_BRIDGE_AGENTS: readonly AgentId[] = ["chatgpt", "claude", "gemini", "grok"];
 
+const FALLBACK_WEB_MODELS: Partial<Record<AgentId, Array<{ id: string; label: string; free: boolean }>>> = {
+  grok: [
+    { id: "Auto", label: "Auto (自动)", free: true },
+    { id: "Fast", label: "Fast (极速)", free: true },
+    { id: "Build", label: "Build (构建)", free: true },
+    { id: "Expert", label: "Expert (专家)", free: true },
+    { id: "Heavy", label: "Heavy (深度)", free: true },
+  ],
+  gemini: [
+    { id: "Helium", label: "Everyday help (Helium)", free: true },
+    { id: "Flash", label: "Gemini Flash", free: true },
+    { id: "Pro", label: "Gemini Pro", free: true },
+  ],
+  chatgpt: [
+    { id: "Auto", label: "ChatGPT 默认免费模型", free: true },
+  ],
+  claude: [
+    { id: "Sonnet", label: "Claude 网页默认模型", free: true },
+  ],
+};
+
 interface PendingJob {
   id: string;
   provider: AgentId;
@@ -34,6 +55,7 @@ export class BrowserBridgeHub {
   private openProviders = new Set<AgentId>();
   private lastSeenAt: string | null = null;
   private readonly pending = new Map<string, PendingJob>();
+  private readonly pendingModels = new Map<string, (models: Array<{ id: string; label: string; free?: boolean }>, active?: string) => void>();
   private readonly events: EventBus;
   private readonly getToken: () => string;
 
@@ -129,6 +151,24 @@ export class BrowserBridgeHub {
       return;
     }
 
+    if (type === "bridge:models" && typeof msg.id === "string") {
+      const resolver = this.pendingModels.get(msg.id);
+      if (resolver) {
+        this.pendingModels.delete(msg.id);
+        const list = Array.isArray(msg.models)
+          ? (msg.models as Array<Record<string, unknown>>)
+              .filter((m) => typeof m?.id === "string" && m.id.trim())
+              .map((m) => ({
+                id: String(m.id).trim(),
+                label: typeof m.label === "string" && m.label.trim() ? m.label.trim() : String(m.id).trim(),
+                free: true,
+              }))
+          : [];
+        resolver(list, typeof msg.activeModel === "string" ? msg.activeModel : undefined);
+      }
+      return;
+    }
+
     const jobId = typeof msg.id === "string" ? msg.id : "";
     const job = jobId ? this.pending.get(jobId) : undefined;
     if (!job) return;
@@ -190,20 +230,65 @@ export class BrowserBridgeHub {
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
       this.pending.set(id, job);
-      options.onEvent({ type: "model", model: "网页免费会话" });
-      this.socket!.sendText(JSON.stringify({ type: "bridge:run", id, provider, prompt: options.prompt }));
+      options.onEvent({ type: "model", model: options.model && options.model !== "web-session" ? options.model : "网页免费会话" });
+      this.socket!.sendText(
+        JSON.stringify({
+          type: "bridge:run",
+          id,
+          provider,
+          prompt: options.prompt,
+          model: options.model && options.model !== "web-session" ? options.model : undefined,
+        })
+      );
     });
+  }
+
+  async listProviderModels(provider: AgentId): Promise<ModelListResult> {
+    const fallback = FALLBACK_WEB_MODELS[provider] ?? [];
+    const baseOption = { id: "web-session", label: "跟随网页当前已选模型", free: true };
+
+    if (!this.socket?.isOpen || !this.openProviders.has(provider)) {
+      return {
+        models: [baseOption, ...fallback],
+        defaultModel: "web-session",
+        note: "打开对应网页标签后点「刷新」可实时读取当前账号的免费模型选项",
+        fetchedAt: new Date().toISOString(),
+      };
+    }
+
+    const live = await new Promise<{ models: Array<{ id: string; label: string; free?: boolean }>; active?: string }>((resolve) => {
+      const reqId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        this.pendingModels.delete(reqId);
+        resolve({ models: [] });
+      }, 4000);
+      this.pendingModels.set(reqId, (models, active) => {
+        clearTimeout(timer);
+        resolve({ models, active });
+      });
+      this.socket?.sendText(JSON.stringify({ type: "bridge:list-models", id: reqId, provider }));
+    });
+
+    const merged = [baseOption];
+    const seen = new Set<string>(["web-session"]);
+    for (const item of live.models.length > 0 ? live.models : fallback) {
+      if (!seen.has(item.id.toLowerCase())) {
+        seen.add(item.id.toLowerCase());
+        merged.push({ id: item.id, label: item.label, free: true });
+      }
+    }
+    return {
+      models: merged,
+      defaultModel: live.active || "web-session",
+      note: live.models.length > 0 ? "已实时读取网页当前可用模型，选中后发消息自动切换" : "已载入常用网页模型预设，也可直接在网页标签内手动切换",
+      fetchedAt: new Date().toISOString(),
+    };
   }
 
   createAdapter(id: AgentId): CliAdapter {
     return {
       id,
-      listModels: async (): Promise<ModelListResult> => ({
-        models: [{ id: "web-session", label: "网页端当前免费会话模型", free: true }],
-        defaultModel: "web-session",
-        note: "直接复用浏览器对应标签页中你当前选择的免费模型",
-        fetchedAt: new Date().toISOString(),
-      }),
+      listModels: () => this.listProviderModels(id),
       run: (opts) => this.runProvider(id, opts),
     };
   }

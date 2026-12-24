@@ -277,61 +277,97 @@ export function PowerPopover({
           return (
             <div
               key={agent.id}
-              className={`flex items-center justify-between rounded-xl border px-2.5 py-2 transition-colors ${agent.locked ? "opacity-70" : ""}`}
+              className={`relative rounded-xl border px-2.5 py-2 transition-colors ${agent.locked ? "opacity-70" : ""}`}
               style={{
                 borderColor: isOn ? "var(--hub-border)" : "var(--hub-border-subtle)",
                 background: isOn ? "var(--hub-surface)" : "var(--hub-surface-soft)",
               }}
             >
-              <div className="flex items-center gap-2">
-                <AgentBrandIcon id={agent.id} size={22} />
-                <div>
-                  <div className="flex items-center gap-1.5 text-xs font-medium">
-                    <span>{agent.name}</span>
-                    {!agent.locked && (
-                      <span
-                        className="rounded-full px-1.5 py-0.2 text-[10px]"
-                        style={
-                          tabOpen
-                            ? { background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
-                            : { background: "var(--hub-surface-hover)", color: "var(--hub-text-muted)" }
-                        }
-                      >
-                        {tabOpen ? "标签就绪" : "待开网页"}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
-                    {agent.locked
-                      ? "已锁定 · 开机默认断电零联网"
-                      : isOn
-                        ? "已接入 · 复用本机浏览器免费会话"
-                        : "已断电 · 查完出口 IP 再手动开启"}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AgentBrandIcon id={agent.id} size={22} />
+                  <div>
+                    <div className="flex items-center gap-1.5 text-xs font-medium">
+                      <span>{agent.name}</span>
+                      {!agent.locked && (
+                        <span
+                          className="rounded-full px-1.5 py-0.2 text-[10px]"
+                          style={
+                            tabOpen
+                              ? { background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
+                              : { background: "var(--hub-surface-hover)", color: "var(--hub-text-muted)" }
+                          }
+                        >
+                          {tabOpen ? "标签就绪" : "待开网页"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                      {agent.locked
+                        ? "已锁定 · 开机默认断电零联网"
+                        : isOn
+                          ? "已接入 · 复用本机浏览器免费会话"
+                          : "已断电 · 查完出口 IP 再手动开启"}
+                    </div>
                   </div>
                 </div>
-              </div>
-              {agent.locked ? (
-                <span
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
-                  style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
-                >
-                  <Lock size={10} />
-                  已锁定
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={isOn}
-                  onClick={() => onTogglePower(agent.id, isOn ? "off" : "on")}
-                  className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors"
-                  style={{ background: isOn ? "var(--hub-emerald)" : "var(--hub-border)" }}
-                >
+                {agent.locked ? (
                   <span
-                    className="inline-block h-4.5 w-4.5 rounded-full bg-white shadow transition-transform"
-                    style={{ transform: isOn ? "translateX(22px)" : "translateX(3px)" }}
-                  />
-                </button>
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                    style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
+                  >
+                    <Lock size={10} />
+                    已锁定
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isOn}
+                    onClick={() => onTogglePower(agent.id, isOn ? "off" : "on")}
+                    className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors"
+                    style={{ background: isOn ? "var(--hub-emerald)" : "var(--hub-border)" }}
+                  >
+                    <span
+                      className="inline-block h-4.5 w-4.5 rounded-full bg-white shadow transition-transform"
+                      style={{ transform: isOn ? "translateX(22px)" : "translateX(3px)" }}
+                    />
+                  </button>
+                )}
+              </div>
+
+              {isOn && (
+                <div className="mt-2 flex items-center gap-1.5">
+                  <span
+                    className="rounded-md px-2 py-0.5 text-[10px] font-medium"
+                    style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
+                  >
+                    纯 Chat
+                  </span>
+                  <div className="relative min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => setModelPickerFor((cur) => (cur === agent.id ? null : agent.id))}
+                      className="flex w-full items-center justify-between gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
+                      style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+                    >
+                      <span className="truncate">{agent.model && agent.model !== "web-session" ? agent.model : "跟随网页当前模型"}</span>
+                      <ChevronDown size={12} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
+                    </button>
+                    <ModelPickerPopover
+                      open={modelPickerFor === agent.id}
+                      onClose={() => setModelPickerFor(null)}
+                      agents={agents}
+                      activeAgentId={agent.id}
+                      modelsByAgent={modelsByAgent}
+                      onLoadModels={onLoadModels}
+                      onPickModel={(aid, m, ef) => onChangeModel(aid, m, ef)}
+                      onToggleFavorite={onToggleFavorite}
+                      align="right"
+                      placement="below"
+                    />
+                  </div>
+                </div>
               )}
             </div>
           );

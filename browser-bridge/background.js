@@ -219,6 +219,26 @@ async function handleServerMessage(message) {
     }
     return;
   }
+  if (message?.type === "bridge:list-models" && typeof message.id === "string") {
+    const tab = await findTargetTab(message.provider);
+    if (!tab?.id) {
+      sendToServer({ type: "bridge:models", id: message.id, provider: message.provider, models: [] });
+      return;
+    }
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, { type: "bridge:list-models" });
+      sendToServer({
+        type: "bridge:models",
+        id: message.id,
+        provider: message.provider,
+        models: Array.isArray(res?.models) ? res.models : [],
+        activeModel: typeof res?.activeModel === "string" ? res.activeModel : undefined,
+      });
+    } catch {
+      sendToServer({ type: "bridge:models", id: message.id, provider: message.provider, models: [] });
+    }
+    return;
+  }
   if (message?.type !== "bridge:run" || typeof message.id !== "string") return;
   const tab = await findTargetTab(message.provider, new Set(leases.values()));
   if (!tab?.id) {
@@ -234,7 +254,12 @@ async function handleServerMessage(message) {
   leases.set(message.id, tab.id);
   try {
     // Runs quietly in the background tab without stealing user's active window focus!
-    await chrome.tabs.sendMessage(tab.id, { type: "bridge:run", id: message.id, prompt: message.prompt });
+    await chrome.tabs.sendMessage(tab.id, {
+      type: "bridge:run",
+      id: message.id,
+      prompt: message.prompt,
+      model: typeof message.model === "string" ? message.model : undefined,
+    });
   } catch {
     leases.delete(message.id);
     sendToServer({

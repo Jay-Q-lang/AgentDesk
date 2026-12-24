@@ -63,10 +63,20 @@ const SITE_CONFIG = {
     input: [
       "rich-textarea .ql-editor[contenteditable='true']",
       "rich-textarea [contenteditable='true']",
-      "div[contenteditable='true'][aria-label='Enter a prompt here']",
+      "div[contenteditable='true'][aria-label*='prompt' i]",
+      "div[contenteditable='true'][aria-label*='task' i]",
+      "textarea[placeholder*='Describe' i]",
       ".input-area [contenteditable='true']",
+      "div[contenteditable='true']",
       "textarea",
     ],
+    modelTrigger: [
+      "button[data-test-id*='model' i]",
+      "button[aria-label*='model' i]",
+      "button[aria-haspopup='menu']",
+      "button[aria-haspopup='listbox']",
+    ],
+    modelKeywordRe: /\b(helium|neon|flash|pro|thinking|ultra|gemini|everyday|deeper)\b/i,
     send: [
       "button.send-button:not(.stop)",
       "button[aria-label='Send message']",
@@ -91,12 +101,20 @@ const SITE_CONFIG = {
     input: [
       "[data-testid='chat-input'] textarea[aria-label='Ask Grok anything']",
       "textarea[aria-label='Ask Grok anything']",
+      "textarea[placeholder*='Ask' i]",
       "[data-testid='chat-input'] textarea",
       "[data-testid='chat-input'] .ProseMirror[contenteditable='true']",
       "[data-testid='chat-input'] [contenteditable='true']",
       ".ProseMirror[contenteditable='true']",
+      "div[contenteditable='true']",
       "textarea",
     ],
+    modelTrigger: [
+      "button[data-testid*='model' i]",
+      "button[aria-haspopup='menu']",
+      "button[aria-haspopup='listbox']",
+    ],
+    modelKeywordRe: /\b(fast|build|auto|expert|heavy|grok|think|deeper)\b/i,
     send: [
       "button[data-testid='chat-submit']",
       "button[aria-label='Submit']",
@@ -115,6 +133,12 @@ const SITE_CONFIG = {
 };
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "bridge:list-models") {
+    inspectWebModels(SITE_CONFIG[PROVIDER])
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ models: [] }));
+    return true;
+  }
   if (message?.type === "bridge:cancel") {
     if (runningRequest === message.id) {
       cancelledRequestId = message.id;
@@ -135,7 +159,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 report({ type: "bridge:status", status: "ready", provider: PROVIDER, url: location.href });
 
-async function runRequest({ id, prompt }) {
+async function runRequest({ id, prompt, model }) {
   if (!PROVIDER) throw new Error("当前页面不是受支持的 AI 网页。");
   if (isChallengePage()) {
     throw new Error("该网页触发了人机验证（Cloudflare），请切到浏览器标签页手动通过后重试。");
@@ -144,6 +168,9 @@ async function runRequest({ id, prompt }) {
   cancelledRequestId = null;
   try {
     const config = SITE_CONFIG[PROVIDER];
+    if (model && model !== "web-session") {
+      await trySwitchWebModel(config, model);
+    }
     const previousText = latestResponseText(config);
     const composer = findVisible(config.input);
     if (!composer) {
@@ -163,6 +190,99 @@ async function runRequest({ id, prompt }) {
     runningRequest = null;
     if (cancelledRequestId === id) cancelledRequestId = null;
   }
+}
+
+function findModelTrigger(config) {
+  if (!config) return null;
+  const keywordRe =
+    config.modelKeywordRe ??
+    /\b(gpt|o1|o3|o4|astra|claude|sonnet|haiku|opus|helium|neon|flash|pro|fast|build|auto|expert|heavy|grok)\b/i;
+  const specific = [
+    ...(config.modelTrigger ?? []),
+    "button[data-testid='model-switcher-dropdown-button']",
+    "button[data-testid='model-selector-dropdown']",
+  ];
+  for (const sel of specific) {
+    const matches = [...document.querySelectorAll(sel)].filter(isVisible);
+    const hit = matches.find((b) => keywordRe.test(b.innerText || b.getAttribute("aria-label") || ""));
+    if (hit) return hit;
+  }
+  const allBtns = [...document.querySelectorAll("button")].filter(isVisible);
+  return (
+    allBtns.find((b) => {
+      const txt = (b.innerText || "").trim();
+      return txt.length > 0 && txt.length <= 32 && keywordRe.test(txt) && !/upgrade|premium|免费试用|升级/i.test(txt);
+    }) ?? null
+  );
+}
+
+function readVisibleMenuItems() {
+  const nodes = [
+    ...document.querySelectorAll("[role='menuitem'], [role='menuitemradio'], [role='option'], [data-radix-collection-item]"),
+  ].filter(isVisible);
+  const out = [];
+  const seen = new Set();
+  for (const el of nodes) {
+    const raw = (el.innerText || "").trim();
+    if (!raw || raw.length > 80) continue;
+    if (/premium|upgrade|免费试用|解锁扩展|subscribe|plus|pro plan/i.test(raw)) continue;
+    const isLocked =
+      el.getAttribute("aria-disabled") === "true" ||
+      Boolean(el.querySelector("svg[class*='lock' i], [data-icon*='lock' i], [aria-label*='lock' i]"));
+    const lines = raw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !/^new$|^beta$/i.test(s));
+    const primary = lines[0] || raw;
+    const label = lines.length >= 2 ? `${lines[0]} (${lines[1]})` : primary;
+    const id = lines.length >= 2 && lines[1].length <= 24 ? lines[1] : primary;
+    if (seen.has(id.toLowerCase()) || isLocked) continue;
+    seen.add(id.toLowerCase());
+    out.push({ id, label, el });
+  }
+  return out;
+}
+
+async function inspectWebModels(config) {
+  const trigger = findModelTrigger(config);
+  if (!trigger) return { models: [] };
+  const activeText = (trigger.innerText || "").trim().replace(/\s+/g, " ");
+  trigger.click();
+  await delay(220);
+  const items = readVisibleMenuItems();
+  // Close menu cleanly with Escape
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+  await delay(60);
+  return {
+    activeModel: activeText || undefined,
+    models: items.map(({ id, label }) => ({ id, label, free: true })),
+  };
+}
+
+async function trySwitchWebModel(config, targetModel) {
+  const trigger = findModelTrigger(config);
+  if (!trigger) return false;
+  const curText = (trigger.innerText || "").trim().toLowerCase();
+  const targetLower = targetModel.trim().toLowerCase();
+  if (curText.includes(targetLower)) return true;
+
+  trigger.click();
+  await delay(240);
+  const items = readVisibleMenuItems();
+  const match = items.find(
+    (it) =>
+      it.id.toLowerCase() === targetLower ||
+      it.label.toLowerCase().includes(targetLower) ||
+      targetLower.includes(it.id.toLowerCase())
+  );
+  if (match) {
+    match.el.click();
+    await delay(180);
+    return true;
+  }
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+  await delay(60);
+  return false;
 }
 
 function setComposerText(element, text) {
