@@ -415,6 +415,7 @@ export class ChatEngine {
     prompt: string;
     modelOverride?: string;
     effortOverride?: string;
+    attachmentPaths?: string[];
   }): Promise<{
     content: string;
     model: string | null;
@@ -447,6 +448,10 @@ export class ChatEngine {
     let accContent = "";
     let errorText: string | null = null;
     const logFile = path.join(this.runsDir, `${runKey}.log`);
+    const convUploadDir =
+      options.attachmentPaths && options.attachmentPaths.length > 0
+        ? path.join(this.uploadsRoot, conv.id)
+        : undefined;
 
     try {
       await adapter.run({
@@ -455,6 +460,7 @@ export class ChatEngine {
         capability: "chat_only",
         model: effectiveModel,
         effort: effectiveEffort,
+        uploadDir: convUploadDir && fs.existsSync(convUploadDir) ? convUploadDir : undefined,
         logFile,
         signal: controller.signal,
         onEvent: (ev) => {
@@ -529,13 +535,14 @@ export class ChatEngine {
       throw new Error("当前没有已启动的在线 AI，请先点击右上角「⚡ 电源」启动豆包或 WorkBuddy");
     }
 
-    const attachmentPaths: string[] = [];
-    for (const artId of input.attachmentIds ?? []) {
-      const art = this.db.getArtifact(artId);
-      if (art && art.conversationId === conv.id) {
-        attachmentPaths.push(art.path);
-      }
+    const attached =
+      input.attachmentIds && input.attachmentIds.length > 0
+        ? this.db.attachArtifactsToMessage(input.attachmentIds, conv.id, userMessage.id)
+        : [];
+    for (const art of attached) {
+      this.events.publish({ type: "artifact.created", artifact: art });
     }
+    const attachmentPaths = attached.map((a) => a.path);
 
     const recordedTurnFiles = new Set<string>();
     const promises = targets.map((agentId) => {

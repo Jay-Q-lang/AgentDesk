@@ -215,10 +215,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ config, topic }),
     }),
-  interjectModerator: (convId: string, text: string, mode: "gentle" | "force") =>
+  interjectModerator: (convId: string, text: string, mode: "gentle" | "force", attachmentIds?: string[]) =>
     req<{ ok: boolean; status: ModeratorStatus }>(
       `/api/conversations/${encodeURIComponent(convId)}/moderator/interject`,
-      { method: "POST", body: JSON.stringify({ text, mode }) }
+      { method: "POST", body: JSON.stringify({ text, mode, attachmentIds }) }
     ),
   stopModerator: (convId: string) =>
     req<{ ok: boolean; status: ModeratorStatus }>(`/api/conversations/${encodeURIComponent(convId)}/moderator/stop`, {
@@ -238,6 +238,7 @@ export const api = {
       goal: string;
       requireApproval?: boolean;
       participants?: AgentId[];
+      attachmentIds?: string[];
       sourceChannel?: "web" | "mobile";
     }
   ) =>

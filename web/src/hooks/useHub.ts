@@ -188,7 +188,12 @@ export function useHub() {
       } else if (parsed.type === "artifact.created") {
         if (parsed.artifact.conversationId !== activeIdRef.current) return;
         setArtifacts((prev) => {
-          if (prev.some((a) => a.id === parsed.artifact.id)) return prev;
+          const idx = prev.findIndex((a) => a.id === parsed.artifact.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = parsed.artifact;
+            return copy;
+          }
           return [parsed.artifact, ...prev];
         });
       } else if (parsed.type === "memory.changed") {

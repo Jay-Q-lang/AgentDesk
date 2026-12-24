@@ -441,7 +441,7 @@ export function Composer({
             </div>
           )}
 
-          {moderatorStatus.running && text.trim() && (
+          {moderatorStatus.running && (text.trim() || pendingUploads.length > 0) && (
             <button
               type="button"
               disabled={sending}

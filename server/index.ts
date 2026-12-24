@@ -592,8 +592,8 @@ export function createHubServer(options: HubServerOptions = {}) {
       const modInterjectMatch = /^\/api\/conversations\/([^/]+)\/moderator\/interject$/.exec(pathname);
       if (modInterjectMatch && method === "POST") {
         const id = decodeURIComponent(modInterjectMatch[1]);
-        const body = await readJson<{ text?: string; mode?: "gentle" | "force" }>(req);
-        moderator.interject(id, String(body.text ?? ""), body.mode === "force" ? "force" : "gentle");
+        const body = await readJson<{ text?: string; mode?: "gentle" | "force"; attachmentIds?: string[] }>(req);
+        moderator.interject(id, String(body.text ?? ""), body.mode === "force" ? "force" : "gentle", body.attachmentIds);
         sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
         return;
       }
@@ -625,6 +625,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           goal?: string;
           requireApproval?: boolean;
           participants?: AgentId[];
+          attachmentIds?: string[];
           sourceChannel?: "web" | "mobile";
         }>(req);
         const cfg = powerGate.getConfig();
@@ -653,6 +654,7 @@ export function createHubServer(options: HubServerOptions = {}) {
                 ? body.requireApproval
                 : cfg.orchestration.requireApprovalBeforeDispatch,
             participants: body.participants,
+            attachmentIds: body.attachmentIds,
             sourceChannel: body.sourceChannel,
           })
           .catch(() => {});

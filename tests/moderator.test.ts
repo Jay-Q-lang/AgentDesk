@@ -280,3 +280,84 @@ test("ModeratorEngine stays SILENT on silent_next, steers only on steer, and pos
     env.cleanup();
   }
 });
+
+test("ModeratorEngine.interject attaches uploaded images/files to user bubble and delivers them to Captain & speakers", async () => {
+  const seenPrompts: string[] = [];
+  let wbStartedResolve!: () => void;
+  const wbStarted = new Promise<void>((r) => {
+    wbStartedResolve = r;
+  });
+  let facCount = 0;
+
+  const env = setupModerator({
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ prompt, onEvent }) => {
+        seenPrompts.push(prompt);
+        facCount += 1;
+        if (facCount === 1) {
+          onEvent({
+            type: "done",
+            finalText: `\`\`\`moderator-json\n{"action":"steer","speakers":["workbuddy"],"focus":"先聊","message":"开始"}\n\`\`\``,
+          });
+        } else {
+          onEvent({
+            type: "done",
+            finalText: `\`\`\`moderator-json\n{"action":"conclude","speakers":[],"focus":"收口","message":"收到图片并总结"}\n\`\`\``,
+          });
+        }
+      },
+    },
+    workbuddy: {
+      id: "workbuddy",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ signal, onEvent }) => {
+        wbStartedResolve();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            onEvent({ type: "done", finalText: "done" });
+            resolve();
+          }, 5000);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      },
+    },
+  });
+
+  try {
+    const uploadArt = env.db.insertArtifact({
+      conversationId: "hall",
+      path: "D:\\work\\openclaw-hub\\data\\hub\\uploads\\hall\\demo.png",
+      name: "demo.png",
+      mime: "image/png",
+      size: 1234,
+      kind: "upload",
+    });
+
+    const loop = env.mod.start(
+      "hall",
+      { enabled: true, facilitator: "doubao", participants: ["workbuddy"], maxRounds: 5, allowWrite: false },
+      "先讨论"
+    );
+    await wbStarted;
+    // Interject with image-only (empty text) — must succeed and link artifact to user message!
+    env.mod.interject("hall", "", "force", [uploadArt.id]);
+    await loop;
+
+    const updatedArt = env.db.getArtifact(uploadArt.id);
+    assert.ok(updatedArt?.messageId);
+    const interjectMsg = env.db.getMessage(updatedArt!.messageId!);
+    assert.equal(interjectMsg?.isInterject, true);
+    assert.equal(seenPrompts.some((p) => p.includes("demo.png")), true);
+  } finally {
+    env.cleanup();
+  }
+});

@@ -158,6 +158,7 @@ export interface StartOrchestrationInput {
   goal: string;
   requireApproval?: boolean;
   participants?: AgentId[];
+  attachmentIds?: string[];
   sourceChannel?: "web" | "mobile";
 }
 
@@ -168,7 +169,7 @@ export class LeadOrchestrator {
   private readonly chatEngine: ChatEngine;
   private readonly moderator?: ModeratorEngine;
   private readonly stoppedIds = new Set<string>();
-  private readonly captainOverrides = new Map<string, { model?: string; effort?: string }>();
+  private readonly captainOverrides = new Map<string, { model?: string; effort?: string; attachmentPaths?: string[] }>();
 
   constructor(deps: LeadOrchestratorDeps) {
     this.db = deps.db;
@@ -204,7 +205,9 @@ export class LeadOrchestrator {
     if (!conv) throw new Error("会话不存在");
 
     const goal = input.goal.trim();
-    if (!goal) throw new Error("请输入需要主理人分工协作的需求");
+    const attachIds = Array.isArray(input.attachmentIds) ? input.attachmentIds.filter(Boolean) : [];
+    if (!goal && attachIds.length === 0) throw new Error("请输入需要主理人分工协作的需求");
+    const effectiveGoal = goal || "请查看我附带的图片/资料并给出讨论或处理方案";
 
     this.powerGate.assertCallable(input.facilitatorId);
     const online = this.powerGate.onlineAgentIds();
@@ -217,13 +220,20 @@ export class LeadOrchestrator {
     const userMsg = this.db.insertMessage({
       conversationId,
       role: "user",
-      content: goal,
+      content: goal || "（发送了图片/资料附件）",
       sourceChannel: input.sourceChannel ?? "web",
     });
     this.events.publish({ type: "message.upsert", message: userMsg });
 
+    const attached =
+      attachIds.length > 0 ? this.db.attachArtifactsToMessage(attachIds, conversationId, userMsg.id) : [];
+    for (const art of attached) {
+      this.events.publish({ type: "artifact.created", artifact: art });
+    }
+    const attachmentPaths = attached.map((a) => a.path);
+
     if (!conv.isHall && (conv.title === "新话题" || !conv.title.trim())) {
-      const renamed = this.db.updateConversation(conv.id, { title: goal.slice(0, 22) });
+      const renamed = this.db.updateConversation(conv.id, { title: effectiveGoal.slice(0, 22) });
       if (renamed) this.events.publish({ type: "conversation.upsert", conversation: renamed });
     }
 
@@ -237,11 +247,11 @@ export class LeadOrchestrator {
       intent: "work",
       facilitatorId: input.facilitatorId,
       facilitatorModel: facilitatorModel ?? this.powerGate.getAgent(input.facilitatorId).model ?? null,
-      goal,
+      goal: effectiveGoal,
       requireApproval: Boolean(input.requireApproval),
       subtasks: [],
     });
-    this.captainOverrides.set(run.id, { model: facilitatorModel, effort: facilitatorEffort });
+    this.captainOverrides.set(run.id, { model: facilitatorModel, effort: facilitatorEffort, attachmentPaths });
     this.emit(run);
 
     // Phase 1: Smart Captain judges intent ("work" vs "discuss") automatically!
@@ -254,11 +264,12 @@ export class LeadOrchestrator {
 
     const planPrompt = this.chatEngine.buildContextPrompt(conv, input.facilitatorId, "chat_only", {
       excludeMessageId: userMsg.id,
+      attachmentPaths: attachmentPaths.length > 0 ? attachmentPaths : undefined,
       extraInstruction: [
         `你是本群的「智能主理人（Captain）」。你的职责是先判断用户意图，再用 1~2 句简短自然的话开场/定调（千万别自己写长文把辩论或任务直接做了！）。`,
         `当前在线成员（注意：你可以同时担任主理人，也把同名成员列入分工或辩手名单）：`,
         rosterDesc,
-        `用户输入：${goal}`,
+        `用户输入：${effectiveGoal}`,
         `智能意图判断规则：`,
         `A. 如果用户在探讨方案、辩论、头脑风暴、对比利弊、聊观点，不需要写代码改文件 → 必须判定 intent="discuss"（自动进入纯 Chat 多轮来回交锋）。把参与发言的成员 ID 放进 speakers，如果用户指定了立场（如正方/反方），填进 stances！`,
         `B. 如果用户明确要求写代码、改文件、生成脚本/文档、代码审计等干活任务 → 判定 intent="work"（拆解互不重叠的并发子任务，在 ownedPaths 划清文件边界）。`,
@@ -276,6 +287,7 @@ export class LeadOrchestrator {
       capabilityOverride: "chat_only",
       modelOverride: facilitatorModel,
       effortOverride: facilitatorEffort,
+      attachmentPaths: attachmentPaths.length > 0 ? attachmentPaths : undefined,
       moderatorMeta: { round: 1, part: "open" },
       displayTransform: (raw) => {
         rawPlan = raw;
@@ -297,7 +309,7 @@ export class LeadOrchestrator {
     const parsed = parsePlanJson(rawPlan || planMsg.content);
 
     // Smart auto-route to pure-Chat multi-round autonomous discussion!
-    if ((parsed?.intent === "discuss" || (!parsed && looksLikeDiscussion(goal))) && this.moderator) {
+    if ((parsed?.intent === "discuss" || (!parsed && looksLikeDiscussion(effectiveGoal))) && this.moderator) {
       const discussSummary = parsed?.reason || "主理人判定为探讨/辩论议题，已自动切入纯 Chat 多轮交锋（聊透自动收口，随时可插话）";
       run = this.db.updateOrchestration(run.id, {
         intent: "discuss",
@@ -324,10 +336,11 @@ export class LeadOrchestrator {
         participants: discussParticipants,
         maxRounds: 12, // Silent internal safety ceiling — never exposed to user UI
         allowWrite: false,
-        goal: parsed?.focus ? `${goal}（聚焦：${parsed.focus}）` : goal,
+        goal: parsed?.focus ? `${effectiveGoal}（聚焦：${parsed.focus}）` : effectiveGoal,
         stances: parsed?.stances,
         initialSpeakers: discussParticipants,
         initialFocus: parsed?.focus,
+        attachmentPaths: attachmentPaths.length > 0 ? attachmentPaths : undefined,
       });
       return run;
     }
@@ -456,7 +469,10 @@ export class LeadOrchestrator {
           .filter(Boolean)
           .join("\n");
 
+        const capMeta = this.captainOverrides.get(orchId);
+        const orchAttach = capMeta?.attachmentPaths?.length ? capMeta.attachmentPaths : undefined;
         const prompt = this.chatEngine.buildContextPrompt(conv, st.agentId, st.capability, {
+          attachmentPaths: orchAttach,
           extraInstruction: boundaryNote,
         });
 
@@ -466,6 +482,7 @@ export class LeadOrchestrator {
             agentId: st.agentId,
             prompt,
             capabilityOverride: st.capability,
+            attachmentPaths: orchAttach,
             recordedTurnFiles,
           });
 

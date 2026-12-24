@@ -110,7 +110,38 @@ export function MessageBubble({
               <div className="line-clamp-2">{quotedMessage.content}</div>
             </div>
           )}
-          <div className="whitespace-pre-wrap break-words">{message.content}</div>
+          {artifacts.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {artifacts.map((art) =>
+                art.mime.startsWith("image/") ? (
+                  <button
+                    key={art.id}
+                    type="button"
+                    onClick={() => onPreviewArtifact(art)}
+                    className="overflow-hidden rounded-xl border border-white/25 bg-black/15 transition-opacity hover:opacity-90"
+                    title={`点击查看大图：${art.name}`}
+                  >
+                    <img
+                      src={`/api/artifacts/${encodeURIComponent(art.id)}/content`}
+                      alt={art.name}
+                      className="max-h-44 max-w-[220px] object-cover"
+                    />
+                  </button>
+                ) : (
+                  <button
+                    key={art.id}
+                    type="button"
+                    onClick={() => onPreviewArtifact(art)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/18 px-2.5 py-1 text-xs text-white hover:bg-white/25"
+                  >
+                    <ArtifactFileIcon name={art.name} size={13} />
+                    <span className="max-w-[160px] truncate">{art.name}</span>
+                  </button>
+                )
+              )}
+            </div>
+          )}
+          {message.content && <div className="whitespace-pre-wrap break-words">{message.content}</div>}
         </div>
         {isHall && (
           <div className="mt-1 flex items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100">

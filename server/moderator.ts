@@ -63,6 +63,7 @@ interface ModeratorSession {
   phase: "speaking" | "checking" | "concluding";
   generation: number;
   pendingInterjectText: string | null;
+  attachmentPaths: string[];
   forceRedirected: boolean;
   concludeRequested: boolean;
   stopped: boolean;
@@ -131,22 +132,36 @@ export class ModeratorEngine {
     this.emitStatus(s);
   }
 
-  interject(conversationId: string, text: string, mode: "gentle" | "force"): void {
+  interject(conversationId: string, text: string, mode: "gentle" | "force", attachmentIds?: string[]): void {
     const s = this.sessions.get(conversationId);
     const cleaned = text.trim();
-    if (!cleaned) throw new Error("插话内容不能为空");
+    const ids = Array.isArray(attachmentIds) ? attachmentIds.filter(Boolean) : [];
+    if (!cleaned && ids.length === 0) throw new Error("插话内容不能为空");
 
     const userMsg = this.db.insertMessage({
       conversationId,
       role: "user",
-      content: cleaned,
+      content: cleaned || "（发送了图片/资料附件）",
       isInterject: true,
       sourceChannel: "web",
     });
     this.events.publish({ type: "message.upsert", message: userMsg });
 
+    const attached = ids.length > 0 ? this.db.attachArtifactsToMessage(ids, conversationId, userMsg.id) : [];
+    for (const art of attached) {
+      this.events.publish({ type: "artifact.created", artifact: art });
+    }
+
     if (!s || !s.running) return;
-    s.pendingInterjectText = cleaned;
+    const newPaths = attached.map((a) => a.path);
+    for (const p of newPaths) {
+      if (!s.attachmentPaths.includes(p)) s.attachmentPaths.push(p);
+    }
+    const attachNote =
+      attached.length > 0
+        ? `\n（用户随插话附带了 ${attached.length} 份图片/资料，请务必读取查看：${attached.map((a) => a.path).join("、")}）`
+        : "";
+    s.pendingInterjectText = `${cleaned || "请查看我刚发的图片/资料"}${attachNote}`;
     if (mode === "force") {
       s.forceRedirected = true;
       s.generation += 1;
@@ -206,6 +221,7 @@ export class ModeratorEngine {
       phase: "speaking",
       generation: 1,
       pendingInterjectText: null,
+      attachmentPaths: [...(config.attachmentPaths ?? [])],
       forceRedirected: false,
       concludeRequested: false,
       stopped: false,
@@ -249,6 +265,7 @@ export class ModeratorEngine {
           const myStance = normalized.stances?.[speakerId];
           const stanceLine = myStance ? `【你的固定立场/角色】${myStance}（请牢记并坚决站在你的立场发言，不要替对方说话）。` : "";
           const speakerPrompt = this.chatEngine.buildContextPrompt(speakerConv, speakerId, capability, {
+            attachmentPaths: session.attachmentPaths.length > 0 ? session.attachmentPaths : undefined,
             extraInstruction: [
               `当前是群聊自由交锋第 ${round} 轮。${focusLine}`,
               stanceLine,
@@ -265,6 +282,7 @@ export class ModeratorEngine {
               agentId: speakerId,
               prompt: speakerPrompt,
               capabilityOverride: capability,
+              attachmentPaths: session.attachmentPaths.length > 0 ? session.attachmentPaths : undefined,
               moderatorMeta: { round, part: "speak", focus },
             });
           } catch (err) {
@@ -390,6 +408,7 @@ export class ModeratorEngine {
           .join("\n");
 
         const facPrompt = this.chatEngine.buildContextPrompt(latestConv, normalized.facilitator, "chat_only", {
+          attachmentPaths: session.attachmentPaths.length > 0 ? session.attachmentPaths : undefined,
           extraInstruction: facilitatorInstruction,
         });
 
@@ -401,6 +420,7 @@ export class ModeratorEngine {
             prompt: facPrompt,
             modelOverride: normalized.facilitatorModel,
             effortOverride: normalized.facilitatorEffort,
+            attachmentPaths: session.attachmentPaths.length > 0 ? session.attachmentPaths : undefined,
           });
         } catch (err) {
           const notice = this.db.insertMessage({

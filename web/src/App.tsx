@@ -208,8 +208,11 @@ export function App() {
         facilitatorEffort: captainEffort || undefined,
         goal,
         requireApproval: hub.settings?.orchestration.requireApprovalBeforeDispatch,
+        attachmentIds: pendingUploads.map((u) => u.id),
         sourceChannel: isMobile ? "mobile" : "web",
       });
+      setPendingUploads([]);
+      setQuoteMessage(null);
       hub.showToast("已交给主理人智能研判并调度");
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "启动主理人失败");
@@ -218,7 +221,13 @@ export function App() {
 
   const handleInterject = async (text: string, mode: "gentle" | "force") => {
     try {
-      await api.interjectModerator(hub.activeId, text, mode);
+      await api.interjectModerator(
+        hub.activeId,
+        text,
+        mode,
+        pendingUploads.map((u) => u.id)
+      );
+      setPendingUploads([]);
       hub.showToast(mode === "force" ? "已打断当前发言并按新方向继续" : "已插话，当前 AI 说完立即切入");
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "插话失败");

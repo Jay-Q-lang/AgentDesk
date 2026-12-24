@@ -61,6 +61,7 @@ export interface ModeratorConfig {
   stances?: Partial<Record<AgentId, string>>;
   initialSpeakers?: AgentId[];
   initialFocus?: string;
+  attachmentPaths?: string[];
 }
 
 export interface Conversation {

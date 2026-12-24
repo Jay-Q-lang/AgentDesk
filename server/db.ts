@@ -511,6 +511,19 @@ export class HubDb {
     return rows.map((r) => this.mapArtifact(r));
   }
 
+  attachArtifactsToMessage(artifactIds: string[], conversationId: string, messageId: string): Artifact[] {
+    const out: Artifact[] = [];
+    const stmt = this.db.prepare("UPDATE artifacts SET message_id = ? WHERE id = ? AND conversation_id = ?");
+    for (const id of artifactIds) {
+      stmt.run(messageId, id, conversationId);
+      const art = this.getArtifact(id);
+      if (art && art.conversationId === conversationId) {
+        out.push(art);
+      }
+    }
+    return out;
+  }
+
   private mapMemory(row: Record<string, unknown>): Memory {
     return {
       id: String(row.id),
