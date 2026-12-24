@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="gm-bg" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EEF4FF"/>
+      <stop offset="100%" stop-color="#F5EEFF"/>
+    </linearGradient>
+    <linearGradient id="gm-star" x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="52%" stop-color="#8E6CEF"/>
+      <stop offset="100%" stop-color="#D96570"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="url(#gm-bg)"/>
+  <path d="M32 10C34.4 23.4 40.6 29.6 54 32C40.6 34.4 34.4 40.6 32 54C29.6 40.6 23.4 34.4 10 32C23.4 29.6 29.6 23.4 32 10Z" fill="url(#gm-star)"/>
+</svg>

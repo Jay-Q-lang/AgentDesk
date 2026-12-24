@@ -32,7 +32,7 @@ import type {
   ModelListResult,
 } from "../../../server/types";
 import { api, copyText, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
-import { AgentBrandIcon } from "./PowerPopover";
+import { AgentBrandIcon, CaptainAvatar } from "./PowerPopover";
 
 type SettingsSection = "agents" | "orchestration" | "mobile" | "memory" | "workspace" | "appearance";
 
@@ -541,10 +541,13 @@ export function SettingsModal({
               <div className="space-y-4">
                 <div className="rounded-2xl border p-4 space-y-3.5" style={{ borderColor: "var(--hub-border)" }}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="font-semibold">主理人席位（Captain）· 智能意图路由</div>
-                      <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        主理人自动判断「干活分工」还是「多轮讨论」并自主收口，且与群聊成员席位完全独立（同名 AI 可同时担任主理人与普通成员）
+                    <div className="flex items-center gap-2.5">
+                      <CaptainAvatar size={32} backingAgentId={captainAgent?.id} />
+                      <div>
+                        <div className="font-semibold">主理人席位（Captain）· 智能意图路由</div>
+                        <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                          主理人自动判断「干活分工」还是「多轮讨论」并自主收口，且与群聊成员席位完全独立（同名 AI 可同时担任主理人与普通成员）
+                        </div>
                       </div>
                     </div>
                     <div className="inline-flex gap-1.5">

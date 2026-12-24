@@ -276,6 +276,7 @@ export class LeadOrchestrator {
       capabilityOverride: "chat_only",
       modelOverride: facilitatorModel,
       effortOverride: facilitatorEffort,
+      moderatorMeta: { round: 1, part: "open" },
       displayTransform: (raw) => {
         rawPlan = raw;
         return raw.replace(PLAN_JSON_RE, "").trim() || "主理人已完成意图研判。";

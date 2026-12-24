@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Crown,
   FolderCode,
   Lock,
   Mic,
@@ -15,7 +14,7 @@ import {
   Square,
 } from "lucide-react";
 import type { AgentConfig, Artifact, OrchestrationRun, OrchestrationSubtask } from "../../../../server/types";
-import { AgentBrandIcon } from "../PowerPopover";
+import { AgentBrandIcon, CaptainAvatar } from "../PowerPopover";
 import { ArtifactFileIcon } from "./MessageBubble";
 
 const STEPS = [
@@ -75,10 +74,10 @@ export function OrchestrationCard({
       >
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+            className="inline-flex items-center gap-1.5 rounded-full py-0.5 pr-2.5 pl-1 text-[11px] font-medium"
             style={{ background: "rgba(245, 158, 11, 0.14)", color: "#B45309" }}
           >
-            <Crown size={11} />
+            <CaptainAvatar size={18} />
             主理人：{agentName(run.facilitatorId)}
             {run.facilitatorModel ? ` · ${run.facilitatorModel}` : ""}
           </span>
@@ -146,10 +145,10 @@ export function OrchestrationCard({
             主理人分工并发 · 第 {run.round} 轮
           </span>
           <span
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+            className="inline-flex items-center gap-1.5 rounded-full py-0.5 pr-2.5 pl-1 text-[11px] font-medium"
             style={{ background: "rgba(245, 158, 11, 0.14)", color: "#B45309" }}
           >
-            <Crown size={11} />
+            <CaptainAvatar size={18} />
             主理人：{agentName(run.facilitatorId)}
             {run.facilitatorModel ? ` · ${run.facilitatorModel}` : ""}
           </span>

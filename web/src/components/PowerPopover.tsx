@@ -10,26 +10,47 @@ import type {
 } from "../../../server/types";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 
+const AGENT_ICON_SRC: Record<AgentId, { src: string; alt: string }> = {
+  doubao: { src: "/brands/doubao.png", alt: "豆包" },
+  workbuddy: { src: "/brands/workbuddy.png", alt: "WorkBuddy" },
+  claude: { src: "/brands/claude.svg", alt: "Claude" },
+  chatgpt: { src: "/brands/chatgpt.svg", alt: "ChatGPT" },
+  gemini: { src: "/brands/gemini.svg", alt: "Gemini" },
+};
+
 export function AgentBrandIcon({ id, size = 24 }: { id: AgentId; size?: number }) {
-  if (id === "doubao") {
-    return <img src="/brands/doubao.svg" alt="豆包" width={size} height={size} className="shrink-0 rounded-full" />;
-  }
-  if (id === "workbuddy") {
-    return <img src="/brands/workbuddy.svg" alt="WorkBuddy" width={size} height={size} className="shrink-0 rounded-full" />;
-  }
-  const initial = id === "claude" ? "C" : id === "chatgpt" ? "G" : "✦";
+  const meta = AGENT_ICON_SRC[id];
   return (
-    <span
-      className="inline-flex shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
-      style={{
-        width: size,
-        height: size,
-        background: "var(--hub-surface-soft)",
-        color: "var(--hub-text-muted)",
-        border: "1px solid var(--hub-border)",
-      }}
-    >
-      {initial}
+    <img
+      src={meta.src}
+      alt={meta.alt}
+      width={size}
+      height={size}
+      className="shrink-0 rounded-full object-cover ring-1 ring-black/8"
+      style={{ width: size, height: size }}
+    />
+  );
+}
+
+export function CaptainAvatar({ size = 24, backingAgentId }: { size?: number; backingAgentId?: AgentId }) {
+  const badgeSize = Math.max(10, Math.round(size * 0.42));
+  return (
+    <span className="relative inline-flex shrink-0" style={{ width: size, height: size }}>
+      <img
+        src="/brands/captain.jpg"
+        alt="主理人"
+        width={size}
+        height={size}
+        className="h-full w-full rounded-full object-cover ring-2 ring-amber-400/75 shadow-xs"
+      />
+      {backingAgentId && size >= 24 && (
+        <span
+          className="absolute -right-0.5 -bottom-0.5 rounded-full bg-[var(--hub-surface)] p-[1px] shadow-xs"
+          style={{ width: badgeSize + 2, height: badgeSize + 2 }}
+        >
+          <AgentBrandIcon id={backingAgentId} size={badgeSize} />
+        </span>
+      )}
     </span>
   );
 }

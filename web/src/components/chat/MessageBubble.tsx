@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import type { AgentConfig, Artifact, Message } from "../../../../server/types";
 import { copyText } from "../../api/client";
-import { AgentBrandIcon } from "../PowerPopover";
+import { AgentBrandIcon, CaptainAvatar } from "../PowerPopover";
 import { MarkdownView } from "./MarkdownView";
 
 function formatBytes(n: number): string {
@@ -132,6 +132,10 @@ export function MessageBubble({
   // Left-aligned AI bubble (avatar OUTSIDE the bubble!)
   const isRunning = message.status === "running" || message.status === "queued";
   const isConclude = message.moderatorMeta?.part === "conclude";
+  const isCaptainTurn =
+    message.moderatorMeta?.part === "open" ||
+    message.moderatorMeta?.part === "facilitate" ||
+    message.moderatorMeta?.part === "conclude";
   const dur = formatDuration(message.durationMs);
   const name = agentName(message.agentId);
 
@@ -145,14 +149,18 @@ export function MessageBubble({
   return (
     <div className="group flex w-full items-start gap-2.5 md:gap-3">
       <div className="mt-0.5 shrink-0">
-        {message.agentId ? <AgentBrandIcon id={message.agentId} size={32} /> : null}
+        {isCaptainTurn ? (
+          <CaptainAvatar size={34} backingAgentId={message.agentId ?? undefined} />
+        ) : message.agentId ? (
+          <AgentBrandIcon id={message.agentId} size={32} />
+        ) : null}
       </div>
 
       <div className="min-w-0 max-w-[86%] flex-1 md:max-w-[78%]">
         {/* Header row above bubble */}
         <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="text-[13px] font-semibold" style={{ color: "var(--hub-text)" }}>
-            {name}
+            {isCaptainTurn ? `主理人 · ${name}` : name}
           </span>
           {message.capability && (
             <span

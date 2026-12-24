@@ -2,7 +2,6 @@ import { useState } from "react";
 import {
   Check,
   ChevronDown,
-  Crown,
   FolderOpen,
   GitBranch,
   Menu,
@@ -20,7 +19,7 @@ import type {
   ModeratorStatus,
 } from "../../../server/types";
 import { ModelPickerPopover } from "./ModelPickerPopover";
-import { AgentBrandIcon } from "./PowerPopover";
+import { AgentBrandIcon, CaptainAvatar } from "./PowerPopover";
 
 export function TopBar({
   conversation,
@@ -201,14 +200,14 @@ export function TopBar({
                 type="button"
                 onClick={() => setCaptainPickerOpen((v) => !v)}
                 title="点击切换主理人 AI 与独立模型（与群聊成员模型互不冲突）"
-                className="inline-flex max-w-[210px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+                className="inline-flex max-w-[225px] items-center gap-1.5 rounded-full border py-0.5 pr-2.5 pl-1 text-xs font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
                 style={{
                   borderColor: captainPickerOpen ? "#D97706" : "var(--hub-border)",
                   background: captainPickerOpen ? "rgba(245, 158, 11, 0.12)" : "var(--hub-surface)",
                   color: "var(--hub-text)",
                 }}
               >
-                <Crown size={12} className="shrink-0" style={{ color: "#D97706" }} />
+                <CaptainAvatar size={20} />
                 <span className="hidden truncate sm:inline">
                   主理人：{captainAgent.name} · {captainModelLabel}
                 </span>
