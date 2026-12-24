@@ -36,6 +36,8 @@ interface PendingJob {
   resolve: () => void;
   signal: AbortSignal;
   onAbort: () => void;
+  firstByteTimer: ReturnType<typeof setTimeout> | null;
+  hardTimer: ReturnType<typeof setTimeout> | null;
 }
 
 function isBridgeAgent(v: unknown): v is AgentId {
@@ -56,6 +58,7 @@ export class BrowserBridgeHub {
   private lastSeenAt: string | null = null;
   private readonly pending = new Map<string, PendingJob>();
   private readonly pendingModels = new Map<string, (models: Array<{ id: string; label: string; free?: boolean }>, active?: string) => void>();
+  private readonly pendingInspect = new Map<string, (info: Record<string, unknown>) => void>();
   private readonly events: EventBus;
   private readonly getToken: () => string;
 
@@ -169,11 +172,24 @@ export class BrowserBridgeHub {
       return;
     }
 
+    if (type === "bridge:inspect-result" && typeof msg.id === "string") {
+      const resolver = this.pendingInspect.get(msg.id);
+      if (resolver) {
+        this.pendingInspect.delete(msg.id);
+        resolver((msg.info && typeof msg.info === "object" ? msg.info : {}) as Record<string, unknown>);
+      }
+      return;
+    }
+
     const jobId = typeof msg.id === "string" ? msg.id : "";
     const job = jobId ? this.pending.get(jobId) : undefined;
     if (!job) return;
 
     if (type === "bridge:chunk" && typeof msg.text === "string" && msg.text) {
+      if (job.firstByteTimer) {
+        clearTimeout(job.firstByteTimer);
+        job.firstByteTimer = null;
+      }
       job.onEvent({ type: "delta", text: msg.text });
     } else if (type === "bridge:complete") {
       this.finishJob(job);
@@ -190,6 +206,14 @@ export class BrowserBridgeHub {
 
   private finishJob(job: PendingJob): void {
     this.pending.delete(job.id);
+    if (job.firstByteTimer) {
+      clearTimeout(job.firstByteTimer);
+      job.firstByteTimer = null;
+    }
+    if (job.hardTimer) {
+      clearTimeout(job.hardTimer);
+      job.hardTimer = null;
+    }
     job.signal.removeEventListener("abort", job.onAbort);
   }
 
@@ -214,8 +238,9 @@ export class BrowserBridgeHub {
     return new Promise((resolve) => {
       const id = crypto.randomUUID();
       const onAbort = () => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
+        const cur = this.pending.get(id);
+        if (cur) {
+          this.finishJob(cur);
           this.socket?.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
           resolve();
         }
@@ -227,7 +252,30 @@ export class BrowserBridgeHub {
         resolve,
         signal: options.signal,
         onAbort,
+        firstByteTimer: null,
+        hardTimer: null,
       };
+      // Server-side watchdog so a sleeping/throttled background tab can never hang the UI forever
+      job.firstByteTimer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.finishJob(job);
+        this.socket?.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+        options.onEvent({
+          type: "error",
+          message: `${provider} 超过 65 秒无首字响应（常见原因：Edge 后台标签页休眠/未刷新扩展，或网页未自动发出消息）。请切到浏览器该标签页看一眼，或在 edge://extensions 点一下「重新加载」后重试。`,
+        });
+        resolve();
+      }, 65_000);
+      job.hardTimer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.finishJob(job);
+        this.socket?.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+        options.onEvent({
+          type: "error",
+          message: `${provider} 网页生成超过 240 秒未结束，已自动超时中止。`,
+        });
+        resolve();
+      }, 240_000);
       options.signal.addEventListener("abort", onAbort, { once: true });
       this.pending.set(id, job);
       options.onEvent({ type: "model", model: options.model && options.model !== "web-session" ? options.model : "网页免费会话" });
@@ -283,6 +331,22 @@ export class BrowserBridgeHub {
       note: live.models.length > 0 ? "已实时读取网页当前可用模型，选中后发消息自动切换" : "已载入常用网页模型预设，也可直接在网页标签内手动切换",
       fetchedAt: new Date().toISOString(),
     };
+  }
+
+  async inspectProvider(provider: AgentId): Promise<Record<string, unknown>> {
+    if (!this.socket?.isOpen) return { connected: false };
+    return new Promise((resolve) => {
+      const reqId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        this.pendingInspect.delete(reqId);
+        resolve({ error: "inspect_timeout" });
+      }, 5000);
+      this.pendingInspect.set(reqId, (info) => {
+        clearTimeout(timer);
+        resolve(info);
+      });
+      this.socket?.sendText(JSON.stringify({ type: "bridge:inspect", id: reqId, provider }));
+    });
   }
 
   createAdapter(id: AgentId): CliAdapter {

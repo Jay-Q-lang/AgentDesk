@@ -283,6 +283,17 @@ export function createHubServer(options: HubServerOptions = {}) {
         });
         return;
       }
+      const bridgeInspectMatch = pathname.match(/^\/api\/bridge\/inspect\/([a-z]+)$/);
+      if (bridgeInspectMatch && method === "GET") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "仅允许本机回环诊断" });
+          return;
+        }
+        const provider = bridgeInspectMatch[1] as AgentId;
+        const info = await browserBridge.inspectProvider(provider);
+        sendJson(res, 200, { provider, info });
+        return;
+      }
 
       // Settings
       if (pathname === "/api/settings" && method === "GET") {

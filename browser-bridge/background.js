@@ -1,5 +1,5 @@
 // Adapted from RenZekta/AI-Bridge (AGPL-3.0) for local AI 协作室 Hub integration.
-// Non-focus-stealing background WebSocket bridge with real-time tab reporting and cancellation.
+// Non-focus-stealing background WebSocket bridge with auto-injection, diagnostics, and cancellation.
 
 const PROVIDERS = {
   chatgpt: { label: "ChatGPT", home: "https://chatgpt.com/", matches: ["https://chatgpt.com/*"] },
@@ -60,7 +60,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "bridge:reconnect") {
     connect(true);
     sendResponse({ ok: true });
-    return;
+    return true;
   }
   if (message?.type === "bridge:toggle-pause") {
     chrome.storage.local.get(DEFAULT_SETTINGS).then(async (settings) => {
@@ -210,6 +210,18 @@ function pauseBridge() {
   updateBadge();
 }
 
+async function sendMessageWithAutoInject(tabId, payload) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, payload);
+  } catch {
+    if (chrome.scripting?.executeScript) {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      return await chrome.tabs.sendMessage(tabId, payload);
+    }
+    throw new Error("content_script_unavailable");
+  }
+}
+
 async function handleServerMessage(message) {
   if (message?.type === "bridge:cancel" && typeof message.id === "string") {
     const tabId = leases.get(message.id);
@@ -219,14 +231,38 @@ async function handleServerMessage(message) {
     }
     return;
   }
-  if (message?.type === "bridge:list-models" && typeof message.id === "string") {
+  if (message?.type === "bridge:inspect" && typeof message.id === "string") {
     const tab = await findTargetTab(message.provider);
     if (!tab?.id) {
+      sendToServer({ type: "bridge:inspect-result", id: message.id, provider: message.provider, info: { error: "tab_not_found" } });
+      return;
+    }
+    try {
+      const info = await sendMessageWithAutoInject(tab.id, { type: "bridge:inspect" });
+      sendToServer({
+        type: "bridge:inspect-result",
+        id: message.id,
+        provider: message.provider,
+        info: { ...info, tabActive: tab.active, tabDiscarded: tab.discarded, tabStatus: tab.status },
+      });
+    } catch (error) {
+      sendToServer({
+        type: "bridge:inspect-result",
+        id: message.id,
+        provider: message.provider,
+        info: { error: String(error?.message || error), tabDiscarded: tab.discarded, tabUrl: tab.url },
+      });
+    }
+    return;
+  }
+  if (message?.type === "bridge:list-models" && typeof message.id === "string") {
+    const tab = await findTargetTab(message.provider);
+    if (!tab?.id || tab.discarded) {
       sendToServer({ type: "bridge:models", id: message.id, provider: message.provider, models: [] });
       return;
     }
     try {
-      const res = await chrome.tabs.sendMessage(tab.id, { type: "bridge:list-models" });
+      const res = await sendMessageWithAutoInject(tab.id, { type: "bridge:list-models" });
       sendToServer({
         type: "bridge:models",
         id: message.id,
@@ -251,10 +287,18 @@ async function handleServerMessage(message) {
     );
     return;
   }
+  if (tab.discarded) {
+    const label = PROVIDERS[message.provider]?.label ?? message.provider ?? "AI";
+    sendToServer({
+      type: "bridge:error",
+      id: message.id,
+      message: `${label} 标签页已被 Edge 自动休眠卸载，请切到该标签页唤醒（并建议在 Edge 设置里将该站点加入「永不休眠」白名单）后重试。`,
+    });
+    return;
+  }
   leases.set(message.id, tab.id);
   try {
-    // Runs quietly in the background tab without stealing user's active window focus!
-    await chrome.tabs.sendMessage(tab.id, {
+    await sendMessageWithAutoInject(tab.id, {
       type: "bridge:run",
       id: message.id,
       prompt: message.prompt,
@@ -294,6 +338,7 @@ async function findTargetTab(requestedProvider, excludeTabIds = new Set()) {
       .filter((tab) => !excludeTabIds.has(tab.id))
       .sort(
         (left, right) =>
+          Number(!left.discarded) - Number(!right.discarded) ||
           Number(Boolean(right.active)) - Number(Boolean(left.active)) ||
           Number(Boolean(right.highlighted)) - Number(Boolean(left.highlighted))
       )[0] ?? null
