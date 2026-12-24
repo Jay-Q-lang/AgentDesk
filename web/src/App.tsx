@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type {
   AgentCapability,
   AgentId,
@@ -11,7 +11,7 @@ import type {
 } from "../../server/types";
 import { api, type LocalSkill } from "./api/client";
 import { AuthGate } from "./components/AuthGate";
-import { Composer, type ComposerMode } from "./components/chat/Composer";
+import { Composer, type ComposerMode, type UploadingFile } from "./components/chat/Composer";
 import { PowerPopover } from "./components/PowerPopover";
 import type { SettingsSection } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
@@ -48,7 +48,11 @@ export function App() {
 
   const [quoteMessage, setQuoteMessage] = useState<Message | null>(null);
   const [pendingUploads, setPendingUploads] = useState<Artifact[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState<UploadingFile[]>([]);
+  const [wakingProvider, setWakingProvider] = useState<AgentId | null>(null);
   const [activeSkill, setActiveSkill] = useState<LocalSkill | null>(null);
+  const activeConvRef = useRef(hub.activeId);
+  activeConvRef.current = hub.activeId;
 
   const [openTabs, setOpenTabs] = useState<Artifact[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("summary");
@@ -244,13 +248,55 @@ export function App() {
   };
 
   const handleUploadFile = async (file: File) => {
+    const targetConvId = activeConvRef.current;
+    const tempId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const isImage = file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg)$/i.test(file.name);
+    let previewUrl: string | undefined;
+    try {
+      if (isImage) previewUrl = URL.createObjectURL(file);
+    } catch {
+      /* ignore */
+    }
+    setUploadingFiles((prev) => [...prev, { tempId, name: file.name, previewUrl, isImage, size: file.size }]);
     try {
       const b64 = await readFileAsBase64(file);
-      const res = await api.uploadFile(hub.activeId, file.name, b64);
-      setPendingUploads((prev) => [...prev, res.artifact]);
+      const res = await api.uploadFile(targetConvId, file.name, b64);
+      if (activeConvRef.current === targetConvId) {
+        setPendingUploads((prev) => [...prev, res.artifact]);
+      }
       hub.showToast(`已添加附件：${file.name}`);
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "上传失败");
+    } finally {
+      setUploadingFiles((prev) => prev.filter((u) => u.tempId !== tempId));
+      if (previewUrl) {
+        try {
+          URL.revokeObjectURL(previewUrl);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
+
+  const handleWakeProvider = async (id: AgentId) => {
+    setWakingProvider(id);
+    try {
+      const res = await api.wakeBridgeProvider(id);
+      const name = hub.agents.find((a) => a.id === id)?.name ?? id;
+      if (res.ok) {
+        hub.showToast(
+          res.action === "opened"
+            ? `已在电脑 Edge 后台打开 ${name} 网页`
+            : `已唤醒并刷新 ${name} 网页标签`
+        );
+      } else {
+        hub.showToast(res.error || `唤醒 ${name} 失败`);
+      }
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "唤醒网页失败");
+    } finally {
+      setWakingProvider(null);
     }
   };
 
@@ -495,6 +541,8 @@ export function App() {
           onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
           onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
           onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
+          wakingProvider={wakingProvider}
+          onWakeProvider={(id) => void handleWakeProvider(id)}
           onOpenBridgeSettings={() => {
             setSettingsSection("bridge");
             setSettingsOpen(true);
@@ -606,6 +654,7 @@ export function App() {
               quoteMessage={quoteMessage}
               onClearQuote={() => setQuoteMessage(null)}
               pendingUploads={pendingUploads}
+              uploadingFiles={uploadingFiles}
               onUploadFile={(f) => void handleUploadFile(f)}
               onRemoveUpload={(id) => setPendingUploads((prev) => prev.filter((u) => u.id !== id))}
               onPreviewArtifact={handleOpenArtifact}

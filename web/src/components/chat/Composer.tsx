@@ -38,6 +38,14 @@ import { filterSlashItems, SlashMenu, type SlashItem } from "./SlashMenu";
 
 export type ComposerMode = "chat" | "captain";
 
+export interface UploadingFile {
+  tempId: string;
+  name: string;
+  previewUrl?: string;
+  isImage: boolean;
+  size: number;
+}
+
 export function Composer({
   agents,
   modelsByAgent,
@@ -52,6 +60,7 @@ export function Composer({
   quoteMessage,
   onClearQuote,
   pendingUploads,
+  uploadingFiles = [],
   onUploadFile,
   onRemoveUpload,
   onPreviewArtifact,
@@ -81,6 +90,7 @@ export function Composer({
   quoteMessage: Message | null;
   onClearQuote: () => void;
   pendingUploads: Artifact[];
+  uploadingFiles?: UploadingFile[];
   onUploadFile: (file: File) => void;
   onRemoveUpload: (id: string) => void;
   onPreviewArtifact: (art: Artifact) => void;
@@ -138,12 +148,12 @@ export function Composer({
     disabled: sending,
   });
 
-  // Spacious auto-growing textarea (3 lines default, up to 260px!)
+  // Compact auto-growing textarea (1 crisp line by default, grows smoothly up to 168px)
   useEffect(() => {
     const el = areaRef.current;
     if (!el || expandedEditor) return;
     el.style.height = "auto";
-    el.style.height = `${Math.max(76, Math.min(el.scrollHeight, 260))}px`;
+    el.style.height = `${Math.max(38, Math.min(el.scrollHeight, 168))}px`;
   }, [text, expandedEditor]);
 
   const slashMatch = useMemo(() => {
@@ -369,12 +379,14 @@ export function Composer({
   };
 
   const placeholder = voice.listening
-    ? "正在聆听中文口述（说「艾特豆包 / Gemini / Grok」可自动点名）..."
+    ? "正在听你说话…"
     : moderatorStatus.running
-      ? "直接输入或点 🎤 语音插话（发送=温和插话，点闪电=立即打断当前发言）..."
+      ? "随时输入插话…"
       : mode === "captain"
-        ? "直接说出需求或议题：主理人会自动分辨干活还是讨论，分工并发或组织辩论并自动收口..."
-        : "输入消息或点 🎤 语音口述（打 / 呼出技能，打 @ 点名在线 AI，Alt+V 开关麦）...";
+        ? "把目标交给主理人…"
+        : "说点什么…（/ 技能 · @ 点名）";
+
+  const hasAttachments = Boolean(activeSkill) || uploadingFiles.length > 0 || pendingUploads.length > 0;
 
   const composerCard = (
     <div
@@ -387,11 +399,62 @@ export function Composer({
         boxShadow: "var(--hub-shadow-card)",
       }}
     >
-      {/* Upper Layer: Spacious multi-line editor + top-right expand toggle */}
+      {/* Inline Attachment & Active Skill Strip INSIDE card top (instant 0ms visibility on mobile & desktop!) */}
+      {hasAttachments && (
+        <div
+          className="flex flex-wrap items-center gap-1.5 border-b px-3 py-2"
+          style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}
+        >
+          {activeSkill && (
+            <span
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+              style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
+            >
+              技能：/{activeSkill.name}
+              <button type="button" onClick={() => onSelectSkill(null)}>
+                <X size={11} />
+              </button>
+            </span>
+          )}
+          {uploadingFiles.map((item) => (
+            <span
+              key={item.tempId}
+              className="inline-flex max-w-[210px] items-center gap-1.5 rounded-xl border px-2 py-1 text-[11px]"
+              style={{
+                borderColor: "var(--hub-accent)",
+                background: "var(--hub-surface)",
+                color: "var(--hub-text-secondary)",
+              }}
+            >
+              {item.previewUrl ? (
+                <img src={item.previewUrl} alt={item.name} className="h-4 w-4 shrink-0 rounded object-cover opacity-75" />
+              ) : (
+                <Loader2 size={12} className="shrink-0 animate-spin" style={{ color: "var(--hub-accent)" }} />
+              )}
+              <span className="truncate font-medium">{item.name}</span>
+              <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px]" style={{ color: "var(--hub-accent)" }}>
+                {item.previewUrl && <Loader2 size={10} className="animate-spin" />}
+                上传中
+              </span>
+            </span>
+          ))}
+          {pendingUploads.map((up) => (
+            <AttachmentChip
+              key={up.id}
+              artifact={up}
+              variant="composer"
+              onPreview={onPreviewArtifact}
+              onRemove={onRemoveUpload}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Upper Layer: Compact auto-growing editor + top-right expand toggle */}
       <div className={`relative flex ${expandedEditor ? "min-h-0 flex-1" : ""}`}>
         <textarea
           ref={areaRef}
-          rows={expandedEditor ? 14 : 3}
+          rows={expandedEditor ? 14 : 1}
           value={text}
           onChange={(e) => {
             setText(e.target.value);
@@ -401,28 +464,28 @@ export function Composer({
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder={placeholder}
-          className={`w-full resize-none bg-transparent px-4 pt-3 pb-2 pr-24 text-[15px] leading-relaxed outline-none placeholder:text-[var(--hub-text-muted)] md:text-[14px] ${
-            expandedEditor ? "h-full" : "min-h-[76px]"
+          className={`w-full resize-none bg-transparent px-3.5 pt-2 pb-1.5 pr-11 text-[15px] leading-snug outline-none placeholder:text-[var(--hub-text-muted)] sm:pr-20 md:text-[14px] ${
+            expandedEditor ? "h-full" : "min-h-[38px]"
           }`}
         />
         <button
           type="button"
           onClick={() => setExpandedEditor((v) => !v)}
           title={expandedEditor ? "收起编辑器" : "放大长文编辑"}
-          className="absolute right-3 top-2.5 inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors hover:bg-[var(--hub-surface-hover)]"
+          className="absolute right-2 top-1.5 inline-flex items-center gap-1 rounded-lg border px-1.5 py-1 text-[11px] transition-colors hover:bg-[var(--hub-surface-hover)]"
           style={{ borderColor: "var(--hub-border-subtle)", color: "var(--hub-text-muted)", background: "var(--hub-surface-soft)" }}
         >
           {expandedEditor ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
-          <span className="hidden sm:inline">{expandedEditor ? "收起" : "放大编辑"}</span>
+          <span className="hidden sm:inline">{expandedEditor ? "收起" : "放大"}</span>
         </button>
       </div>
 
       {/* Lower Layer: Integrated Command Toolbar */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 border-t px-2.5 py-2"
+        className="flex flex-wrap items-center justify-between gap-1.5 border-t px-2 py-1.5"
         style={{ borderColor: "var(--hub-border-subtle)" }}
       >
-        {/* Left: Attach + Slash + Mention + 3-Segment Mode Switcher */}
+        {/* Left: Attach + Slash + Mention + Mode Switcher */}
         <div className="flex flex-wrap items-center gap-1">
           <input
             ref={fileRef}
@@ -430,8 +493,11 @@ export function Composer({
             multiple
             className="hidden"
             onChange={(e) => {
-              for (const f of Array.from(e.target.files ?? [])) onUploadFile(f);
-              e.target.value = "";
+              const files = Array.from(e.target.files ?? []);
+              for (const f of files) onUploadFile(f);
+              window.setTimeout(() => {
+                if (fileRef.current) fileRef.current.value = "";
+              }, 0);
             }}
           />
           <button
@@ -749,7 +815,7 @@ export function Composer({
   return (
     <>
       <div
-        className="shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6"
+        className="shrink-0 px-2.5 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-6"
         style={{ background: "var(--hub-bg)" }}
       >
         <div className="relative mx-auto w-full max-w-4xl">
@@ -943,31 +1009,6 @@ export function Composer({
               <span>
                 正在用 {agents.find((a) => a.id === polishEngine)?.name ?? polishEngine} 自动润色你的表达，润色完留在框里给你微调…
               </span>
-            </div>
-          )}
-
-          {(activeSkill || pendingUploads.length > 0) && (
-            <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-              {activeSkill && (
-                <span
-                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                  style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
-                >
-                  技能：/{activeSkill.name}
-                  <button type="button" onClick={() => onSelectSkill(null)}>
-                    <X size={11} />
-                  </button>
-                </span>
-              )}
-              {pendingUploads.map((up) => (
-                <AttachmentChip
-                  key={up.id}
-                  artifact={up}
-                  variant="composer"
-                  onPreview={onPreviewArtifact}
-                  onRemove={onRemoveUpload}
-                />
-              ))}
             </div>
           )}
 

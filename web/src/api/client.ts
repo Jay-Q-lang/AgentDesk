@@ -185,6 +185,11 @@ export const api = {
   }) => req<{ ok: boolean; agents?: AgentConfig[] }>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
 
   bridgeStatus: () => req<BridgeInfo>("/api/bridge/status"),
+  wakeBridgeProvider: (provider: AgentId) =>
+    req<{ ok: boolean; provider: AgentId; action?: string; error?: string; openProviders?: AgentId[] }>(
+      `/api/bridge/wake/${encodeURIComponent(provider)}`,
+      { method: "POST", body: "{}" }
+    ),
 
   networkInfo: () => req<NetworkInfo>("/api/network/info"),
   checkEgressIp: () => req<EgressIpInfo>("/api/network/egress-ip", { method: "POST" }),

@@ -59,6 +59,10 @@ export class BrowserBridgeHub {
   private readonly pending = new Map<string, PendingJob>();
   private readonly pendingModels = new Map<string, (models: Array<{ id: string; label: string; free?: boolean }>, active?: string) => void>();
   private readonly pendingInspect = new Map<string, (info: Record<string, unknown>) => void>();
+  private readonly pendingWake = new Map<
+    string,
+    (res: { ok: boolean; action?: string; error?: string; openProviders?: AgentId[] }) => void
+  >();
   private readonly events: EventBus;
   private readonly getToken: () => string;
 
@@ -143,6 +147,9 @@ export class BrowserBridgeHub {
       } else if (type === "bridge:hello") {
         this.emitStatus();
       }
+      if (type === "bridge:ping") {
+        this.socket?.sendText(JSON.stringify({ type: "bridge:pong", at: Date.now() }));
+      }
       return;
     }
 
@@ -177,6 +184,28 @@ export class BrowserBridgeHub {
       if (resolver) {
         this.pendingInspect.delete(msg.id);
         resolver((msg.info && typeof msg.info === "object" ? msg.info : {}) as Record<string, unknown>);
+      }
+      return;
+    }
+
+    if (type === "bridge:wake-result" && typeof msg.id === "string") {
+      if (Array.isArray(msg.openProviders)) {
+        const next = new Set<AgentId>();
+        for (const p of msg.openProviders) {
+          if (isBridgeAgent(p)) next.add(p);
+        }
+        this.openProviders = next;
+        this.emitStatus();
+      }
+      const resolver = this.pendingWake.get(msg.id);
+      if (resolver) {
+        this.pendingWake.delete(msg.id);
+        resolver({
+          ok: Boolean(msg.ok),
+          action: typeof msg.action === "string" ? msg.action : undefined,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+          openProviders: [...this.openProviders],
+        });
       }
       return;
     }
@@ -346,6 +375,42 @@ export class BrowserBridgeHub {
         resolve(info);
       });
       this.socket?.sendText(JSON.stringify({ type: "bridge:inspect", id: reqId, provider }));
+    });
+  }
+
+  async wakeProvider(
+    provider: AgentId
+  ): Promise<{ ok: boolean; provider: AgentId; action?: string; error?: string; openProviders: AgentId[] }> {
+    if (!this.socket?.isOpen) {
+      return {
+        ok: false,
+        provider,
+        error: "浏览器扩展桥未连接，请先在电脑 Edge 确认 Hub Bridge 扩展处于开启状态。",
+        openProviders: [...this.openProviders],
+      };
+    }
+    return new Promise((resolve) => {
+      const reqId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        this.pendingWake.delete(reqId);
+        resolve({
+          ok: false,
+          provider,
+          error: "唤醒超时（请在电脑 Edge 扩展页点一下「重新加载」更新至 1.1.3 后重试）",
+          openProviders: [...this.openProviders],
+        });
+      }, 18_000);
+      this.pendingWake.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve({
+          ok: res.ok,
+          provider,
+          action: res.action,
+          error: res.error,
+          openProviders: res.openProviders ?? [...this.openProviders],
+        });
+      });
+      this.socket?.sendText(JSON.stringify({ type: "bridge:wake", id: reqId, provider }));
     });
   }
 

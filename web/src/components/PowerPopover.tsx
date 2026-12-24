@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, Globe, Lock, ShieldAlert, X, Zap } from "lucide-react";
+import { ChevronDown, Globe, Lock, RefreshCw, ShieldAlert, X, Zap } from "lucide-react";
 import type {
   AgentCapability,
   AgentConfig,
@@ -74,6 +74,8 @@ export function PowerPopover({
   onChangeModel,
   onToggleFavorite,
   onLoadModels,
+  wakingProvider,
+  onWakeProvider,
   onOpenBridgeSettings,
 }: {
   open: boolean;
@@ -91,6 +93,8 @@ export function PowerPopover({
   onChangeModel: (id: AgentId, model: string, effort?: string) => void;
   onToggleFavorite: (id: AgentId, modelId: string) => void;
   onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
+  wakingProvider: AgentId | null;
+  onWakeProvider: (id: AgentId) => void;
   onOpenBridgeSettings: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -342,19 +346,34 @@ export function PowerPopover({
                     已锁定
                   </span>
                 ) : (
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={isOn}
-                    onClick={() => onTogglePower(agent.id, isOn ? "off" : "on")}
-                    className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors"
-                    style={{ background: isOn ? "var(--hub-emerald)" : "var(--hub-border)" }}
-                  >
-                    <span
-                      className="inline-block h-4.5 w-4.5 rounded-full bg-white shadow transition-transform"
-                      style={{ transform: isOn ? "translateX(22px)" : "translateX(3px)" }}
-                    />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {bridgeInfo?.connected && (
+                      <button
+                        type="button"
+                        disabled={wakingProvider === agent.id}
+                        onClick={() => onWakeProvider(agent.id)}
+                        title={tabOpen ? "刷新并保活电脑 Edge 里的该网页标签（手机也可远程触发）" : "在电脑 Edge 后台自动打开该网页标签"}
+                        className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-50"
+                        style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)", background: "var(--hub-surface)" }}
+                      >
+                        <RefreshCw size={10} className={wakingProvider === agent.id ? "animate-spin" : ""} />
+                        <span>{wakingProvider === agent.id ? "唤醒中" : tabOpen ? "唤醒" : "开网页"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isOn}
+                      onClick={() => onTogglePower(agent.id, isOn ? "off" : "on")}
+                      className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors"
+                      style={{ background: isOn ? "var(--hub-emerald)" : "var(--hub-border)" }}
+                    >
+                      <span
+                        className="inline-block h-4.5 w-4.5 rounded-full bg-white shadow transition-transform"
+                        style={{ transform: isOn ? "translateX(22px)" : "translateX(3px)" }}
+                      />
+                    </button>
+                  </div>
                 )}
               </div>
 

@@ -84,3 +84,67 @@ test("BrowserBridgeHub accepts loopback WebSocket with valid token, streams chun
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("BrowserBridgeHub replies bridge:pong to bridge:ping and supports POST /api/bridge/wake/:provider", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bridge-wake-"));
+  const workDir = path.join(dir, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+  const hub = createHubServer({ dataDir: path.join(dir, "data"), defaultWorkDir: workDir, port: 0 });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", resolve));
+  const addr = hub.server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    await fetch(`${baseUrl}/api/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ browserBridgeEnabled: true }),
+    });
+    const statusRes = (await (await fetch(`${baseUrl}/api/bridge/status`)).json()) as { bridgeToken: string };
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/bridge/ws?token=${encodeURIComponent(statusRes.bridgeToken)}`);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(), { once: true });
+      ws.addEventListener("error", () => reject(new Error("ws connect failed")), { once: true });
+    });
+
+    let gotPong = false;
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { type?: string; id?: string; provider?: string };
+      if (msg.type === "bridge:pong") {
+        gotPong = true;
+      }
+      if (msg.type === "bridge:wake" && msg.id && msg.provider) {
+        ws.send(
+          JSON.stringify({
+            type: "bridge:wake-result",
+            id: msg.id,
+            provider: msg.provider,
+            ok: true,
+            action: "reloaded",
+            openProviders: ["gemini"],
+          })
+        );
+      }
+    });
+
+    ws.send(JSON.stringify({ type: "bridge:ping", at: Date.now(), openProviders: [] }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(gotPong, true, "server must reply bridge:pong to keep MV3 service worker awake");
+
+    const wakeRes = await fetch(`${baseUrl}/api/bridge/wake/gemini`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(wakeRes.status, 200);
+    const wakeBody = (await wakeRes.json()) as { ok: boolean; action: string; openProviders: string[] };
+    assert.equal(wakeBody.ok, true);
+    assert.equal(wakeBody.action, "reloaded");
+    assert.ok(wakeBody.openProviders.includes("gemini"));
+
+    ws.close();
+  } finally {
+    await hub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

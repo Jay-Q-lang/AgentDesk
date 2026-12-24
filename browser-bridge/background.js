@@ -27,13 +27,20 @@ const leases = new Map(); // jobId -> tabId
 chrome.runtime.onInstalled.addListener(async () => {
   const existing = await chrome.storage.local.get(DEFAULT_SETTINGS);
   await chrome.storage.local.set(existing);
+  void protectProviderTabs();
   connect();
 });
 
-chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onStartup.addListener(() => {
+  void protectProviderTabs();
+  connect();
+});
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === RECONNECT_ALARM) connect();
+  if (alarm.name === RECONNECT_ALARM) {
+    void protectProviderTabs();
+    connect();
+  }
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -94,8 +101,11 @@ chrome.tabs.onRemoved.addListener((closedTabId) => {
   void reportOpenTabs();
 });
 
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "complete" || changeInfo.url) {
+    if (providerForUrl(changeInfo.url || tab?.url)) {
+      void protectTab(tabId);
+    }
     void reportOpenTabs();
   }
 });
@@ -215,6 +225,82 @@ function pauseBridge() {
   updateBadge();
 }
 
+async function protectTab(tabId) {
+  if (!tabId) return;
+  try {
+    // Purely local Edge/Chrome flag: stops Sleeping Tabs / Memory Saver from discarding this AI tab (zero network traffic!)
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
+  } catch {
+    /* tab may already be closed */
+  }
+}
+
+async function protectProviderTabs() {
+  for (const item of Object.values(PROVIDERS)) {
+    try {
+      const tabs = await chrome.tabs.query({ url: item.matches });
+      for (const tab of tabs) {
+        if (tab.id && tab.autoDiscardable !== false) {
+          void protectTab(tab.id);
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15_000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpd);
+      setTimeout(() => resolve(ok), ok ? 1200 : 0);
+    };
+    const onUpd = (id, info) => {
+      if (id === tabId && info.status === "complete") finish(true);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpd);
+    chrome.tabs.get(tabId).then((t) => {
+      if (t && t.status === "complete" && !t.discarded) finish(true);
+    }).catch(() => finish(false));
+  });
+}
+
+async function wakeProviderTab(provider) {
+  const item = PROVIDERS[provider];
+  if (!item) return { ok: false, error: "未知的 AI 平台" };
+  const existing = await findTargetTab(provider);
+  if (existing?.id) {
+    const wasDiscarded = Boolean(existing.discarded);
+    await protectTab(existing.id);
+    await chrome.tabs.reload(existing.id);
+    await waitForTabComplete(existing.id, 15_000);
+    await protectTab(existing.id);
+    try {
+      if (chrome.scripting?.executeScript) {
+        await chrome.scripting.executeScript({ target: { tabId: existing.id }, files: ["content.js"] });
+      }
+    } catch {
+      /* content.js may already be injected */
+    }
+    const openProviders = await listOpenProviders();
+    return { ok: true, action: wasDiscarded ? "woke-discarded" : "reloaded", openProviders };
+  }
+  const created = await chrome.tabs.create({ url: item.home, active: false });
+  if (created?.id) {
+    await protectTab(created.id);
+    await waitForTabComplete(created.id, 15_000);
+    await protectTab(created.id);
+  }
+  const openProviders = await listOpenProviders();
+  return { ok: true, action: "opened", openProviders };
+}
+
 async function sendMessageWithAutoInject(tabId, payload) {
   try {
     return await chrome.tabs.sendMessage(tabId, payload);
@@ -228,6 +314,22 @@ async function sendMessageWithAutoInject(tabId, payload) {
 }
 
 async function handleServerMessage(message) {
+  if (message?.type === "bridge:pong") return;
+  if (message?.type === "bridge:wake" && typeof message.id === "string" && typeof message.provider === "string") {
+    try {
+      const res = await wakeProviderTab(message.provider);
+      sendToServer({ type: "bridge:wake-result", id: message.id, provider: message.provider, ...res });
+    } catch (error) {
+      sendToServer({
+        type: "bridge:wake-result",
+        id: message.id,
+        provider: message.provider,
+        ok: false,
+        error: String(error?.message || error),
+      });
+    }
+    return;
+  }
   if (message?.type === "bridge:cancel" && typeof message.id === "string") {
     const tabId = leases.get(message.id);
     leases.delete(message.id);
@@ -292,30 +394,47 @@ async function handleServerMessage(message) {
     );
     return;
   }
+  await protectTab(tab.id);
   if (tab.discarded) {
-    const label = PROVIDERS[message.provider]?.label ?? message.provider ?? "AI";
-    sendToServer({
-      type: "bridge:error",
-      id: message.id,
-      message: `${label} 标签页已被 Edge 自动休眠卸载，请切到该标签页唤醒（并建议在 Edge 设置里将该站点加入「永不休眠」白名单）后重试。`,
-    });
-    return;
+    // Auto-wake discarded tab on demand (ONLY when user sends a real message, never in idle background!)
+    try {
+      await chrome.tabs.reload(tab.id);
+      await waitForTabComplete(tab.id, 15_000);
+      await protectTab(tab.id);
+    } catch {
+      const label = PROVIDERS[message.provider]?.label ?? message.provider ?? "AI";
+      sendToServer({
+        type: "bridge:error",
+        id: message.id,
+        message: `${label} 标签页已休眠且自动唤醒失败，请在电源弹窗点一下「唤醒网页」或在电脑 Edge 切到该标签页重试。`,
+      });
+      return;
+    }
   }
   leases.set(message.id, tab.id);
+  const runPayload = {
+    type: "bridge:run",
+    id: message.id,
+    prompt: message.prompt,
+    model: typeof message.model === "string" ? message.model : undefined,
+  };
   try {
-    await sendMessageWithAutoInject(tab.id, {
-      type: "bridge:run",
-      id: message.id,
-      prompt: message.prompt,
-      model: typeof message.model === "string" ? message.model : undefined,
-    });
+    await sendMessageWithAutoInject(tab.id, runPayload);
   } catch {
-    leases.delete(message.id);
-    sendToServer({
-      type: "bridge:error",
-      id: message.id,
-      message: `${PROVIDERS[message.provider]?.label ?? message.provider} 标签页脚本尚未就绪，请刷新一下该网页标签后重试。`,
-    });
+    // One on-demand reload fallback if tab script detached after long idle
+    try {
+      await chrome.tabs.reload(tab.id);
+      await waitForTabComplete(tab.id, 15_000);
+      await protectTab(tab.id);
+      await sendMessageWithAutoInject(tab.id, runPayload);
+    } catch {
+      leases.delete(message.id);
+      sendToServer({
+        type: "bridge:error",
+        id: message.id,
+        message: `${PROVIDERS[message.provider]?.label ?? message.provider} 标签页脚本尚未就绪，请点电源弹窗的「唤醒网页」或刷新该网页标签后重试。`,
+      });
+    }
   }
 }
 
@@ -323,7 +442,12 @@ async function listOpenProviders() {
   const found = [];
   for (const [id, item] of Object.entries(PROVIDERS)) {
     const tabs = await chrome.tabs.query({ url: item.matches });
-    if (tabs.length > 0) found.push(id);
+    if (tabs.length > 0) {
+      found.push(id);
+      for (const t of tabs) {
+        if (t.id && t.autoDiscardable !== false) void protectTab(t.id);
+      }
+    }
   }
   return found;
 }

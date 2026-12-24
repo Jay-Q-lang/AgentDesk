@@ -409,6 +409,17 @@ export function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, { provider, info });
         return;
       }
+      const bridgeWakeMatch = pathname.match(/^\/api\/bridge\/wake\/([a-z]+)$/);
+      if (bridgeWakeMatch && method === "POST") {
+        const provider = bridgeWakeMatch[1] as AgentId;
+        if (!BROWSER_BRIDGE_AGENTS.includes(provider)) {
+          sendJson(res, 404, { error: "不支持该网页桥接平台" });
+          return;
+        }
+        const wakeRes = await browserBridge.wakeProvider(provider);
+        sendJson(res, wakeRes.ok ? 200 : 502, wakeRes);
+        return;
+      }
 
       // Settings
       if (pathname === "/api/settings" && method === "GET") {
