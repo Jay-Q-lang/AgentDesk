@@ -580,6 +580,7 @@ export function App() {
               pendingUploads={pendingUploads}
               onUploadFile={(f) => void handleUploadFile(f)}
               onRemoveUpload={(id) => setPendingUploads((prev) => prev.filter((u) => u.id !== id))}
+              onPreviewArtifact={handleOpenArtifact}
               activeSkill={activeSkill}
               onSelectSkill={setActiveSkill}
               moderatorStatus={hub.moderatorStatus}

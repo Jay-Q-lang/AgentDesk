@@ -32,7 +32,7 @@ import { api, type LocalSkill } from "../../api/client";
 import { useVoiceInput } from "../../hooks/useVoiceInput";
 import { ModelPickerPopover } from "../ModelPickerPopover";
 import { AgentBrandIcon } from "../PowerPopover";
-import { ArtifactFileIcon } from "./MessageBubble";
+import { AttachmentChip } from "./AttachmentChip";
 import { buildMentionOptions, MentionMenu, type MentionOption } from "./MentionMenu";
 import { filterSlashItems, SlashMenu, type SlashItem } from "./SlashMenu";
 
@@ -54,6 +54,7 @@ export function Composer({
   pendingUploads,
   onUploadFile,
   onRemoveUpload,
+  onPreviewArtifact,
   activeSkill,
   onSelectSkill,
   moderatorStatus,
@@ -82,6 +83,7 @@ export function Composer({
   pendingUploads: Artifact[];
   onUploadFile: (file: File) => void;
   onRemoveUpload: (id: string) => void;
+  onPreviewArtifact: (art: Artifact) => void;
   activeSkill: LocalSkill | null;
   onSelectSkill: (skill: LocalSkill | null) => void;
   moderatorStatus: ModeratorStatus;
@@ -120,8 +122,18 @@ export function Composer({
       setText(next);
       if (!next.startsWith("/")) setSlashForced(false);
     },
-    onAutoSend: (finalText) => {
-      void submitRef.current(false, finalText);
+    onSpeechDone: (finalText) => {
+      // Auto-polish dictated speech in place so user can inspect & tweak before sending
+      void polishRef.current("clean", undefined, finalText);
+    },
+    onAutoSend: (finalText, { autoPolish: shouldPolish }) => {
+      if (shouldPolish) {
+        void polishRef.current("clean", undefined, finalText).then((polished) => {
+          void submitRef.current(false, polished ?? finalText);
+        });
+      } else {
+        void submitRef.current(false, finalText);
+      }
     },
     disabled: sending,
   });
@@ -160,24 +172,35 @@ export function Composer({
     setMenuIdx(0);
   }, [slashMatch, mentionMatch]);
 
-  const handlePolish = async (overrideMode?: PolishMode, overrideEngine?: AgentId) => {
-    voice.stop();
-    const raw = text.trim();
-    if (!raw || polishing || sending) return;
+  const handlePolish = async (
+    overrideMode?: PolishMode,
+    overrideEngine?: AgentId,
+    overrideRawText?: string
+  ): Promise<string | null> => {
+    voice.stop({ triggerPolish: false });
+    const sourceText = overrideRawText ?? text;
+    const raw = sourceText.trim();
+    if (!raw || polishing || sending) return null;
     const targetMode = overrideMode ?? polishMode;
     const targetEngine = overrideEngine ?? polishEngine;
     setPolishing(true);
     setPolishMenuOpen(false);
     try {
       const res = await api.polish({ text: raw, mode: targetMode, engine: targetEngine });
-      setPrePolishText(text);
+      setPrePolishText(sourceText);
       setText(res.polished);
       const engineName = agents.find((a) => a.id === res.engine)?.name ?? res.engine;
       const secs = (res.durationMs / 1000).toFixed(1);
-      onToast(`✨ 已由 ${engineName} 完成${targetMode === "expand" ? "需求整理" : "语言润色"}（${secs}s）`);
+      const speedHint =
+        res.engine === "doubao" && res.durationMs >= 10_000
+          ? " · 嫌慢可点 ▾ 切 WorkBuddy ⚡热池（仅需 3~4s）"
+          : "";
+      onToast(`✨ 已由 ${engineName} 完成${targetMode === "expand" ? "需求整理" : "语言润色"}（${secs}s）${speedHint}`);
       areaRef.current?.focus();
+      return res.polished;
     } catch (err) {
       onToast(err instanceof Error ? err.message : "AI 润色失败");
+      return null;
     } finally {
       setPolishing(false);
     }
@@ -226,7 +249,7 @@ export function Composer({
   };
 
   const submit = async (forceInterject = false, overrideText?: string) => {
-    voice.stop();
+    voice.stop({ triggerPolish: false });
     const trimmed = (overrideText ?? text).trim();
     if (!trimmed && pendingUploads.length === 0) return;
     if (sending) return;
@@ -635,8 +658,9 @@ export function Composer({
                   ))}
                 </div>
 
-                <div className="mt-2.5 mb-1 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
-                  润色引擎
+                <div className="mt-2.5 mb-1 flex items-center justify-between text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                  <span>润色引擎</span>
+                  <span className="font-normal text-[10px]">WorkBuddy ⚡热池 ~4s</span>
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {agents
@@ -652,6 +676,7 @@ export function Composer({
                             onChangePolishPrefs({ polishEngine: a.id });
                             setPolishMenuOpen(false);
                           }}
+                          title={a.id === "workbuddy" ? "常驻热池，热身后仅需 3~4 秒（推荐语音自动润色）" : a.id === "doubao" ? "豆包冷启约 15~20 秒" : undefined}
                           className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
                           style={
                             picked
@@ -660,7 +685,7 @@ export function Composer({
                           }
                         >
                           <AgentBrandIcon id={a.id} size={13} />
-                          <span>{a.name}{a.id === "workbuddy" ? " ⚡" : ""}</span>
+                          <span>{a.name}{a.id === "workbuddy" ? " ⚡极速" : ""}</span>
                           {!isOn && <span className="text-[9px] opacity-65">(关)</span>}
                         </button>
                       );
@@ -781,6 +806,23 @@ export function Composer({
                 <label
                   className="inline-flex cursor-pointer select-none items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px]"
                   style={{
+                    borderColor: voice.autoPolish ? "#D97706" : "var(--hub-border)",
+                    background: voice.autoPolish ? "rgba(245,158,11,0.12)" : "var(--hub-surface)",
+                    color: voice.autoPolish ? "#B45309" : "var(--hub-text-secondary)",
+                  }}
+                  title="说完后自动修正语速过快、口吃与同音错字，润色完留在框里给你微调再发"
+                >
+                  <input
+                    type="checkbox"
+                    checked={voice.autoPolish}
+                    onChange={(e) => voice.setAutoPolish(e.target.checked)}
+                    className="h-3 w-3 accent-amber-600"
+                  />
+                  说完自动润色
+                </label>
+                <label
+                  className="inline-flex cursor-pointer select-none items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px]"
+                  style={{
                     borderColor: voice.autoSend ? "var(--hub-accent)" : "var(--hub-border)",
                     background: voice.autoSend ? "var(--hub-accent-soft)" : "var(--hub-surface)",
                     color: voice.autoSend ? "var(--hub-accent)" : "var(--hub-text-secondary)",
@@ -798,7 +840,7 @@ export function Composer({
                   <button
                     type="button"
                     onClick={() => {
-                      voice.stop();
+                      voice.stop({ triggerPolish: false });
                       setText("");
                     }}
                     className="rounded-lg px-2 py-0.5 text-[11px] hover:bg-black/5"
@@ -809,7 +851,7 @@ export function Composer({
                 )}
                 <button
                   type="button"
-                  onClick={voice.stop}
+                  onClick={() => voice.stop({ triggerPolish: true })}
                   className="rounded-lg px-2 py-0.5 text-[11px] font-semibold"
                   style={{ color: "var(--hub-danger)" }}
                 >
@@ -888,6 +930,22 @@ export function Composer({
             </div>
           )}
 
+          {polishing && !voice.listening && (
+            <div
+              className="mb-1.5 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs"
+              style={{
+                borderColor: "rgba(217, 119, 6, 0.35)",
+                background: "rgba(245, 158, 11, 0.08)",
+                color: "#B45309",
+              }}
+            >
+              <Loader2 size={13} className="animate-spin" />
+              <span>
+                正在用 {agents.find((a) => a.id === polishEngine)?.name ?? polishEngine} 自动润色你的表达，润色完留在框里给你微调…
+              </span>
+            </div>
+          )}
+
           {(activeSkill || pendingUploads.length > 0) && (
             <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
               {activeSkill && (
@@ -902,17 +960,13 @@ export function Composer({
                 </span>
               )}
               {pendingUploads.map((up) => (
-                <span
+                <AttachmentChip
                   key={up.id}
-                  className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px]"
-                  style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
-                >
-                  <ArtifactFileIcon name={up.name} size={12} />
-                  <span className="max-w-[140px] truncate">{up.name}</span>
-                  <button type="button" onClick={() => onRemoveUpload(up.id)} style={{ color: "var(--hub-text-muted)" }}>
-                    <X size={11} />
-                  </button>
-                </span>
+                  artifact={up}
+                  variant="composer"
+                  onPreview={onPreviewArtifact}
+                  onRemove={onRemoveUpload}
+                />
               ))}
             </div>
           )}

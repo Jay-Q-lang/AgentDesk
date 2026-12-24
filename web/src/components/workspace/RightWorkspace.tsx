@@ -3,7 +3,6 @@ import {
   Brain,
   Check,
   CheckSquare,
-  ChevronRight,
   ClipboardList,
   Clock,
   FolderClock,
@@ -14,6 +13,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   ScanSearch,
   Terminal,
@@ -107,6 +107,7 @@ export function RightWorkspace({
   onToast: (msg: string) => void;
 }) {
   const [fullscreen, setFullscreen] = useState(false);
+  const [subTab, setSubTab] = useState<"room" | "files" | "tasks" | "skills">("room");
   const [addingMem, setAddingMem] = useState(false);
   const [memInput, setMemInput] = useState("");
   const [memScope, setMemScope] = useState<"conversation" | "global">("conversation");
@@ -117,24 +118,33 @@ export function RightWorkspace({
   const [ledgerNext, setLedgerNext] = useState("");
   const [showDoneLedger, setShowDoneLedger] = useState(false);
   const [extractingLedger, setExtractingLedger] = useState(false);
-  const [skillsOpen, setSkillsOpen] = useState(false);
-  const [recentOpen, setRecentOpen] = useState(false);
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
+  const [loadingRecent, setLoadingRecent] = useState(false);
   const [expandedTaskLog, setExpandedTaskLog] = useState<{ id: string; log: string } | null>(null);
 
-  useEffect(() => {
-    if (!recentOpen || !conversationId) return;
+  const loadRecentFiles = () => {
+    if (!conversationId) return;
+    setLoadingRecent(true);
     void api
       .recentFiles(conversationId)
       .then((res) => setRecentFiles(res.files))
-      .catch(() => {});
-  }, [recentOpen, conversationId]);
+      .catch(() => {})
+      .finally(() => setLoadingRecent(false));
+  };
+
+  useEffect(() => {
+    if (subTab !== "files" || !conversationId) return;
+    loadRecentFiles();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab, conversationId]);
 
   if (!open) return null;
 
   const activeArtifact = activeTabId !== "summary" ? openTabs.find((t) => t.id === activeTabId) ?? null : null;
   const outputArtifacts = artifacts.filter((a) => a.kind === "output");
   const uploadArtifacts = artifacts.filter((a) => a.kind === "upload");
+  const runningTaskCount = tasks.filter((t) => t.status === "running").length;
+  const openLedgerCount = ledgerTasks.filter((t) => t.status !== "done").length;
 
   const submitMemory = async () => {
     if (!memInput.trim()) return;
@@ -260,8 +270,60 @@ export function RightWorkspace({
       {activeArtifact ? (
         <ArtifactCanvas artifact={activeArtifact} directLoopback={directLoopback} onToast={onToast} />
       ) : (
-        /* Mode 1: QQ-style Group Notice (Whiteboard) + Live Member Roster + Summary Drawer */
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 text-xs">
+        /* Mode 1: Segmented Top Navigation Bar + Focused Panel */
+        <div className="flex min-h-0 flex-1 flex-col">
+          {/* Segmented Top Navigation Bar so Background Tasks / Files / Skills never get buried */}
+          <div
+            className="grid shrink-0 grid-cols-4 gap-1 border-b px-2.5 py-2"
+            style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}
+          >
+            {(
+              [
+                { id: "room", label: "群聊", badge: openLedgerCount > 0 ? openLedgerCount : null, pulse: false },
+                { id: "files", label: "文件", badge: artifacts.length > 0 ? artifacts.length : null, pulse: false },
+                { id: "tasks", label: "任务", badge: tasks.length > 0 ? tasks.length : null, pulse: runningTaskCount > 0 },
+                { id: "skills", label: "技能", badge: memories.length + skills.length > 0 ? memories.length + skills.length : null, pulse: false },
+              ] as const
+            ).map((tab) => {
+              const active = subTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setSubTab(tab.id)}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-all"
+                  style={
+                    active
+                      ? {
+                          background: "var(--hub-surface)",
+                          color: "var(--hub-accent)",
+                          boxShadow: "0 1px 3px rgba(0,0,0,0.08)",
+                        }
+                      : { color: "var(--hub-text-secondary)" }
+                  }
+                >
+                  {tab.pulse && <span className="h-1.5 w-1.5 animate-pulse rounded-full" style={{ background: "var(--hub-emerald)" }} />}
+                  <span>{tab.label}</span>
+                  {tab.badge !== null && (
+                    <span
+                      className="rounded-full px-1 text-[9.5px] tabular-nums"
+                      style={{
+                        background: active ? "var(--hub-accent-soft)" : "var(--hub-surface)",
+                        color: active ? "var(--hub-accent)" : "var(--hub-text-muted)",
+                      }}
+                    >
+                      {tab.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 text-xs">
+          {/* TAB 1: Room (Group Notice + Task Ledger + Live Members) */}
+          {subTab === "room" && (
+            <>
           {/* 0a. QQ Group Notice / Living Whiteboard */}
           <section>
             <div className="mb-2 flex items-center justify-between">
@@ -595,7 +657,12 @@ export function RightWorkspace({
               })}
             </div>
           </section>
+            </>
+          )}
 
+          {/* TAB 4: Memories & Local Skills */}
+          {subTab === "skills" && (
+            <>
           {/* 1. Related memories */}
           <section>
             <div className="mb-2 flex items-center justify-between">
@@ -683,8 +750,49 @@ export function RightWorkspace({
             )}
           </section>
 
-          {/* 2. Conversation Artifacts */}
           <section className="border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                <Wrench size={12} />
+                本地技能 ({skills.length})
+              </span>
+              <span className="text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                点选即激活
+              </span>
+            </div>
+            {skills.length === 0 ? (
+              <p className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                未扫描到本地技能
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {skills.map((s) => (
+                  <button
+                    key={s.name}
+                    type="button"
+                    onClick={() => onSelectSkill(s)}
+                    className="block w-full rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--hub-surface-hover)]"
+                    style={{ background: "var(--hub-surface-soft)" }}
+                  >
+                    <div className="font-medium" style={{ color: "var(--hub-text)" }}>
+                      /{s.name}
+                    </div>
+                    <div className="mt-0.5 line-clamp-2 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                      {s.description}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+            </>
+          )}
+
+          {/* TAB 2: Files (Output Artifacts + Uploaded Resources + Workspace Recent Files) */}
+          {subTab === "files" && (
+            <>
+          {/* 2. Conversation Artifacts */}
+          <section>
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
                 对话产物 ({outputArtifacts.length})
@@ -775,18 +883,73 @@ export function RightWorkspace({
             )}
           </section>
 
-          {/* 4. Background Tasks */}
+          {/* 3b. Workspace Recent Files */}
           <section className="border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
-            <div className="mb-2 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
-              后台任务 ({tasks.length})
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                <FolderClock size={12} />
+                工作区最近文件 ({recentFiles.length})
+              </span>
+              <button
+                type="button"
+                onClick={loadRecentFiles}
+                title="刷新工作区最近文件"
+                className="rounded-md p-1 hover:bg-[var(--hub-surface-hover)]"
+                style={{ color: "var(--hub-text-muted)" }}
+              >
+                <RefreshCw size={11} className={loadingRecent ? "animate-spin" : ""} />
+              </button>
+            </div>
+            {recentFiles.length === 0 ? (
+              <p className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                {loadingRecent ? "正在扫描工作区文件…" : "工作区暂无最近文件"}
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {recentFiles.map((f) => (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => void openRecentWorkFile(f)}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--hub-surface-hover)]"
+                    style={{ background: "var(--hub-surface-soft)" }}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5 truncate">
+                      <ArtifactFileIcon name={f.name} size={13} />
+                      <span className="truncate font-medium">{f.name}</span>
+                    </span>
+                    <span className="shrink-0 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                      {formatBytes(f.size)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+            </>
+          )}
+
+          {/* TAB 3: Background Tasks & Real-Time Logs */}
+          {subTab === "tasks" && (
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                <Terminal size={12} />
+                后台任务 ({tasks.length})
+              </span>
+              {runningTaskCount > 0 && (
+                <span className="rounded-full px-2 py-0.5 text-[10px] font-medium" style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}>
+                  {runningTaskCount} 运行中
+                </span>
+              )}
             </div>
             {tasks.length === 0 ? (
               <p className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                暂无执行记录
+                暂无执行记录。AI 每次回复或干活都会在这里留下可点开的运行日志。
               </p>
             ) : (
               <div className="space-y-1.5">
-                {tasks.slice(0, 12).map((task) => (
+                {tasks.slice(0, 30).map((task) => (
                   <div key={task.id}>
                     <button
                       type="button"
@@ -812,7 +975,7 @@ export function RightWorkspace({
                     </button>
                     {expandedTaskLog?.id === task.id && (
                       <pre
-                        className="mt-1 max-h-40 overflow-auto rounded-lg border p-2 font-mono text-[10px]"
+                        className="mt-1 max-h-56 overflow-auto rounded-lg border p-2 font-mono text-[10px]"
                         style={{ borderColor: "var(--hub-border)", background: "var(--hub-code-bg)", color: "var(--hub-text-secondary)" }}
                       >
                         {expandedTaskLog?.log}
@@ -823,72 +986,8 @@ export function RightWorkspace({
               </div>
             )}
           </section>
-
-          {/* 5. Collapsible Skills & Workspace Recent Files */}
-          <section className="space-y-1 border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
-            <button
-              type="button"
-              onClick={() => setSkillsOpen((v) => !v)}
-              className="flex w-full items-center justify-between rounded-xl px-2 py-2 font-medium hover:bg-[var(--hub-surface-hover)]"
-              style={{ color: "var(--hub-text-secondary)" }}
-            >
-              <span className="flex items-center gap-2">
-                <Wrench size={13} />
-                技能 ({skills.length})
-              </span>
-              <ChevronRight size={14} className={`transition-transform ${skillsOpen ? "rotate-90" : ""}`} />
-            </button>
-            {skillsOpen && (
-              <div className="space-y-1 pl-2">
-                {skills.map((s) => (
-                  <button
-                    key={s.name}
-                    type="button"
-                    onClick={() => onSelectSkill(s)}
-                    className="block w-full rounded-lg px-2 py-1.5 text-left hover:bg-[var(--hub-surface-hover)]"
-                  >
-                    <div className="font-medium">/{s.name}</div>
-                    <div className="truncate text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
-                      {s.description}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setRecentOpen((v) => !v)}
-              className="flex w-full items-center justify-between rounded-xl px-2 py-2 font-medium hover:bg-[var(--hub-surface-hover)]"
-              style={{ color: "var(--hub-text-secondary)" }}
-            >
-              <span className="flex items-center gap-2">
-                <FolderClock size={13} />
-                工作区最近文件
-              </span>
-              <ChevronRight size={14} className={`transition-transform ${recentOpen ? "rotate-90" : ""}`} />
-            </button>
-            {recentOpen && (
-              <div className="space-y-1 pl-2">
-                {recentFiles.map((f) => (
-                  <button
-                    key={f.path}
-                    type="button"
-                    onClick={() => void openRecentWorkFile(f)}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--hub-surface-hover)]"
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5 truncate">
-                      <ArtifactFileIcon name={f.name} size={13} />
-                      <span className="truncate">{f.name}</span>
-                    </span>
-                    <span className="shrink-0 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
-                      {formatBytes(f.size)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
+          )}
+          </div>
         </div>
       )}
     </aside>

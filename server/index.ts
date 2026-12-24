@@ -907,8 +907,45 @@ export function createHubServer(options: HubServerOptions = {}) {
         if (SANDBOX_INLINE_EXTS.has(ext)) {
           extraSecurityHeaders["Content-Security-Policy"] = "sandbox; default-src 'none'";
         }
+        const totalSize = fs.statSync(safePath).size;
+        const mimeType = art.mime && art.mime !== "application/octet-stream" ? art.mime : guessMime(safePath);
+        const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (rangeMatch && totalSize > 0) {
+          let start = rangeMatch[1] ? Number(rangeMatch[1]) : 0;
+          let end = rangeMatch[2] ? Number(rangeMatch[2]) : totalSize - 1;
+          if (!rangeMatch[1] && rangeMatch[2]) {
+            const suffix = Number(rangeMatch[2]);
+            start = Math.max(0, totalSize - suffix);
+            end = totalSize - 1;
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+            res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
+            res.end();
+            return;
+          }
+          end = Math.min(end, totalSize - 1);
+          res.writeHead(206, {
+            "Content-Type": mimeType,
+            "Content-Length": String(end - start + 1),
+            "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(art.name)}`,
+            "Cache-Control": "no-store",
+            ...extraSecurityHeaders,
+          });
+          const stream = fs.createReadStream(safePath, { start, end });
+          stream.on("error", () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+          });
+          stream.pipe(res);
+          return;
+        }
         res.writeHead(200, {
-          "Content-Type": art.mime || guessMime(safePath),
+          "Content-Type": mimeType,
+          "Content-Length": String(totalSize),
+          "Accept-Ranges": "bytes",
           "Content-Disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(art.name)}`,
           "Cache-Control": "no-store",
           ...extraSecurityHeaders,

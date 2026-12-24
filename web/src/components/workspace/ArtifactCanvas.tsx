@@ -12,6 +12,12 @@ function getExt(name: string): string {
 function isImage(name: string): boolean {
   return ["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(getExt(name));
 }
+function isAudio(name: string): boolean {
+  return ["mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "webm"].includes(getExt(name));
+}
+function isVideo(name: string): boolean {
+  return ["mp4", "mov"].includes(getExt(name));
+}
 function isMarkdown(name: string): boolean {
   return ["md", "markdown"].includes(getExt(name));
 }
@@ -55,7 +61,12 @@ export function ArtifactCanvas({
 
   const url = `/api/artifacts/${encodeURIComponent(artifact.id)}/content`;
   const downloadUrl = `${url}?download=1`;
-  const binaryPreview = isImage(artifact.name) || isPdf(artifact.name) || isOffice(artifact.name);
+  const binaryPreview =
+    isImage(artifact.name) ||
+    isAudio(artifact.name) ||
+    isVideo(artifact.name) ||
+    isPdf(artifact.name) ||
+    isOffice(artifact.name);
   const tooLargeForInline = !binaryPreview && artifact.size > MAX_INLINE_TEXT_BYTES;
 
   useEffect(() => {
@@ -182,6 +193,25 @@ export function ArtifactCanvas({
         {isImage(artifact.name) && (
           <div className="flex h-full items-center justify-center">
             <img src={url} alt={artifact.name} className="max-h-full max-w-full rounded-xl object-contain shadow-sm" />
+          </div>
+        )}
+
+        {isAudio(artifact.name) && (
+          <div
+            className="my-10 flex flex-col items-center rounded-2xl border p-6 text-center"
+            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+          >
+            <div className="text-sm font-semibold">🎵 {artifact.name}</div>
+            <p className="mt-1 text-xs" style={{ color: "var(--hub-text-muted)" }}>
+              支持拖动进度条与倍速播放
+            </p>
+            <audio src={url} controls className="mt-4 w-full max-w-md" />
+          </div>
+        )}
+
+        {isVideo(artifact.name) && (
+          <div className="flex h-full items-center justify-center">
+            <video src={url} controls className="max-h-full max-w-full rounded-xl shadow-sm" />
           </div>
         )}
 

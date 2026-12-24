@@ -4,14 +4,9 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  FileCode2,
-  FileImage,
-  FileSpreadsheet,
-  FileText,
   GitBranch,
   MessageSquareQuote,
   Pin,
-  Presentation,
   RotateCcw,
   Scissors,
   Sparkles,
@@ -22,6 +17,7 @@ import {
 import type { AgentConfig, Artifact, Message } from "../../../../server/types";
 import { copyText } from "../../api/client";
 import { AgentBrandIcon, CaptainAvatar } from "../PowerPopover";
+import { AttachmentChip, CompactFileIcon } from "./AttachmentChip";
 import { MarkdownView } from "./MarkdownView";
 
 function formatBytes(n: number): string {
@@ -37,14 +33,7 @@ function formatDuration(ms?: number | null): string | null {
 }
 
 export function ArtifactFileIcon({ name, size = 15 }: { name: string; size?: number }) {
-  const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  if (["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(ext))
-    return <FileImage size={size} style={{ color: "#8B5CF6" }} />;
-  if (["pptx", "ppt"].includes(ext)) return <Presentation size={size} style={{ color: "#EA580C" }} />;
-  if (["xlsx", "xls", "csv", "tsv"].includes(ext)) return <FileSpreadsheet size={size} style={{ color: "#059669" }} />;
-  if (["ts", "tsx", "js", "mjs", "py", "ps1", "cmd", "json", "yaml", "yml", "html", "css"].includes(ext))
-    return <FileCode2 size={size} style={{ color: "#2F6BFF" }} />;
-  return <FileText size={size} style={{ color: "#2F6BFF" }} />;
+  return <CompactFileIcon name={name} size={size} />;
 }
 
 export function MessageBubble({
@@ -123,34 +112,15 @@ export function MessageBubble({
             </div>
           )}
           {artifacts.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-2">
-              {artifacts.map((art) =>
-                art.mime.startsWith("image/") ? (
-                  <button
-                    key={art.id}
-                    type="button"
-                    onClick={() => onPreviewArtifact(art)}
-                    className="overflow-hidden rounded-xl border border-white/25 bg-black/15 transition-opacity hover:opacity-90"
-                    title={`点击查看大图：${art.name}`}
-                  >
-                    <img
-                      src={`/api/artifacts/${encodeURIComponent(art.id)}/content`}
-                      alt={art.name}
-                      className="max-h-44 max-w-[220px] object-cover"
-                    />
-                  </button>
-                ) : (
-                  <button
-                    key={art.id}
-                    type="button"
-                    onClick={() => onPreviewArtifact(art)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/18 px-2.5 py-1 text-xs text-white hover:bg-white/25"
-                  >
-                    <ArtifactFileIcon name={art.name} size={13} />
-                    <span className="max-w-[160px] truncate">{art.name}</span>
-                  </button>
-                )
-              )}
+            <div className={`${message.content ? "mb-2" : ""} flex flex-wrap gap-1.5`}>
+              {artifacts.map((art) => (
+                <AttachmentChip
+                  key={art.id}
+                  artifact={art}
+                  variant="user-bubble"
+                  onPreview={onPreviewArtifact}
+                />
+              ))}
             </div>
           )}
           {message.content && <div className="whitespace-pre-wrap break-words">{message.content}</div>}

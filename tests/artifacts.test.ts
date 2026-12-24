@@ -6,9 +6,11 @@ import path from "node:path";
 import {
   assertPathWithin,
   diffWorkDir,
+  guessMime,
   saveConversationUpload,
   snapshotWorkDir,
 } from "../server/artifacts.ts";
+import { createHubServer } from "../server/index.ts";
 
 test("diffWorkDir detects created and modified files while ignoring .git and node_modules", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-art-"));
@@ -62,6 +64,51 @@ test("saveConversationUpload isolates files under uploads/<convId>/ and sanitize
     assert.equal(saved.name.includes(".."), false);
     assert.equal(fs.readFileSync(saved.path, "utf8"), "PNGDATA");
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("guessMime recognizes audio and video formats for inline browser playback", () => {
+  assert.equal(guessMime("clip.mp3"), "audio/mpeg");
+  assert.equal(guessMime("voice.wav"), "audio/wav");
+  assert.equal(guessMime("memo.m4a"), "audio/mp4");
+  assert.equal(guessMime("note.ogg"), "audio/ogg");
+  assert.equal(guessMime("rec.webm"), "audio/webm");
+  assert.equal(guessMime("demo.mp4"), "video/mp4");
+});
+
+test("GET /api/artifacts/:id/content supports HTTP Range 206 requests for audio/video scrubbing", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-range-"));
+  const workDir = path.join(dir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const prevNoOsNotify = process.env.HUB_DISABLE_OS_NOTIFY;
+  process.env.HUB_DISABLE_OS_NOTIFY = "1";
+  const hub = createHubServer({ dataDir: path.join(dir, "data"), defaultWorkDir: workDir, port: 0 });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = hub.server.address() as { port: number };
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const payload = Buffer.from("0123456789ABCDEF");
+    const upRes = await fetch(`${base}/api/conversations/hall/uploads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "voice.mp3", dataBase64: payload.toString("base64") }),
+    });
+    assert.equal(upRes.status, 201);
+    const { artifact } = (await upRes.json()) as { artifact: { id: string; mime: string } };
+    assert.equal(artifact.mime, "audio/mpeg");
+
+    const rangeRes = await fetch(`${base}/api/artifacts/${artifact.id}/content`, {
+      headers: { Range: "bytes=2-5" },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(rangeRes.headers.get("content-range"), "bytes 2-5/16");
+    assert.equal(await rangeRes.text(), "2345");
+  } finally {
+    if (prevNoOsNotify === undefined) delete process.env.HUB_DISABLE_OS_NOTIFY;
+    else process.env.HUB_DISABLE_OS_NOTIFY = prevNoOsNotify;
+    await hub.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
