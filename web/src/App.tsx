@@ -5,7 +5,9 @@ import type {
   AgentPowerState,
   AgentRolePreset,
   Artifact,
+  LedgerTask,
   Message,
+  PolishMode,
 } from "../../server/types";
 import { api, type LocalSkill } from "./api/client";
 import { AuthGate } from "./components/AuthGate";
@@ -288,6 +290,13 @@ export function App() {
       }
       await api.addMemory("conversation", argText, hub.activeId);
       hub.showToast("已记录到本话题相关记忆");
+    } else if (cmdId === "cmd:todo") {
+      if (!argText) {
+        hub.showToast("用法：/待办 要持续跟进的任务名称");
+        return;
+      }
+      await api.addLedgerTask({ title: argText, conversationId: hub.activeId });
+      hub.showToast(`📌 已记入任务账本：「${argText.slice(0, 28)}」`);
     } else if (cmdId === "cmd:moderator") {
       if (argText) {
         await handleStartCaptain(argText);
@@ -295,6 +304,96 @@ export function App() {
         setComposerMode("captain");
         hub.showToast("已切换到「主理人托管」模式，直接输入需求或议题即可");
       }
+    }
+  };
+
+  const handleAddLedgerTask = async (title: string, nextAction?: string) => {
+    try {
+      await api.addLedgerTask({ title, nextAction, conversationId: hub.activeId });
+      hub.showToast(`📌 已记入任务账本：「${title.slice(0, 28)}」`);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "添加待办失败");
+    }
+  };
+
+  const handleResumeLedgerTask = async (task: LedgerTask) => {
+    try {
+      const res = await api.resumeLedgerTask(task.id, hub.activeId);
+      if (res.conversationId && res.conversationId !== hub.activeId) {
+        await hub.selectConversation(res.conversationId);
+      }
+      hub.showToast(`▶ 已把「${task.title.slice(0, 24)}」接回群聊继续推进`);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "继续任务失败");
+    }
+  };
+
+  const handleSnoozeLedgerTask = async (task: LedgerTask) => {
+    try {
+      await api.snoozeLedgerTask(task.id, 24);
+      hub.showToast(`⏰ 「${task.title.slice(0, 24)}」已推迟 24 小时，明天再提醒`);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "推迟失败");
+    }
+  };
+
+  const handleToggleLedgerDone = async (task: LedgerTask) => {
+    try {
+      const nextStatus = task.status === "done" ? "todo" : "done";
+      await api.updateLedgerTask(task.id, { status: nextStatus, snoozedUntil: null });
+      hub.showToast(nextStatus === "done" ? `✓ 已完成「${task.title.slice(0, 24)}」` : `已重新打开「${task.title.slice(0, 24)}」`);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "更新状态失败");
+    }
+  };
+
+  const handleDeleteLedgerTask = async (id: string) => {
+    try {
+      await api.deleteLedgerTask(id);
+      hub.showToast("已删除该待办");
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "删除失败");
+    }
+  };
+
+  const handleExtractLedgerTasks = async () => {
+    try {
+      const res = await api.extractLedgerTasks(hub.activeId);
+      hub.showToast(
+        res.created.length > 0
+          ? `🔍 已从聊天提炼 ${res.created.length} 条新待办进账本`
+          : "扫描完成：当前聊天暂无新的未记录待办"
+      );
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "自动提炼待办失败");
+    }
+  };
+
+  const handleClarifyToday = async () => {
+    try {
+      await api.clarifyToday(hub.activeId);
+      hub.showToast("🧭 主理人已为你理出今天的 3 个优先切入点");
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "理清今日重点失败");
+    }
+  };
+
+  const handleChangePolishPrefs = async (patch: { polishEngine?: AgentId; polishMode?: PolishMode }) => {
+    try {
+      await api.patchSettings(patch);
+      await hub.refreshSettings();
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "保存润色偏好失败");
+    }
+  };
+
+  const handleToggleAutostart = async (enabled: boolean) => {
+    try {
+      const st = await api.setAutostart(enabled);
+      hub.setAutostart(st);
+      hub.showToast(enabled ? "已开启开机自启（静默后台启动 + 唤醒补跑早报）" : "已关闭开机自启");
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "设置开机自启失败");
     }
   };
 
@@ -390,6 +489,19 @@ export function App() {
               orchestrations={hub.orchestrations}
               artifacts={hub.artifacts}
               agents={hub.agents}
+              briefing={hub.briefing}
+              ledgerTasks={hub.ledgerTasks}
+              onResumeLedgerTask={handleResumeLedgerTask}
+              onSnoozeLedgerTask={handleSnoozeLedgerTask}
+              onCompleteLedgerTask={handleToggleLedgerDone}
+              onAddLedgerTask={(title) => handleAddLedgerTask(title)}
+              onExtractLedgerTasks={handleExtractLedgerTasks}
+              onClarifyToday={handleClarifyToday}
+              onRefreshBriefing={() => hub.refreshBriefing(true)}
+              onReopenBriefing={() => hub.refreshBriefing(false)}
+              onDismissBriefing={async () => {
+                await api.dismissBriefing();
+              }}
               onQuote={setQuoteMessage}
               onPeerReview={(msg) => {
                 void api
@@ -415,6 +527,20 @@ export function App() {
                   .addMemory("global", snippet)
                   .then(() => hub.showToast("⭐ 已记为全局规矩，所有话题自动遵循"))
                   .catch((e) => hub.showToast(e instanceof Error ? e.message : "保存规矩失败"));
+              }}
+              onSaveTodo={(msg) => {
+                const clean = msg.content.replace(/\s+/g, " ").trim();
+                const title = clean.slice(0, 48) + (clean.length > 48 ? "…" : "");
+                void api
+                  .addLedgerTask({
+                    title,
+                    conversationId: hub.activeId,
+                    sourceMessageId: msg.id,
+                    assignee: msg.role === "assistant" && msg.agentId ? msg.agentId : null,
+                    nextAction: clean.length > 48 ? clean.slice(0, 140) : undefined,
+                  })
+                  .then(() => hub.showToast("📌 已一键记进任务账本，停滞时会自动提醒"))
+                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "记待办失败"));
               }}
               onSplitFromHere={(msg) => void handleSplitHall(msg.id)}
               onBranchFromHere={(msg) => void handleBranch(hub.activeId, msg.id)}
@@ -445,6 +571,10 @@ export function App() {
               mode={composerMode}
               onModeChange={setComposerMode}
               sendShortcut={hub.settings?.orchestration.sendShortcut ?? "enter"}
+              polishEngine={hub.settings?.polishEngine ?? "doubao"}
+              polishMode={hub.settings?.polishMode ?? "clean"}
+              onChangePolishPrefs={(patch) => void handleChangePolishPrefs(patch)}
+              onToast={hub.showToast}
               quoteMessage={quoteMessage}
               onClearQuote={() => setQuoteMessage(null)}
               pendingUploads={pendingUploads}
@@ -481,6 +611,7 @@ export function App() {
             artifacts={hub.artifacts}
             memories={hub.memories}
             tasks={hub.tasks}
+            ledgerTasks={hub.ledgerTasks}
             skills={hub.skills}
             openTabs={openTabs}
             activeTabId={activeTabId}
@@ -494,6 +625,12 @@ export function App() {
             onDeleteMemory={async (id) => {
               await api.deleteMemory(id);
             }}
+            onAddLedgerTask={handleAddLedgerTask}
+            onResumeLedgerTask={handleResumeLedgerTask}
+            onSnoozeLedgerTask={handleSnoozeLedgerTask}
+            onToggleLedgerDone={handleToggleLedgerDone}
+            onDeleteLedgerTask={handleDeleteLedgerTask}
+            onExtractLedgerTasks={handleExtractLedgerTasks}
             onSaveBoard={async (board) => {
               await api.patchConversation(hub.activeId, { board });
               hub.showToast("已更新群公告白板，所有 AI 下一轮自动同步");
@@ -520,6 +657,8 @@ export function App() {
         settings={hub.settings}
         networkInfo={hub.networkInfo}
         bridgeInfo={hub.bridgeInfo}
+        autostart={hub.autostart}
+        onToggleAutostart={handleToggleAutostart}
         agents={hub.agents}
         modelsByAgent={hub.modelsByAgent}
         memories={hub.memories}

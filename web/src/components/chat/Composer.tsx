@@ -4,14 +4,18 @@ import {
   CheckCircle2,
   ChevronDown,
   Crown,
+  Loader2,
   Maximize2,
   Mic,
   MicOff,
   Minimize2,
   Paperclip,
+  RotateCcw,
   SendHorizontal,
   Slash,
+  Sparkles,
   Square,
+  Wand2,
   X,
   Zap,
 } from "lucide-react";
@@ -22,8 +26,9 @@ import type {
   Message,
   ModelListResult,
   ModeratorStatus,
+  PolishMode,
 } from "../../../../server/types";
-import type { LocalSkill } from "../../api/client";
+import { api, type LocalSkill } from "../../api/client";
 import { useVoiceInput } from "../../hooks/useVoiceInput";
 import { ModelPickerPopover } from "../ModelPickerPopover";
 import { AgentBrandIcon } from "../PowerPopover";
@@ -40,6 +45,10 @@ export function Composer({
   mode,
   onModeChange,
   sendShortcut,
+  polishEngine,
+  polishMode,
+  onChangePolishPrefs,
+  onToast,
   quoteMessage,
   onClearQuote,
   pendingUploads,
@@ -64,6 +73,10 @@ export function Composer({
   mode: ComposerMode;
   onModeChange: (m: ComposerMode) => void;
   sendShortcut: "enter" | "ctrl_enter";
+  polishEngine: AgentId;
+  polishMode: PolishMode;
+  onChangePolishPrefs: (patch: { polishEngine?: AgentId; polishMode?: PolishMode }) => void;
+  onToast: (msg: string) => void;
   quoteMessage: Message | null;
   onClearQuote: () => void;
   pendingUploads: Artifact[];
@@ -89,6 +102,9 @@ export function Composer({
   const [menuIdx, setMenuIdx] = useState(0);
   const [expandedEditor, setExpandedEditor] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [polishing, setPolishing] = useState(false);
+  const [polishMenuOpen, setPolishMenuOpen] = useState(false);
+  const [prePolishText, setPrePolishText] = useState<string | null>(null);
 
   const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
   const [pickerAgentId, setPickerAgentId] = useState<AgentId>("doubao");
@@ -144,6 +160,43 @@ export function Composer({
     setMenuIdx(0);
   }, [slashMatch, mentionMatch]);
 
+  const handlePolish = async (overrideMode?: PolishMode, overrideEngine?: AgentId) => {
+    voice.stop();
+    const raw = text.trim();
+    if (!raw || polishing || sending) return;
+    const targetMode = overrideMode ?? polishMode;
+    const targetEngine = overrideEngine ?? polishEngine;
+    setPolishing(true);
+    setPolishMenuOpen(false);
+    try {
+      const res = await api.polish({ text: raw, mode: targetMode, engine: targetEngine });
+      setPrePolishText(text);
+      setText(res.polished);
+      const engineName = agents.find((a) => a.id === res.engine)?.name ?? res.engine;
+      const secs = (res.durationMs / 1000).toFixed(1);
+      onToast(`✨ 已由 ${engineName} 完成${targetMode === "expand" ? "需求整理" : "语言润色"}（${secs}s）`);
+      areaRef.current?.focus();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "AI 润色失败");
+    } finally {
+      setPolishing(false);
+    }
+  };
+  const polishRef = useRef(handlePolish);
+  polishRef.current = handlePolish;
+
+  // Global Alt+P shortcut to polish current draft
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        void polishRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const handlePickSlash = (item: SlashItem) => {
     setSlashForced(false);
     if (item.kind === "skill" && item.skill) {
@@ -154,6 +207,11 @@ export function Composer({
     }
     if (item.id === "cmd:memory") {
       setText("/记忆 ");
+      areaRef.current?.focus();
+      return;
+    }
+    if (item.id === "cmd:todo") {
+      setText("/待办 ");
       areaRef.current?.focus();
       return;
     }
@@ -184,6 +242,7 @@ export function Composer({
         "/产物": "cmd:artifacts",
         "/模型": "cmd:model",
         "/记忆": "cmd:memory",
+        "/待办": "cmd:todo",
         "/ip": "cmd:ip",
       };
       if (map[cmd.toLowerCase()] || map[cmd]) {
@@ -207,6 +266,7 @@ export function Composer({
         await onSend(trimmed);
       }
       setText("");
+      setPrePolishText(null);
     } finally {
       setSending(false);
     }
@@ -312,6 +372,7 @@ export function Composer({
           value={text}
           onChange={(e) => {
             setText(e.target.value);
+            if (prePolishText !== null) setPrePolishText(null);
             if (!e.target.value.startsWith("/")) setSlashForced(false);
           }}
           onKeyDown={handleKeyDown}
@@ -473,6 +534,141 @@ export function Composer({
               打断插话
             </button>
           )}
+
+          {prePolishText !== null && (
+            <button
+              type="button"
+              onClick={() => {
+                setText(prePolishText);
+                setPrePolishText(null);
+                areaRef.current?.focus();
+              }}
+              title="还原润色前的原文"
+              className="inline-flex h-8 items-center gap-1 rounded-xl border px-2 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+              style={{
+                borderColor: "var(--hub-border)",
+                background: "var(--hub-surface-soft)",
+                color: "var(--hub-text-secondary)",
+              }}
+            >
+              <RotateCcw size={11} />
+              <span className="hidden sm:inline">还原原文</span>
+            </button>
+          )}
+
+          {/* AI Polish Split Button (Doubao default + WorkBuddy warm fast / online AIs) */}
+          <div className="relative inline-flex items-center">
+            <button
+              type="button"
+              disabled={sending || polishing || !text.trim()}
+              onClick={() => void handlePolish()}
+              title={`使用 ${agents.find((a) => a.id === polishEngine)?.name ?? polishEngine} ${polishMode === "expand" ? "整理扩写需求" : "轻量语言润色"} (Alt+P)`}
+              className="inline-flex h-8 items-center gap-1 rounded-l-xl border border-r-0 px-2.5 text-xs font-medium transition-all hover:bg-[var(--hub-surface-hover)] disabled:opacity-40"
+              style={{
+                borderColor: polishing ? "#D97706" : "var(--hub-border)",
+                background: polishing ? "rgba(245, 158, 11, 0.14)" : "var(--hub-surface-soft)",
+                color: polishing ? "#B45309" : "var(--hub-text-secondary)",
+              }}
+            >
+              {polishing ? <Loader2 size={13} className="animate-spin" /> : polishMode === "expand" ? <Wand2 size={13} style={{ color: "#D97706" }} /> : <Sparkles size={13} style={{ color: "#D97706" }} />}
+              <span className="hidden sm:inline">{polishing ? "润色中…" : polishMode === "expand" ? "理需求" : "润色"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={sending || polishing}
+              onClick={() => setPolishMenuOpen((v) => !v)}
+              title="切换润色模式与 AI 引擎（豆包默认 / WorkBuddy 热池极速）"
+              className="inline-flex h-8 items-center rounded-r-xl border px-1.5 transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-40"
+              style={{
+                borderColor: polishMenuOpen ? "#D97706" : "var(--hub-border)",
+                background: polishMenuOpen ? "rgba(245, 158, 11, 0.12)" : "var(--hub-surface-soft)",
+                color: "var(--hub-text-muted)",
+              }}
+            >
+              <ChevronDown size={11} />
+            </button>
+
+            {polishMenuOpen && (
+              <div
+                className="absolute right-0 bottom-full z-40 mb-2 w-60 rounded-2xl border p-2.5 text-xs"
+                style={{
+                  borderColor: "var(--hub-border)",
+                  background: "var(--hub-surface)",
+                  boxShadow: "var(--hub-shadow-popover)",
+                }}
+              >
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                    润色模式（Alt+P）
+                  </span>
+                  <button type="button" onClick={() => setPolishMenuOpen(false)} style={{ color: "var(--hub-text-muted)" }}>
+                    <X size={12} />
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  {(
+                    [
+                      ["clean", "✨ 轻润色纠错", "修语音同音错字与标点，保留原语气和 @点名"],
+                      ["expand", "🪄 扩写清晰需求", "把零散口述理成目标/现状/期望结构"],
+                    ] as const
+                  ).map(([m, label, desc]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => {
+                        onChangePolishPrefs({ polishMode: m });
+                        if (text.trim()) void handlePolish(m, polishEngine);
+                        else setPolishMenuOpen(false);
+                      }}
+                      className="w-full rounded-xl border px-2.5 py-1.5 text-left transition-colors"
+                      style={
+                        polishMode === m
+                          ? { borderColor: "#D97706", background: "rgba(245,158,11,0.10)" }
+                          : { borderColor: "transparent", background: "var(--hub-surface-soft)" }
+                      }
+                    >
+                      <div className="font-medium">{label}</div>
+                      <div className="text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                        {desc}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mt-2.5 mb-1 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                  润色引擎
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {agents
+                    .filter((a) => a.id === "doubao" || a.id === "workbuddy" || (!a.locked && a.power === "on"))
+                    .map((a) => {
+                      const picked = polishEngine === a.id;
+                      const isOn = !a.locked && a.power === "on";
+                      return (
+                        <button
+                          key={a.id}
+                          type="button"
+                          onClick={() => {
+                            onChangePolishPrefs({ polishEngine: a.id });
+                            setPolishMenuOpen(false);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
+                          style={
+                            picked
+                              ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
+                              : { borderColor: "var(--hub-border)", color: isOn ? "var(--hub-text-secondary)" : "var(--hub-text-muted)" }
+                          }
+                        >
+                          <AgentBrandIcon id={a.id} size={13} />
+                          <span>{a.name}{a.id === "workbuddy" ? " ⚡" : ""}</span>
+                          {!isOn && <span className="text-[9px] opacity-65">(关)</span>}
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+          </div>
 
           {voice.supported && (
             <button

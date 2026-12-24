@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef } from "react";
 import { Crown, GitBranch, Sparkles, Zap } from "lucide-react";
-import type { AgentConfig, Artifact, Conversation, Message, OrchestrationRun } from "../../../../server/types";
+import type {
+  AgentConfig,
+  Artifact,
+  BriefingSnapshot,
+  Conversation,
+  LedgerTask,
+  Message,
+  OrchestrationRun,
+} from "../../../../server/types";
+import { BriefingCard } from "./BriefingCard";
 import type { ComposerMode } from "./Composer";
 import { MessageBubble } from "./MessageBubble";
 import { OrchestrationCard } from "./OrchestrationCard";
@@ -12,11 +21,23 @@ export function ChatArea({
   orchestrations,
   artifacts,
   agents,
+  briefing,
+  ledgerTasks,
+  onResumeLedgerTask,
+  onSnoozeLedgerTask,
+  onCompleteLedgerTask,
+  onAddLedgerTask,
+  onExtractLedgerTasks,
+  onClarifyToday,
+  onRefreshBriefing,
+  onReopenBriefing,
+  onDismissBriefing,
   onQuote,
   onPeerReview,
   onRetry,
   onHandoff,
   onRememberRule,
+  onSaveTodo,
   onSplitFromHere,
   onBranchFromHere,
   onStop,
@@ -33,11 +54,23 @@ export function ChatArea({
   orchestrations: OrchestrationRun[];
   artifacts: Artifact[];
   agents: AgentConfig[];
+  briefing: BriefingSnapshot | null;
+  ledgerTasks: LedgerTask[];
+  onResumeLedgerTask: (task: LedgerTask) => Promise<void>;
+  onSnoozeLedgerTask: (task: LedgerTask) => Promise<void>;
+  onCompleteLedgerTask: (task: LedgerTask) => Promise<void>;
+  onAddLedgerTask: (title: string) => Promise<void>;
+  onExtractLedgerTasks: () => Promise<void>;
+  onClarifyToday: () => Promise<void>;
+  onRefreshBriefing: () => Promise<void>;
+  onReopenBriefing: () => Promise<void>;
+  onDismissBriefing: () => Promise<void>;
   onQuote: (msg: Message) => void;
   onPeerReview: (msg: Message) => void;
   onRetry: (msg: Message) => void;
   onHandoff: (msg: Message, targetAgentId: "doubao" | "workbuddy") => void;
   onRememberRule: (msg: Message) => void;
+  onSaveTodo: (msg: Message) => void;
   onSplitFromHere: (msg: Message) => void;
   onBranchFromHere: (msg: Message) => void;
   onStop: (msgId: string) => void;
@@ -78,6 +111,23 @@ export function ChatArea({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-6">
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
+        {(conversation?.isHall || (briefing && briefing.stalledCount > 0)) && (
+          <BriefingCard
+            briefing={briefing}
+            tasks={ledgerTasks}
+            agents={agents}
+            onResume={onResumeLedgerTask}
+            onSnooze={onSnoozeLedgerTask}
+            onComplete={onCompleteLedgerTask}
+            onAddQuick={onAddLedgerTask}
+            onExtract={onExtractLedgerTasks}
+            onClarify={onClarifyToday}
+            onRefresh={onRefreshBriefing}
+            onReopen={onReopenBriefing}
+            onDismiss={onDismissBriefing}
+          />
+        )}
+
         {conversation?.branchSummary && (
           <div
             className="rounded-2xl border p-3.5 text-xs"
@@ -209,6 +259,7 @@ export function ChatArea({
               onRetry={onRetry}
               onHandoff={onHandoff}
               onRememberRule={onRememberRule}
+              onSaveTodo={onSaveTodo}
               onSplitFromHere={onSplitFromHere}
               onBranchFromHere={onBranchFromHere}
               onStop={onStop}

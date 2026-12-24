@@ -3,9 +3,11 @@ import type {
   AgentConfig,
   AgentId,
   Artifact,
+  BriefingSnapshot,
   Conversation,
   EgressIpInfo,
   HubEvent,
+  LedgerTask,
   Memory,
   Message,
   ModelListResult,
@@ -13,7 +15,14 @@ import type {
   OrchestrationRun,
   TaskRun,
 } from "../../../server/types";
-import { api, type BridgeInfo, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
+import {
+  api,
+  type AutostartStatus,
+  type BridgeInfo,
+  type HubSettings,
+  type LocalSkill,
+  type NetworkInfo,
+} from "../api/client";
 
 function sortConversations(list: Conversation[]): Conversation[] {
   return [...list].sort((a, b) => {
@@ -45,6 +54,9 @@ export function useHub() {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [tasks, setTasks] = useState<TaskRun[]>([]);
+  const [ledgerTasks, setLedgerTasks] = useState<LedgerTask[]>([]);
+  const [briefing, setBriefing] = useState<BriefingSnapshot | null>(null);
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [orchestrations, setOrchestrations] = useState<OrchestrationRun[]>([]);
   const [moderatorStatus, setModeratorStatus] = useState<ModeratorStatus>({
     conversationId: "hall",
@@ -77,13 +89,15 @@ export function useHub() {
   }, [showToast]);
 
   const bootstrap = useCallback(async () => {
-    const [aRes, cRes, sRes, nRes, skRes, bRes] = await Promise.all([
+    const [aRes, cRes, sRes, nRes, skRes, bRes, lRes, brRes] = await Promise.all([
       api.listAgents(),
       api.listConversations(),
       api.getSettings(),
       api.networkInfo(),
       api.listSkills(),
       api.bridgeStatus(),
+      api.listLedger("all"),
+      api.getBriefing(),
     ]);
     setAgents(aRes.agents);
     const sorted = sortConversations(cRes.conversations);
@@ -94,6 +108,14 @@ export function useHub() {
     if (nRes.lastEgressIp) setEgressIp(nRes.lastEgressIp);
     setSkills(skRes.skills);
     setBridgeInfo(bRes);
+    setLedgerTasks(lRes.items);
+    setBriefing(brRes.briefing);
+    if (sRes.directLoopback) {
+      void api
+        .getAutostartStatus()
+        .then(setAutostart)
+        .catch(() => {});
+    }
 
     const targetId = sorted.some((c) => c.id === activeIdRef.current) ? activeIdRef.current : sorted[0]?.id ?? "hall";
     setActiveId(targetId);
@@ -118,6 +140,37 @@ export function useHub() {
   useEffect(() => {
     void checkAuth();
   }, [checkAuth]);
+
+  // Clear unread tab title & refresh briefing after long away/sleep when user returns to browser tab
+  useEffect(() => {
+    if (!authenticated) return;
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+      } else {
+        if (document.title.startsWith("(●)")) document.title = "AI 协作室";
+        if (hiddenAt && Date.now() - hiddenAt >= 10 * 60_000) {
+          void Promise.all([api.listLedger("all"), api.getBriefing()])
+            .then(([l, b]) => {
+              setLedgerTasks(l.items);
+              setBriefing(b.briefing);
+            })
+            .catch(() => {});
+        }
+        hiddenAt = 0;
+      }
+    };
+    const onFocus = () => {
+      if (document.title.startsWith("(●)")) document.title = "AI 协作室";
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [authenticated]);
 
   // Live SSE sync across PC & mobile clients
   useEffect(() => {
@@ -235,10 +288,46 @@ export function useHub() {
         });
       } else if (parsed.type === "bridge.changed") {
         setBridgeInfo((prev) => (prev ? { ...prev, ...parsed.status } : null));
+      } else if (parsed.type === "ledger.upsert") {
+        setLedgerTasks((prev) => {
+          const idx = prev.findIndex((t) => t.id === parsed.item.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = parsed.item;
+            return copy;
+          }
+          return [parsed.item, ...prev];
+        });
+      } else if (parsed.type === "ledger.delete") {
+        setLedgerTasks((prev) => prev.filter((t) => t.id !== parsed.id));
+      } else if (parsed.type === "briefing.updated") {
+        setBriefing(parsed.briefing);
+      } else if (parsed.type === "notify") {
+        if (document.hidden) {
+          document.title = `(●) ${parsed.title}`;
+          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+            try {
+              const n = new Notification(parsed.title, { body: parsed.body });
+              n.onclick = () => {
+                window.focus();
+                if (parsed.conversationId && parsed.conversationId !== activeIdRef.current) {
+                  activeIdRef.current = parsed.conversationId;
+                  setActiveId(parsed.conversationId);
+                  void loadConversation(parsed.conversationId);
+                }
+                n.close();
+              };
+            } catch {
+              /* ignore */
+            }
+          }
+        } else {
+          showToast(`${parsed.title}：${parsed.body.slice(0, 60)}`);
+        }
       }
     };
     return () => es.close();
-  }, [authenticated, loadConversation]);
+  }, [authenticated, loadConversation, showToast]);
 
   const selectConversation = useCallback(
     async (id: string) => {
@@ -267,6 +356,18 @@ export function useHub() {
     document.documentElement.dataset.theme = s.theme;
     setNetworkInfo(n);
     setBridgeInfo(b);
+    if (s.directLoopback) {
+      void api
+        .getAutostartStatus()
+        .then(setAutostart)
+        .catch(() => {});
+    }
+  }, []);
+
+  const refreshBriefing = useCallback(async (useAiSummary = false) => {
+    const [b, l] = await Promise.all([api.refreshBriefing(useAiSummary), api.listLedger("all")]);
+    setBriefing(b.briefing);
+    setLedgerTasks(l.items);
   }, []);
 
   const activeConversation = conversations.find((c) => c.id === activeId) ?? conversations[0] ?? null;
@@ -297,6 +398,11 @@ export function useHub() {
     setArtifacts,
     memories,
     tasks,
+    ledgerTasks,
+    briefing,
+    autostart,
+    setAutostart,
+    refreshBriefing,
     orchestrations,
     moderatorStatus,
     toast,

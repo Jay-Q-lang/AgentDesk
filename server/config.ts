@@ -102,6 +102,9 @@ export function defaultConfig(): HubConfig {
     powerOffAllOnBoot: false,
     browserBridgeEnabled: false,
     bridgeToken: crypto.randomBytes(18).toString("hex"),
+    desktopNotifications: true,
+    polishEngine: "doubao",
+    polishMode: "clean",
     orchestration: {
       defaultFacilitator: "doubao",
       facilitatorModel: "",
@@ -187,6 +190,12 @@ export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined):
     ...base.orchestration,
     ...(raw?.orchestration ?? {}),
   };
+  merged.desktopNotifications = typeof raw?.desktopNotifications === "boolean" ? raw.desktopNotifications : true;
+  merged.polishEngine =
+    raw?.polishEngine && (ALL_AGENT_IDS as readonly string[]).includes(raw.polishEngine)
+      ? raw.polishEngine
+      : "doubao";
+  merged.polishMode = raw?.polishMode === "expand" ? "expand" : "clean";
 
   return merged;
 }

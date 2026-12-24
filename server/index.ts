@@ -18,11 +18,13 @@ import { BROWSER_BRIDGE_AGENTS, BrowserBridgeHub } from "./browserBridge.ts";
 import { ChatEngine } from "./chatEngine.ts";
 import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
 import { HubDb } from "./db.ts";
+import { getAutostartStatus, sendDesktopNotification, setAutostartEnabled } from "./desktopNotify.ts";
 import { EventBus } from "./events.ts";
 import { HeartbeatService } from "./heartbeat.ts";
 import { ModeratorEngine } from "./moderator.ts";
 import { discoverNetworkUrls } from "./network.ts";
 import { LeadOrchestrator } from "./orchestrator.ts";
+import { polishText } from "./polish.ts";
 import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
 import { scanLocalSkills } from "./skills.ts";
 import type {
@@ -30,8 +32,10 @@ import type {
   AgentId,
   AgentPowerState,
   AgentRolePreset,
+  LedgerTaskStatus,
   ModeratorConfig,
   OrchestrationDefaults,
+  PolishMode,
 } from "./types.ts";
 
 const MAX_BODY_BYTES = 18 * 1024 * 1024; // 18MB (covers ~12MB base64 file uploads)
@@ -310,6 +314,9 @@ export function createHubServer(options: HubServerOptions = {}) {
           powerOffAllOnBoot: cfg.powerOffAllOnBoot,
           browserBridgeEnabled: cfg.browserBridgeEnabled,
           bridgeToken: direct ? cfg.bridgeToken : undefined,
+          desktopNotifications: cfg.desktopNotifications,
+          polishEngine: cfg.polishEngine,
+          polishMode: cfg.polishMode,
           orchestration: cfg.orchestration,
           accessPin: direct ? cfg.accessPin : undefined,
           directLoopback: direct,
@@ -323,12 +330,18 @@ export function createHubServer(options: HubServerOptions = {}) {
           safeSkillDirs?: string[];
           powerOffAllOnBoot?: boolean;
           browserBridgeEnabled?: boolean;
+          desktopNotifications?: boolean;
+          polishEngine?: AgentId;
+          polishMode?: PolishMode;
           orchestration?: Partial<OrchestrationDefaults>;
           newPin?: string;
         }>(req);
         let next = { ...powerGate.getConfig() };
         if (body.theme === "light" || body.theme === "dark") next.theme = body.theme;
         if (typeof body.powerOffAllOnBoot === "boolean") next.powerOffAllOnBoot = body.powerOffAllOnBoot;
+        if (typeof body.desktopNotifications === "boolean") next.desktopNotifications = body.desktopNotifications;
+        if (body.polishEngine && isAgentId(body.polishEngine)) next.polishEngine = body.polishEngine;
+        if (body.polishMode === "clean" || body.polishMode === "expand") next.polishMode = body.polishMode;
         if (body.orchestration && typeof body.orchestration === "object") {
           next.orchestration = {
             ...next.orchestration,
@@ -936,6 +949,177 @@ export function createHubServer(options: HubServerOptions = {}) {
         const explorerArgs = EXECUTABLE_EXTS.has(ext) ? [`/select,${safePath}`] : [safePath];
         spawn("explorer.exe", explorerArgs, { detached: true, stdio: "ignore", windowsHide: true }).unref();
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // Composer AI Polish (isolated chat_only prompt, respects PowerGate!)
+      if (pathname === "/api/polish" && method === "POST") {
+        const body = await readJson<{ text?: string; mode?: PolishMode; engine?: AgentId }>(req);
+        const result = await polishText(
+          {
+            powerGate,
+            adapterResolver: effectiveAdapterResolver,
+            workDir: powerGate.getConfig().defaultWorkDir,
+            runsDir,
+          },
+          {
+            text: String(body.text ?? ""),
+            mode: body.mode === "expand" ? "expand" : "clean",
+            engine: body.engine && isAgentId(body.engine) ? body.engine : undefined,
+          }
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // Task Ledger CRUD, AI Extract, Snooze & One-Click Resume
+      if (pathname === "/api/ledger" && method === "GET") {
+        const rawFilter = url.searchParams.get("status");
+        const filter = rawFilter === "open" || rawFilter === "done" ? rawFilter : "all";
+        sendJson(res, 200, { items: db.listLedgerTasks(filter) });
+        return;
+      }
+      if (pathname === "/api/ledger" && method === "POST") {
+        const body = await readJson<{
+          title?: string;
+          conversationId?: string | null;
+          sourceMessageId?: string | null;
+          status?: LedgerTaskStatus;
+          assignee?: AgentId | "user" | null;
+          nextAction?: string | null;
+          blocker?: string | null;
+          staleAfterHours?: number;
+        }>(req);
+        const item = db.insertLedgerTask({
+          title: String(body.title ?? ""),
+          conversationId: body.conversationId ?? null,
+          sourceMessageId: body.sourceMessageId ?? null,
+          status: body.status,
+          assignee: body.assignee ?? null,
+          nextAction: body.nextAction ?? null,
+          blocker: body.blocker ?? null,
+          staleAfterHours: body.staleAfterHours,
+        });
+        events.publish({ type: "ledger.upsert", item });
+        sendJson(res, 201, { item });
+        return;
+      }
+      if (pathname === "/api/ledger/extract" && method === "POST") {
+        const body = await readJson<{ conversationId?: string }>(req);
+        const result = await heartbeat.extractTasksFromConversation(body.conversationId || "hall");
+        sendJson(res, 200, result);
+        return;
+      }
+      const ledgerSnoozeMatch = /^\/api\/ledger\/([^/]+)\/snooze$/.exec(pathname);
+      if (ledgerSnoozeMatch && method === "POST") {
+        const id = decodeURIComponent(ledgerSnoozeMatch[1]);
+        const body = await readJson<{ hours?: number }>(req).catch(() => ({} as { hours?: number }));
+        const hours = typeof body.hours === "number" && Number.isFinite(body.hours) ? Math.max(1, Math.min(168, body.hours)) : 24;
+        const snoozedUntil = new Date(Date.now() + hours * 3600_000).toISOString();
+        const item = db.updateLedgerTask(id, { snoozedUntil });
+        if (!item) {
+          sendJson(res, 404, { error: "任务不存在" });
+          return;
+        }
+        events.publish({ type: "ledger.upsert", item });
+        sendJson(res, 200, { item });
+        return;
+      }
+      const ledgerResumeMatch = /^\/api\/ledger\/([^/]+)\/resume$/.exec(pathname);
+      if (ledgerResumeMatch && method === "POST") {
+        const id = decodeURIComponent(ledgerResumeMatch[1]);
+        const body = await readJson<{ conversationId?: string }>(req).catch(() => ({} as { conversationId?: string }));
+        const result = await heartbeat.resumeLedgerTask(id, body.conversationId);
+        void result.done.catch(() => {});
+        sendJson(res, 202, { item: result.item, conversationId: result.conversationId, targets: result.targets });
+        return;
+      }
+      const ledgerItemMatch = /^\/api\/ledger\/([^/]+)$/.exec(pathname);
+      if (ledgerItemMatch) {
+        const id = decodeURIComponent(ledgerItemMatch[1]);
+        if (method === "PATCH") {
+          const body = await readJson<{
+            title?: string;
+            status?: LedgerTaskStatus;
+            assignee?: AgentId | "user" | null;
+            nextAction?: string | null;
+            blocker?: string | null;
+            snoozedUntil?: string | null;
+            staleAfterHours?: number;
+          }>(req);
+          const item = db.updateLedgerTask(id, body);
+          if (!item) {
+            sendJson(res, 404, { error: "任务不存在" });
+            return;
+          }
+          events.publish({ type: "ledger.upsert", item });
+          sendJson(res, 200, { item });
+          return;
+        }
+        if (method === "DELETE") {
+          db.deleteLedgerTask(id);
+          events.publish({ type: "ledger.delete", id });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // Wake-Up Morning Briefing & Clarify Today's Focus
+      if (pathname === "/api/briefing" && method === "GET") {
+        sendJson(res, 200, heartbeat.getBriefingPayload());
+        return;
+      }
+      if (pathname === "/api/briefing/refresh" && method === "POST") {
+        const body = await readJson<{ useAiSummary?: boolean; notify?: boolean }>(req).catch(() => ({} as { useAiSummary?: boolean; notify?: boolean }));
+        await heartbeat.generateBriefing("manual", {
+          useAiSummary: body.useAiSummary !== false,
+          notify: Boolean(body.notify),
+        });
+        sendJson(res, 200, heartbeat.getBriefingPayload());
+        return;
+      }
+      if (pathname === "/api/briefing/dismiss" && method === "POST") {
+        const briefing = heartbeat.dismissBriefing();
+        sendJson(res, 200, { briefing });
+        return;
+      }
+      if (pathname === "/api/briefing/clarify" && method === "POST") {
+        const body = await readJson<{ conversationId?: string }>(req).catch(() => ({} as { conversationId?: string }));
+        const resClarify = await heartbeat.clarifyTodayFocus(body.conversationId || "hall");
+        sendJson(res, 200, resClarify);
+        return;
+      }
+
+      // Desktop Notification Test & Windows Auto-Start Toggle (strictly direct loopback!)
+      if (pathname === "/api/notify/test" && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "测试桌面提醒仅允许本机操作" });
+          return;
+        }
+        const title = "☀️ AI 协作室 · 右下角提醒测试成功";
+        const body = "当主理人主动巡检或电脑唤醒补跑早报时，就会在这里轻声提醒你。";
+        events.publish({ type: "notify", title, body, kind: "briefing" });
+        sendDesktopNotification(title, body);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (pathname === "/api/autostart/status" && method === "GET") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "仅允许本机查看开机自启状态" });
+          return;
+        }
+        sendJson(res, 200, getAutostartStatus());
+        return;
+      }
+      if (pathname === "/api/autostart" && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "修改开机自启仅允许本机操作" });
+          return;
+        }
+        const body = await readJson<{ enabled?: boolean }>(req);
+        const actualPort = (server.address() as { port?: number } | null)?.port ?? port;
+        const status = setAutostartEnabled(Boolean(body.enabled), actualPort);
+        sendJson(res, 200, status);
         return;
       }
 

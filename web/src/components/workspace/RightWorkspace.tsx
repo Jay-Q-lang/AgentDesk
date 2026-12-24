@@ -1,22 +1,37 @@
 import { useEffect, useState } from "react";
 import {
   Brain,
+  Check,
+  CheckSquare,
   ChevronRight,
   ClipboardList,
+  Clock,
   FolderClock,
   Maximize2,
   Megaphone,
   MessageCircle,
   Minimize2,
   Pencil,
+  Play,
   Plus,
+  RotateCcw,
+  ScanSearch,
   Terminal,
   Trash2,
   Users,
   Wrench,
   X,
 } from "lucide-react";
-import type { AgentConfig, AgentId, Artifact, Conversation, Memory, Message, TaskRun } from "../../../../server/types";
+import type {
+  AgentConfig,
+  AgentId,
+  Artifact,
+  Conversation,
+  LedgerTask,
+  Memory,
+  Message,
+  TaskRun,
+} from "../../../../server/types";
 import { api, type BridgeInfo, type LocalSkill, type RecentFileEntry } from "../../api/client";
 import { AgentBrandIcon } from "../PowerPopover";
 import { ArtifactFileIcon } from "../chat/MessageBubble";
@@ -39,6 +54,7 @@ export function RightWorkspace({
   artifacts,
   memories,
   tasks,
+  ledgerTasks,
   skills,
   openTabs,
   activeTabId,
@@ -48,6 +64,12 @@ export function RightWorkspace({
   onSelectTab,
   onAddMemory,
   onDeleteMemory,
+  onAddLedgerTask,
+  onResumeLedgerTask,
+  onSnoozeLedgerTask,
+  onToggleLedgerDone,
+  onDeleteLedgerTask,
+  onExtractLedgerTasks,
   onSaveBoard,
   onOpenDm,
   onSelectSkill,
@@ -63,6 +85,7 @@ export function RightWorkspace({
   artifacts: Artifact[];
   memories: Memory[];
   tasks: TaskRun[];
+  ledgerTasks: LedgerTask[];
   skills: LocalSkill[];
   openTabs: Artifact[];
   activeTabId: string; // "summary" or artifact.id
@@ -72,6 +95,12 @@ export function RightWorkspace({
   onSelectTab: (tabId: string) => void;
   onAddMemory: (scope: "global" | "conversation", content: string) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
+  onAddLedgerTask: (title: string, nextAction?: string) => Promise<void>;
+  onResumeLedgerTask: (task: LedgerTask) => Promise<void>;
+  onSnoozeLedgerTask: (task: LedgerTask) => Promise<void>;
+  onToggleLedgerDone: (task: LedgerTask) => Promise<void>;
+  onDeleteLedgerTask: (id: string) => Promise<void>;
+  onExtractLedgerTasks: () => Promise<void>;
   onSaveBoard: (board: string) => Promise<void>;
   onOpenDm: (agentId: AgentId) => void;
   onSelectSkill: (skill: LocalSkill) => void;
@@ -83,6 +112,11 @@ export function RightWorkspace({
   const [memScope, setMemScope] = useState<"conversation" | "global">("conversation");
   const [editingBoard, setEditingBoard] = useState(false);
   const [boardDraft, setBoardDraft] = useState("");
+  const [addingLedger, setAddingLedger] = useState(false);
+  const [ledgerTitle, setLedgerTitle] = useState("");
+  const [ledgerNext, setLedgerNext] = useState("");
+  const [showDoneLedger, setShowDoneLedger] = useState(false);
+  const [extractingLedger, setExtractingLedger] = useState(false);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [recentOpen, setRecentOpen] = useState(false);
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
@@ -297,6 +331,192 @@ export function RightWorkspace({
                 主理人会后总结会自动贴在这里，也可点右上角铅笔手动钉住目标与结论。
               </div>
             )}
+          </section>
+
+          {/* 0a2. Muse Task Ledger (Persistent Follow-Up & Stale Tracking) */}
+          <section className="border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
+            <div className="mb-2 flex items-center justify-between gap-1">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                <CheckSquare size={12} style={{ color: "#D97706" }} />
+                任务账本（{ledgerTasks.filter((t) => t.status !== "done").length} 待办）
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={extractingLedger}
+                  onClick={() => {
+                    setExtractingLedger(true);
+                    void onExtractLedgerTasks().finally(() => setExtractingLedger(false));
+                  }}
+                  title="让主理人扫一眼当前聊天，自动抓未完成待办进账本"
+                  className="rounded-md p-1 hover:bg-[var(--hub-surface-hover)] disabled:opacity-50"
+                  style={{ color: "var(--hub-text-secondary)" }}
+                >
+                  <ScanSearch size={12} className={extractingLedger ? "animate-pulse" : ""} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddingLedger((v) => !v)}
+                  title="记一条新待办"
+                  className="rounded-md p-1 hover:bg-[var(--hub-surface-hover)]"
+                  style={{ color: "var(--hub-text-secondary)" }}
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+            </div>
+
+            {addingLedger && (
+              <div className="mb-2 space-y-1.5 rounded-xl border p-2" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                <input
+                  autoFocus
+                  value={ledgerTitle}
+                  onChange={(e) => setLedgerTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && ledgerTitle.trim()) {
+                      void onAddLedgerTask(ledgerTitle.trim(), ledgerNext.trim() || undefined).then(() => {
+                        setLedgerTitle("");
+                        setLedgerNext("");
+                        setAddingLedger(false);
+                      });
+                    }
+                  }}
+                  placeholder="任务标题（如：测高音降调推理）"
+                  className="w-full bg-transparent text-xs outline-none"
+                />
+                <input
+                  value={ledgerNext}
+                  onChange={(e) => setLedgerNext(e.target.value)}
+                  placeholder="下一步最小动作（可选）"
+                  className="w-full bg-transparent text-[11px] outline-none"
+                  style={{ color: "var(--hub-text-secondary)" }}
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAddingLedger(false)}
+                    className="rounded-lg px-2 py-0.5 text-[11px]"
+                    style={{ color: "var(--hub-text-muted)" }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!ledgerTitle.trim()}
+                    onClick={() => {
+                      if (!ledgerTitle.trim()) return;
+                      void onAddLedgerTask(ledgerTitle.trim(), ledgerNext.trim() || undefined).then(() => {
+                        setLedgerTitle("");
+                        setLedgerNext("");
+                        setAddingLedger(false);
+                      });
+                    }}
+                    className="rounded-lg px-2.5 py-0.5 text-[11px] font-medium text-white disabled:opacity-45"
+                    style={{ background: "var(--hub-accent)" }}
+                  >
+                    记入
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {(() => {
+              const visible = showDoneLedger ? ledgerTasks : ledgerTasks.filter((t) => t.status !== "done");
+              const doneCount = ledgerTasks.filter((t) => t.status === "done").length;
+              if (visible.length === 0) {
+                return (
+                  <p className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                    暂无待办。点消息下方「📌 记待办」、输入 /待办，或点右上角 🔍 自动提炼。
+                  </p>
+                );
+              }
+              return (
+                <div className="space-y-1.5">
+                  {visible.slice(0, 12).map((t) => {
+                    const isDone = t.status === "done";
+                    const snoozed = Boolean(t.snoozedUntil && Date.parse(t.snoozedUntil) > Date.now());
+                    return (
+                      <div
+                        key={t.id}
+                        className="group rounded-xl border px-2.5 py-2"
+                        style={{
+                          borderColor: "var(--hub-border-subtle)",
+                          background: "var(--hub-surface-soft)",
+                          opacity: isDone ? 0.65 : 1,
+                        }}
+                      >
+                        <div className="flex items-start justify-between gap-1.5">
+                          <div className="min-w-0 flex-1">
+                            <div className={`font-medium leading-snug ${isDone ? "line-through" : ""}`} style={{ color: "var(--hub-text)" }}>
+                              {t.title}
+                            </div>
+                            {(t.nextAction || snoozed) && (
+                              <div className="mt-0.5 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                                {snoozed ? "⏰ 已推迟至明天" : t.nextAction}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteLedgerTask(t.id)}
+                            className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                            style={{ color: "var(--hub-text-muted)" }}
+                            title="删除任务"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                        <div className="mt-1.5 flex items-center gap-1">
+                          {!isDone && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void onResumeLedgerTask(t)}
+                                className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-white"
+                                style={{ background: "var(--hub-accent)" }}
+                                title="把任务接回群聊继续推进"
+                              >
+                                <Play size={9} fill="currentColor" />
+                                继续
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void onSnoozeLedgerTask(t)}
+                                className="inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px]"
+                                style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
+                                title="推迟 24 小时"
+                              >
+                                <Clock size={9} />
+                                明天
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void onToggleLedgerDone(t)}
+                            className="inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px]"
+                            style={{ borderColor: "var(--hub-border)", color: isDone ? "var(--hub-text-secondary)" : "var(--hub-emerald)" }}
+                          >
+                            {isDone ? <RotateCcw size={9} /> : <Check size={9} />}
+                            {isDone ? "重开" : "完成"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {doneCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDoneLedger((v) => !v)}
+                      className="text-[10.5px] hover:underline"
+                      style={{ color: "var(--hub-text-muted)" }}
+                    >
+                      {showDoneLedger ? "隐藏已完成" : `查看已完成 (${doneCount})`}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </section>
 
           {/* 0b. QQ-style Group Member List with live status & 1v1 DM button */}

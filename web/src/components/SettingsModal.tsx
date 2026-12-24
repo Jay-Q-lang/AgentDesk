@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Bell,
   Brain,
   Check,
   Copy,
@@ -10,6 +11,7 @@ import {
   Moon,
   Palette,
   Plus,
+  Power,
   RefreshCw,
   Search,
   Shield,
@@ -31,7 +33,15 @@ import type {
   Memory,
   ModelListResult,
 } from "../../../server/types";
-import { api, copyText, type BridgeInfo, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
+import {
+  api,
+  copyText,
+  type AutostartStatus,
+  type BridgeInfo,
+  type HubSettings,
+  type LocalSkill,
+  type NetworkInfo,
+} from "../api/client";
 import { AgentBrandIcon, CaptainAvatar } from "./PowerPopover";
 
 export type SettingsSection = "agents" | "bridge" | "orchestration" | "mobile" | "memory" | "workspace" | "appearance";
@@ -53,6 +63,8 @@ export function SettingsModal({
   settings,
   networkInfo,
   bridgeInfo,
+  autostart,
+  onToggleAutostart,
   agents,
   modelsByAgent,
   memories,
@@ -78,6 +90,8 @@ export function SettingsModal({
   settings: HubSettings | null;
   networkInfo: NetworkInfo | null;
   bridgeInfo: BridgeInfo | null;
+  autostart: AutostartStatus | null;
+  onToggleAutostart: (enabled: boolean) => Promise<void>;
   agents: AgentConfig[];
   modelsByAgent: Partial<Record<AgentId, ModelListResult>>;
   memories: Memory[];
@@ -783,6 +797,94 @@ export function SettingsModal({
                       }
                     />
                   </label>
+                </div>
+
+                <div className="rounded-2xl border p-4 space-y-3" style={{ borderColor: "var(--hub-border)" }}>
+                  <div className="flex items-center gap-2 font-semibold">
+                    <Bell size={14} style={{ color: "#D97706" }} />
+                    <span>开机自启 · 唤醒补跑早报 · 右下角提醒</span>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-3">
+                    <div>
+                      <div className="font-medium">Windows 右下角系统桌面提醒</div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                        主动巡检发现可帮你的事，或电脑休眠唤醒检测到停滞待办时，在屏幕右下角轻声弹窗提醒（不抢焦点）
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.desktopNotifications !== false}
+                      onChange={async () => {
+                        await api.patchSettings({ desktopNotifications: !(settings.desktopNotifications !== false) });
+                        await onRefreshSettings();
+                      }}
+                    />
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {settings.directLoopback && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await api.testDesktopNotify();
+                            onToast("已发送一条测试通知，留意电脑屏幕右下角");
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : "测试失败");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
+                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+                      >
+                        <Bell size={12} style={{ color: "#D97706" }} />
+                        测试弹一条右下角提醒
+                      </button>
+                    )}
+
+                    {typeof Notification !== "undefined" && Notification.permission !== "granted" && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const p = await Notification.requestPermission();
+                          onToast(p === "granted" ? "已授权浏览器桌面通知" : "浏览器通知未授权，仍会使用 Windows 原生提醒");
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
+                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+                      >
+                        开启浏览器标签页提醒权限
+                      </button>
+                    )}
+                  </div>
+
+                  {settings.directLoopback && autostart?.supported && (
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 border-t pt-3"
+                      style={{ borderColor: "var(--hub-border-subtle)" }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <Power size={13} style={{ color: autostart.enabled ? "var(--hub-emerald)" : "var(--hub-text-muted)" }} />
+                          <span>开机自动后台静默启动 Hub（唤醒即补跑早报）</span>
+                        </div>
+                        <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                          写入当前用户启动目录（无黑框、免管理员权限、随时可关）。重启后国外 AI 仍强制默认断电，仅国内主理人做早报与巡检。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void onToggleAutostart(!autostart.enabled)}
+                        className="shrink-0 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors"
+                        style={
+                          autostart.enabled
+                            ? { borderColor: "var(--hub-emerald)", background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
+                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text-secondary)" }
+                        }
+                      >
+                        {autostart.enabled ? "已开启 · 点此关闭" : "一键开启开机自启"}
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="rounded-2xl border p-4 space-y-2.5" style={{ borderColor: "var(--hub-border)" }}>

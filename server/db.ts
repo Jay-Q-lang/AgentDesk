@@ -10,6 +10,8 @@ import type {
   ArtifactKind,
   Conversation,
   HallArchive,
+  LedgerTask,
+  LedgerTaskStatus,
   Memory,
   Message,
   MessageRole,
@@ -113,6 +115,20 @@ export interface InsertTaskInput {
   title: string;
   status: TaskRun["status"];
   logPath?: string | null;
+}
+
+export interface InsertLedgerTaskInput {
+  id?: string;
+  conversationId?: string | null;
+  sourceMessageId?: string | null;
+  title: string;
+  status?: LedgerTaskStatus;
+  assignee?: AgentId | "user" | null;
+  nextAction?: string | null;
+  blocker?: string | null;
+  snoozedUntil?: string | null;
+  staleAfterHours?: number;
+  lastTouchedAt?: string;
 }
 
 export class HubDb {
@@ -237,6 +253,30 @@ export class HubDb {
         last_message_id TEXT,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (conversation_id, agent_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS ledger_tasks (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT,
+        source_message_id TEXT,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'todo',
+        assignee TEXT,
+        next_action TEXT,
+        blocker TEXT,
+        snoozed_until TEXT,
+        stale_after_hours REAL NOT NULL DEFAULT 18,
+        last_touched_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ledger_tasks_status ON ledger_tasks(status, updated_at);
+
+      CREATE TABLE IF NOT EXISTS kv_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
 
@@ -855,5 +895,139 @@ export class HubDb {
         id
       );
     return this.getOrchestration(id);
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM kv_meta WHERE key = ?").get(key) as { value?: unknown } | undefined;
+    return typeof row?.value === "string" ? row.value : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO kv_meta (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, value, ts);
+  }
+
+  private mapLedgerTask(row: Record<string, unknown>): LedgerTask {
+    const rawStatus = String(row.status || "todo");
+    const status: LedgerTaskStatus =
+      rawStatus === "doing" || rawStatus === "stuck" || rawStatus === "done" ? rawStatus : "todo";
+    return {
+      id: String(row.id),
+      conversationId: row.conversation_id ? String(row.conversation_id) : null,
+      sourceMessageId: row.source_message_id ? String(row.source_message_id) : null,
+      title: String(row.title),
+      status,
+      assignee: row.assignee ? (String(row.assignee) as AgentId | "user") : null,
+      nextAction: row.next_action ? String(row.next_action) : null,
+      blocker: row.blocker ? String(row.blocker) : null,
+      snoozedUntil: row.snoozed_until ? String(row.snoozed_until) : null,
+      staleAfterHours: typeof row.stale_after_hours === "number" && row.stale_after_hours > 0 ? row.stale_after_hours : 18,
+      lastTouchedAt: String(row.last_touched_at),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  insertLedgerTask(input: InsertLedgerTaskInput): LedgerTask {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    const title = input.title.trim().slice(0, 160);
+    if (!title) throw new Error("任务标题不能为空");
+    const status: LedgerTaskStatus = input.status ?? "todo";
+    const staleAfterHours =
+      typeof input.staleAfterHours === "number" && Number.isFinite(input.staleAfterHours) && input.staleAfterHours > 0
+        ? Math.min(720, Math.max(1, input.staleAfterHours))
+        : 18;
+    const touched = input.lastTouchedAt ?? ts;
+    this.db
+      .prepare(
+        `INSERT INTO ledger_tasks
+         (id, conversation_id, source_message_id, title, status, assignee, next_action, blocker, snoozed_until, stale_after_hours, last_touched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.conversationId ?? null,
+        input.sourceMessageId ?? null,
+        title,
+        status,
+        input.assignee ?? null,
+        input.nextAction?.trim() || null,
+        input.blocker?.trim() || null,
+        input.snoozedUntil ?? null,
+        staleAfterHours,
+        touched,
+        ts,
+        ts
+      );
+    return this.getLedgerTask(id)!;
+  }
+
+  getLedgerTask(id: string): LedgerTask | null {
+    const row = this.db.prepare("SELECT * FROM ledger_tasks WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapLedgerTask(row) : null;
+  }
+
+  listLedgerTasks(filter: "all" | "open" | "done" = "all"): LedgerTask[] {
+    let sql = "SELECT * FROM ledger_tasks";
+    if (filter === "open") sql += " WHERE status != 'done'";
+    else if (filter === "done") sql += " WHERE status = 'done'";
+    sql += " ORDER BY CASE status WHEN 'stuck' THEN 0 WHEN 'doing' THEN 1 WHEN 'todo' THEN 2 ELSE 3 END, last_touched_at ASC";
+    const rows = this.db.prepare(sql).all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapLedgerTask(r));
+  }
+
+  updateLedgerTask(
+    id: string,
+    patch: Partial<{
+      title: string;
+      status: LedgerTaskStatus;
+      assignee: AgentId | "user" | null;
+      nextAction: string | null;
+      blocker: string | null;
+      snoozedUntil: string | null;
+      staleAfterHours: number;
+      lastTouchedAt: string;
+    }>
+  ): LedgerTask | null {
+    const cur = this.getLedgerTask(id);
+    if (!cur) return null;
+    const ts = nowIso();
+    const nextTitle = patch.title !== undefined ? patch.title.trim().slice(0, 160) || cur.title : cur.title;
+    const nextStatus = patch.status ?? cur.status;
+    const nextAssignee = patch.assignee !== undefined ? patch.assignee : cur.assignee ?? null;
+    const nextAction = patch.nextAction !== undefined ? (patch.nextAction?.trim() || null) : cur.nextAction ?? null;
+    const nextBlocker = patch.blocker !== undefined ? (patch.blocker?.trim() || null) : cur.blocker ?? null;
+    const nextSnooze = patch.snoozedUntil !== undefined ? patch.snoozedUntil : cur.snoozedUntil ?? null;
+    const nextStale =
+      typeof patch.staleAfterHours === "number" && Number.isFinite(patch.staleAfterHours) && patch.staleAfterHours > 0
+        ? Math.min(720, Math.max(1, patch.staleAfterHours))
+        : cur.staleAfterHours;
+    // Only snoozing alone should NOT falsely make a stalled task look recently worked on
+    const meaningfulTouch =
+      patch.lastTouchedAt !== undefined ||
+      patch.status !== undefined ||
+      patch.title !== undefined ||
+      patch.nextAction !== undefined ||
+      patch.blocker !== undefined;
+    const nextTouched = patch.lastTouchedAt ?? (meaningfulTouch ? ts : cur.lastTouchedAt);
+
+    this.db
+      .prepare(
+        `UPDATE ledger_tasks
+         SET title = ?, status = ?, assignee = ?, next_action = ?, blocker = ?, snoozed_until = ?, stale_after_hours = ?, last_touched_at = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(nextTitle, nextStatus, nextAssignee, nextAction, nextBlocker, nextSnooze, nextStale, nextTouched, ts, id);
+    return this.getLedgerTask(id);
+  }
+
+  deleteLedgerTask(id: string): void {
+    this.db.prepare("DELETE FROM ledger_tasks WHERE id = ?").run(id);
   }
 }

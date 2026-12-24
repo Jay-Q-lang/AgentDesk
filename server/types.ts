@@ -41,6 +41,37 @@ export interface BrowserBridgeStatus {
   lastSeenAt: string | null;
 }
 
+export type PolishMode = "clean" | "expand";
+
+export type LedgerTaskStatus = "todo" | "doing" | "stuck" | "done";
+
+export interface LedgerTask {
+  id: string;
+  conversationId?: string | null;
+  sourceMessageId?: string | null;
+  title: string;
+  status: LedgerTaskStatus;
+  assignee?: AgentId | "user" | null;
+  nextAction?: string | null;
+  blocker?: string | null;
+  snoozedUntil?: string | null;
+  staleAfterHours: number;
+  lastTouchedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type BriefingReason = "boot" | "wake" | "daily" | "manual";
+
+export interface BriefingSnapshot {
+  generatedAt: string;
+  reason: BriefingReason;
+  summary: string;
+  stalledCount: number;
+  openCount: number;
+  dismissedAt?: string | null;
+}
+
 export interface HubConfig {
   version: number;
   theme: "light" | "dark";
@@ -50,6 +81,9 @@ export interface HubConfig {
   powerOffAllOnBoot: boolean;
   browserBridgeEnabled: boolean;
   bridgeToken: string;
+  desktopNotifications: boolean;
+  polishEngine: AgentId;
+  polishMode: PolishMode;
   orchestration: OrchestrationDefaults;
   accessPin: string;
   pinHash: string;
@@ -279,4 +313,8 @@ export type HubEvent =
   | { type: "agents.changed"; agents: AgentConfig[] }
   | { type: "moderator.status"; status: ModeratorStatus }
   | { type: "orchestration.upsert"; orchestration: OrchestrationRun }
-  | { type: "bridge.changed"; status: BrowserBridgeStatus };
+  | { type: "bridge.changed"; status: BrowserBridgeStatus }
+  | { type: "ledger.upsert"; item: LedgerTask }
+  | { type: "ledger.delete"; id: string }
+  | { type: "briefing.updated"; briefing: BriefingSnapshot }
+  | { type: "notify"; title: string; body: string; conversationId?: string; kind: "heartbeat" | "briefing" | "stale" };

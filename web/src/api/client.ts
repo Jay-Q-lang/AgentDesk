@@ -5,9 +5,12 @@ import type {
   AgentPowerState,
   AgentRolePreset,
   Artifact,
+  BriefingSnapshot,
   BrowserBridgeStatus,
   Conversation,
   EgressIpInfo,
+  LedgerTask,
+  LedgerTaskStatus,
   Memory,
   Message,
   ModelListResult,
@@ -15,6 +18,7 @@ import type {
   ModeratorStatus,
   OrchestrationDefaults,
   OrchestrationRun,
+  PolishMode,
   TaskRun,
 } from "../../../server/types";
 
@@ -43,9 +47,36 @@ export interface HubSettings {
   powerOffAllOnBoot: boolean;
   browserBridgeEnabled: boolean;
   bridgeToken?: string;
+  desktopNotifications: boolean;
+  polishEngine: AgentId;
+  polishMode: PolishMode;
   orchestration: OrchestrationDefaults;
   accessPin?: string;
   directLoopback: boolean;
+}
+
+export interface BriefingPayload {
+  briefing: BriefingSnapshot;
+  openTasks: LedgerTask[];
+  stalledTasks: LedgerTask[];
+  snoozedCount: number;
+}
+
+export interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+  launcherPath: string;
+  scriptPath: string;
+  scriptExists: boolean;
+}
+
+export interface PolishResponse {
+  original: string;
+  polished: string;
+  engine: AgentId;
+  mode: PolishMode;
+  model: string | null;
+  durationMs: number;
 }
 
 export interface BridgeInfo extends BrowserBridgeStatus {
@@ -142,6 +173,9 @@ export const api = {
     safeSkillDirs?: string[];
     powerOffAllOnBoot?: boolean;
     browserBridgeEnabled?: boolean;
+    desktopNotifications?: boolean;
+    polishEngine?: AgentId;
+    polishMode?: PolishMode;
     orchestration?: Partial<OrchestrationDefaults>;
     newPin?: string;
   }) => req<{ ok: boolean; agents?: AgentConfig[] }>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
@@ -321,4 +355,71 @@ export const api = {
   listSkills: () => req<{ skills: LocalSkill[] }>("/api/skills"),
   getTaskLog: (taskId: string, convId: string) =>
     req<{ log: string }>(`/api/tasks/${encodeURIComponent(taskId)}/log?conversationId=${encodeURIComponent(convId)}`),
+
+  polish: (input: { text: string; mode?: PolishMode; engine?: AgentId }) =>
+    req<PolishResponse>("/api/polish", { method: "POST", body: JSON.stringify(input) }),
+
+  listLedger: (status: "all" | "open" | "done" = "all") =>
+    req<{ items: LedgerTask[] }>(`/api/ledger?status=${status}`),
+  addLedgerTask: (input: {
+    title: string;
+    conversationId?: string | null;
+    sourceMessageId?: string | null;
+    assignee?: AgentId | "user" | null;
+    nextAction?: string | null;
+    blocker?: string | null;
+    staleAfterHours?: number;
+  }) => req<{ item: LedgerTask }>("/api/ledger", { method: "POST", body: JSON.stringify(input) }),
+  updateLedgerTask: (
+    id: string,
+    patch: {
+      title?: string;
+      status?: LedgerTaskStatus;
+      assignee?: AgentId | "user" | null;
+      nextAction?: string | null;
+      blocker?: string | null;
+      snoozedUntil?: string | null;
+      staleAfterHours?: number;
+    }
+  ) =>
+    req<{ item: LedgerTask }>(`/api/ledger/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteLedgerTask: (id: string) =>
+    req<{ ok: boolean }>(`/api/ledger/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  snoozeLedgerTask: (id: string, hours = 24) =>
+    req<{ item: LedgerTask }>(`/api/ledger/${encodeURIComponent(id)}/snooze`, {
+      method: "POST",
+      body: JSON.stringify({ hours }),
+    }),
+  resumeLedgerTask: (id: string, conversationId?: string) =>
+    req<{ item: LedgerTask; conversationId: string; targets: AgentId[] }>(
+      `/api/ledger/${encodeURIComponent(id)}/resume`,
+      { method: "POST", body: JSON.stringify({ conversationId }) }
+    ),
+  extractLedgerTasks: (conversationId: string) =>
+    req<{ created: LedgerTask[]; totalOpen: number }>("/api/ledger/extract", {
+      method: "POST",
+      body: JSON.stringify({ conversationId }),
+    }),
+
+  getBriefing: () => req<BriefingPayload>("/api/briefing"),
+  refreshBriefing: (useAiSummary = true) =>
+    req<BriefingPayload>("/api/briefing/refresh", {
+      method: "POST",
+      body: JSON.stringify({ useAiSummary }),
+    }),
+  dismissBriefing: () =>
+    req<{ briefing: BriefingSnapshot }>("/api/briefing/dismiss", { method: "POST", body: "{}" }),
+  clarifyToday: (conversationId: string) =>
+    req<{ posted: boolean; message: string }>("/api/briefing/clarify", {
+      method: "POST",
+      body: JSON.stringify({ conversationId }),
+    }),
+
+  testDesktopNotify: () => req<{ ok: boolean }>("/api/notify/test", { method: "POST", body: "{}" }),
+  getAutostartStatus: () => req<AutostartStatus>("/api/autostart/status"),
+  setAutostart: (enabled: boolean) =>
+    req<AutostartStatus>("/api/autostart", { method: "POST", body: JSON.stringify({ enabled }) }),
 };

@@ -1,5 +1,6 @@
 import {
   BookmarkPlus,
+  CheckSquare,
   Cpu,
   FolderKanban,
   GitBranch,
@@ -28,6 +29,7 @@ export const BUILTIN_SLASH_COMMANDS: SlashItem[] = [
   { id: "cmd:artifacts", command: "/产物", label: "/产物", description: "展开右侧对话资料与产物预览栏", kind: "command" },
   { id: "cmd:model", command: "/模型", label: "/模型", description: "打开电源总闸切换 AI 模式与模型", kind: "command" },
   { id: "cmd:memory", command: "/记忆 ", label: "/记忆 <内容>", description: "快速写入一条本话题长期记忆", kind: "command" },
+  { id: "cmd:todo", command: "/待办 ", label: "/待办 <任务>", description: "快速记进任务账本（停滞时早报与右下角自动提醒）", kind: "command" },
   { id: "cmd:ip", command: "/ip", label: "/ip", description: "手动查询当前电脑出口 IP 与地区", kind: "command" },
 ];
 
@@ -59,6 +61,7 @@ function CommandIcon({ id }: { id: string }) {
   if (id === "cmd:artifacts") return <FolderKanban size={14} style={{ color: "var(--hub-emerald)" }} />;
   if (id === "cmd:model") return <Cpu size={14} style={{ color: "var(--hub-warn)" }} />;
   if (id === "cmd:memory") return <BookmarkPlus size={14} style={{ color: "var(--hub-accent)" }} />;
+  if (id === "cmd:todo") return <CheckSquare size={14} style={{ color: "#D97706" }} />;
   if (id === "cmd:ip") return <Globe size={14} style={{ color: "var(--hub-emerald)" }} />;
   return <Wrench size={14} style={{ color: "var(--hub-text-secondary)" }} />;
 }

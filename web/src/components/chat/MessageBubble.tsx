@@ -10,6 +10,7 @@ import {
   FileText,
   GitBranch,
   MessageSquareQuote,
+  Pin,
   Presentation,
   RotateCcw,
   Scissors,
@@ -57,6 +58,7 @@ export function MessageBubble({
   onRetry,
   onHandoff,
   onRememberRule,
+  onSaveTodo,
   onSplitFromHere,
   onBranchFromHere,
   onStop,
@@ -72,6 +74,7 @@ export function MessageBubble({
   onRetry: (msg: Message) => void;
   onHandoff: (msg: Message, targetAgentId: "doubao" | "workbuddy") => void;
   onRememberRule: (msg: Message) => void;
+  onSaveTodo: (msg: Message) => void;
   onSplitFromHere: (msg: Message) => void;
   onBranchFromHere: (msg: Message) => void;
   onStop: (msgId: string) => void;
@@ -152,8 +155,20 @@ export function MessageBubble({
           )}
           {message.content && <div className="whitespace-pre-wrap break-words">{message.content}</div>}
         </div>
-        {isHall && (
-          <div className="mt-1 flex items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100">
+        <div className="mt-1 flex items-center gap-3 opacity-0 transition-opacity group-hover:opacity-100">
+          {message.content && (
+            <button
+              type="button"
+              onClick={() => onSaveTodo(message)}
+              className="inline-flex items-center gap-1 text-[11px] hover:underline"
+              style={{ color: "var(--hub-text-muted)" }}
+              title="把这句话一键记进任务账本，停滞时自动提醒"
+            >
+              <Pin size={11} />
+              记待办
+            </button>
+          )}
+          {isHall && (
             <button
               type="button"
               onClick={() => onSplitFromHere(message)}
@@ -163,8 +178,8 @@ export function MessageBubble({
               <Scissors size={11} />
               从这里拆为独立话题
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     );
   }
@@ -429,6 +444,18 @@ export function MessageBubble({
                 >
                   <Zap size={11} />
                   交给干将
+                </button>
+              )}
+              {message.content && (
+                <button
+                  type="button"
+                  onClick={() => onSaveTodo(message)}
+                  className="inline-flex items-center gap-1 hover:text-amber-600"
+                  style={{ color: "var(--hub-text-muted)" }}
+                  title="把这条内容一键记进任务账本，后续自动跟进提醒"
+                >
+                  <Pin size={11} />
+                  记待办
                 </button>
               )}
               {message.content && (
