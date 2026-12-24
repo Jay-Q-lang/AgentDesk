@@ -171,3 +171,31 @@ test("ChatEngine rejects @mentioning only offline AI instead of broadcasting to 
     env.cleanup();
   }
 });
+
+test("ChatEngine includes newly powered-on foreign AIs (gemini/grok) when no @mention is specified", async () => {
+  const ran: AgentId[] = [];
+  const makeMock = (id: AgentId): CliAdapter => ({
+    id,
+    listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+    run: async ({ onEvent }) => {
+      ran.push(id);
+      onEvent({ type: "done", finalText: `hi from ${id}` });
+    },
+  });
+  const env = setupEnv({
+    doubao: makeMock("doubao"),
+    workbuddy: makeMock("workbuddy"),
+    gemini: makeMock("gemini"),
+    grok: makeMock("grok"),
+  });
+  try {
+    env.gate.setBrowserBridgeEnabled(true);
+    env.gate.setPower("gemini", "on");
+    env.gate.setPower("grok", "on");
+    const res = await env.engine.sendUserMessage("hall", { text: "hi 各位" });
+    await res.done;
+    assert.deepEqual(ran.sort(), ["doubao", "gemini", "grok", "workbuddy"]);
+  } finally {
+    env.cleanup();
+  }
+});

@@ -528,8 +528,8 @@ export class ChatEngine {
     } else if (input.targetAgents && input.targetAgents.length > 0) {
       targets = input.targetAgents.filter((id) => online.includes(id));
     } else {
-      const fromConv = conv.activeAgents.filter((id) => online.includes(id));
-      targets = fromConv.length > 0 ? fromConv : online;
+      // Every AI switched ON in the top-right Power panel participates in group chat by default
+      targets = online;
     }
 
     if (targets.length === 0) {
