@@ -191,6 +191,48 @@ export function createHubServer(options: HubServerOptions = {}) {
   const heartbeat = new HeartbeatService({ db, powerGate, events, chatEngine });
   heartbeat.start();
 
+  const prewarmEnabled = !options.adapterResolver && process.env.HUB_DISABLE_PREWARM !== "1";
+  const prewarmTimers: Array<ReturnType<typeof setTimeout>> = [];
+  const prewarmDomesticAgent = (id: "doubao" | "workbuddy") => {
+    if (!prewarmEnabled) return;
+    const cfg = powerGate.getConfig();
+    const agent = cfg.agents[id];
+    if (!agent || agent.locked || agent.power !== "on") return;
+    const adapter = effectiveAdapterResolver(id);
+    if (!adapter?.warmUp) return;
+    const hallConv = db.getConversation("hall");
+    const workDir = hallConv?.workDir || cfg.defaultWorkDir;
+    // 1. Prewarm fast polish session (0 tokens!)
+    void adapter
+      .warmUp({
+        sessionKey: `polish:${id}`,
+        cwd: workDir,
+        capability: "chat_only",
+        model: agent.model,
+        effort: agent.effort || "low",
+      })
+      .catch(() => {});
+    // 2. Prewarm main Hall chat session (0 tokens!)
+    void adapter
+      .warmUp({
+        sessionKey: `hall:${id}`,
+        cwd: workDir,
+        capability: agent.capability,
+        model: agent.model,
+        effort: agent.effort,
+      })
+      .catch(() => {});
+  };
+
+  if (prewarmEnabled && powerGate.getConfig().prewarmDomesticOnBoot) {
+    const t = setTimeout(() => {
+      prewarmDomesticAgent("workbuddy");
+      prewarmDomesticAgent("doubao");
+    }, 1500);
+    t.unref?.();
+    prewarmTimers.push(t);
+  }
+
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
 
@@ -317,9 +359,20 @@ export function createHubServer(options: HubServerOptions = {}) {
           desktopNotifications: cfg.desktopNotifications,
           polishEngine: cfg.polishEngine,
           polishMode: cfg.polishMode,
+          requireSafeIpForForeign: cfg.requireSafeIpForForeign,
+          prewarmDomesticOnBoot: cfg.prewarmDomesticOnBoot,
           orchestration: cfg.orchestration,
           accessPin: direct ? cfg.accessPin : undefined,
           directLoopback: direct,
+        });
+        return;
+      }
+      if (pathname === "/api/warm/status" && method === "GET") {
+        const dbAdapter = effectiveAdapterResolver("doubao");
+        const wbAdapter = effectiveAdapterResolver("workbuddy");
+        sendJson(res, 200, {
+          doubao: Boolean(dbAdapter?.hasWarmSession?.("polish:doubao") || dbAdapter?.hasWarmSession?.("hall:doubao")),
+          workbuddy: Boolean(wbAdapter?.hasWarmSession?.("polish:workbuddy") || wbAdapter?.hasWarmSession?.("hall:workbuddy")),
         });
         return;
       }
@@ -333,6 +386,8 @@ export function createHubServer(options: HubServerOptions = {}) {
           desktopNotifications?: boolean;
           polishEngine?: AgentId;
           polishMode?: PolishMode;
+          requireSafeIpForForeign?: boolean;
+          prewarmDomesticOnBoot?: boolean;
           orchestration?: Partial<OrchestrationDefaults>;
           newPin?: string;
         }>(req);
@@ -342,6 +397,8 @@ export function createHubServer(options: HubServerOptions = {}) {
         if (typeof body.desktopNotifications === "boolean") next.desktopNotifications = body.desktopNotifications;
         if (body.polishEngine && isAgentId(body.polishEngine)) next.polishEngine = body.polishEngine;
         if (body.polishMode === "clean" || body.polishMode === "expand") next.polishMode = body.polishMode;
+        if (typeof body.requireSafeIpForForeign === "boolean") next.requireSafeIpForForeign = body.requireSafeIpForForeign;
+        if (typeof body.prewarmDomesticOnBoot === "boolean") next.prewarmDomesticOnBoot = body.prewarmDomesticOnBoot;
         if (body.orchestration && typeof body.orchestration === "object") {
           next.orchestration = {
             ...next.orchestration,
@@ -419,6 +476,9 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         const updated = powerGate.setPower(id, body.power, () => chatEngine.abortAgent(id));
+        if (body.power === "on" && (id === "doubao" || id === "workbuddy")) {
+          prewarmDomesticAgent(id);
+        }
         events.publish({ type: "agents.changed", agents: powerGate.listAgents() });
         sendJson(res, 200, { agent: updated, agents: powerGate.listAgents() });
         return;
@@ -1231,7 +1291,10 @@ export function createHubServer(options: HubServerOptions = {}) {
   });
 
   const close = async () => {
+    for (const t of prewarmTimers) clearTimeout(t);
     heartbeat.stop();
+    effectiveAdapterResolver("doubao")?.closeAll?.();
+    effectiveAdapterResolver("workbuddy")?.closeAll?.();
     browserBridge.close();
     events.close();
     server.closeAllConnections?.();

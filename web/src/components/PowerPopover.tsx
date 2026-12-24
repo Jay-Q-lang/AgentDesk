@@ -65,6 +65,8 @@ export function PowerPopover({
   bridgeInfo,
   egressIp,
   checkingIp,
+  requireSafeIp,
+  onToggleRequireSafeIp,
   onCheckIp,
   onTogglePower,
   onChangeCapability,
@@ -80,6 +82,8 @@ export function PowerPopover({
   bridgeInfo: BridgeInfo | null;
   egressIp: EgressIpInfo | null;
   checkingIp: boolean;
+  requireSafeIp: boolean;
+  onToggleRequireSafeIp: (next: boolean) => void;
   onCheckIp: () => void;
   onTogglePower: (id: AgentId, power: AgentPowerState) => void;
   onChangeCapability: (id: AgentId, cap: AgentCapability) => void;
@@ -374,7 +378,7 @@ export function PowerPopover({
         })}
       </div>
 
-      <div className="border-t pt-2.5" style={{ borderColor: "var(--hub-border-subtle)" }}>
+      <div className="border-t pt-2.5 space-y-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
         <button
           type="button"
           disabled={checkingIp}
@@ -383,20 +387,105 @@ export function PowerPopover({
           style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
         >
           <Globe size={13} className={checkingIp ? "animate-spin" : ""} />
-          {checkingIp ? "查询出口 IP 中..." : "手动查当前出口 IP"}
+          {checkingIp ? "检测出口 IP 与纯净度中..." : "查当前出口 IP 与纯净度（防封号）"}
         </button>
+
         {egressIp && (
           <div
-            className="mt-2 rounded-lg px-2.5 py-1.5 text-[11px]"
-            style={{ background: "var(--hub-surface-soft)", color: "var(--hub-text-secondary)" }}
+            className="rounded-xl border px-2.5 py-2 text-[11px] space-y-1"
+            style={{
+              borderColor:
+                egressIp.riskLevel === "danger"
+                  ? "rgba(239,68,68,0.4)"
+                  : egressIp.riskLevel === "caution"
+                    ? "rgba(245,158,11,0.4)"
+                    : "rgba(16,185,129,0.35)",
+              background:
+                egressIp.riskLevel === "danger"
+                  ? "var(--hub-danger-soft)"
+                  : egressIp.riskLevel === "caution"
+                    ? "var(--hub-warn-soft)"
+                    : "var(--hub-emerald-soft)",
+            }}
           >
-            IP: <strong className="font-mono">{egressIp.ip}</strong>
-            {egressIp.country || egressIp.city ? ` · ${[egressIp.country, egressIp.region, egressIp.city].filter(Boolean).join(" / ")}` : ""}
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="font-mono font-semibold" style={{ color: "var(--hub-text)" }}>
+                {egressIp.ip}
+              </span>
+              <span
+                className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                style={{
+                  background: "var(--hub-surface)",
+                  color:
+                    egressIp.riskLevel === "danger"
+                      ? "var(--hub-danger)"
+                      : egressIp.riskLevel === "caution"
+                        ? "#B45309"
+                        : "var(--hub-emerald)",
+                }}
+              >
+                {egressIp.riskLevel === "danger"
+                  ? "🔴 高危禁区"
+                  : egressIp.riskLevel === "caution"
+                    ? "🟡 注意风控"
+                    : "🟢 纯净低风险"}
+              </span>
+            </div>
+            <div className="text-[10.5px]" style={{ color: "var(--hub-text-secondary)" }}>
+              {[egressIp.countryCode || egressIp.country, egressIp.region, egressIp.city].filter(Boolean).join(" / ")}
+              {egressIp.org ? ` · ${egressIp.org}` : ""}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {egressIp.asnType === "isp" && (
+                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-emerald-700">
+                  住宅家宽 ISP
+                </span>
+              )}
+              {(egressIp.isDatacenter || egressIp.asnType === "hosting") && (
+                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-700">
+                  机房 IP
+                </span>
+              )}
+              {(egressIp.isProxy || egressIp.isVpn) && (
+                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-700">
+                  代理/VPN
+                </span>
+              )}
+              {egressIp.ipChangedFromPrev && (
+                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-700">
+                  IP 刚变更
+                </span>
+              )}
+              {egressIp.source && (
+                <span className="rounded bg-white/55 px-1.5 py-0.2 text-[9.5px]" style={{ color: "var(--hub-text-muted)" }}>
+                  源: {egressIp.source}
+                </span>
+              )}
+            </div>
+            {egressIp.riskReasons && egressIp.riskReasons.length > 0 && (
+              <div className="text-[10px] leading-snug" style={{ color: "var(--hub-text-secondary)" }}>
+                {egressIp.riskReasons.join("；")}
+              </div>
+            )}
           </div>
         )}
-        <p className="mt-2 flex items-center gap-1 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
-          <ShieldAlert size={11} />
-          未开启的 AI 绝不探测登录态或发起任何网络请求
+
+        <label
+          className="flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-[11px]"
+          style={{ background: "var(--hub-surface-soft)", color: "var(--hub-text-secondary)" }}
+          title="开启后：如果未查 IP 或当前位于 CN/HK 等高危区，会自动拦截国外 AI 通电防手滑封号"
+        >
+          <span>🛡️ 出口 IP 防呆护栏（高危禁通国外 AI）</span>
+          <input
+            type="checkbox"
+            checked={requireSafeIp}
+            onChange={() => onToggleRequireSafeIp(!requireSafeIp)}
+          />
+        </label>
+
+        <p className="flex items-center gap-1 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+          <ShieldAlert size={11} className="shrink-0" />
+          手机经 Tailscale 直连本机，不泄露手机 IP（手机无需开 VPN）
         </p>
       </div>
     </div>

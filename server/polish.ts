@@ -102,15 +102,24 @@ export async function polishText(deps: PolishDeps, input: PolishInput): Promise<
   let latestModel = agentCfg.model ?? null;
   let errorText: string | null = null;
 
+  const effectiveEffort =
+    engine === "doubao"
+      ? agentCfg.effort || "low"
+      : engine === "workbuddy"
+        ? agentCfg.effort || "low"
+        : agentCfg.effort;
+  const sessionKey =
+    engine === "workbuddy" ? "polish:workbuddy" : engine === "doubao" ? "polish:doubao" : undefined;
+
   try {
     await adapter.run({
       prompt,
       cwd: deps.workDir,
       capability: "chat_only",
       model: agentCfg.model,
-      effort: agentCfg.effort,
-      // Dedicated warm stream-json pool for WorkBuddy so repeat polish turns finish in ~3-4s!
-      sessionKey: engine === "workbuddy" ? "polish:workbuddy" : undefined,
+      effort: effectiveEffort,
+      // Dedicated warm pools for WorkBuddy & Doubao ACP so polish skips cold startup!
+      sessionKey,
       logFile: path.join(deps.runsDir, `polish-${Date.now()}.log`),
       signal: controller.signal,
       onEvent: (ev) => {

@@ -84,6 +84,8 @@ export interface HubConfig {
   desktopNotifications: boolean;
   polishEngine: AgentId;
   polishMode: PolishMode;
+  requireSafeIpForForeign: boolean;
+  prewarmDomesticOnBoot: boolean;
   orchestration: OrchestrationDefaults;
   accessPin: string;
   pinHash: string;
@@ -234,9 +236,21 @@ export interface ModelListResult {
 export interface EgressIpInfo {
   ip: string;
   country?: string;
+  countryCode?: string;
   region?: string;
   city?: string;
   org?: string;
+  asnType?: string;
+  isDatacenter?: boolean;
+  isVpn?: boolean;
+  isProxy?: boolean;
+  isTor?: boolean;
+  isAbuser?: boolean;
+  abuserScore?: string;
+  riskLevel?: "safe" | "caution" | "danger";
+  riskReasons?: string[];
+  ipChangedFromPrev?: boolean;
+  source?: string;
   checkedAt: string;
 }
 

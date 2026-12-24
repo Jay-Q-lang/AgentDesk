@@ -25,8 +25,19 @@ export interface AdapterRunOptions {
   onEvent: (event: AdapterEvent) => void;
 }
 
+export interface WarmUpOptions {
+  sessionKey: string;
+  cwd: string;
+  capability: AgentCapability;
+  model?: string;
+  effort?: string;
+}
+
 export interface CliAdapter {
   readonly id: AgentId;
   listModels(cwd: string, forceRefresh?: boolean): Promise<ModelListResult>;
   run(options: AdapterRunOptions): Promise<void>;
+  warmUp?(options: WarmUpOptions): Promise<void>;
+  hasWarmSession?(prefix: string): boolean;
+  closeAll?(): void;
 }

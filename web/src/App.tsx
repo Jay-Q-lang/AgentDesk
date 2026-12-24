@@ -469,6 +469,20 @@ export function App() {
           bridgeInfo={hub.bridgeInfo}
           egressIp={hub.egressIp}
           checkingIp={checkingIp}
+          requireSafeIp={Boolean(hub.settings?.requireSafeIpForForeign)}
+          onToggleRequireSafeIp={(next) => {
+            void api
+              .patchSettings({ requireSafeIpForForeign: next })
+              .then(() => hub.refreshSettings())
+              .then(() =>
+                hub.showToast(
+                  next
+                    ? "🛡️ 已开启出口 IP 防呆护栏：未核验或红灯 IP 将自动拦截国外 AI 通电"
+                    : "已关闭出口 IP 防呆护栏"
+                )
+              )
+              .catch((e) => hub.showToast(e instanceof Error ? e.message : "设置失败"));
+          }}
           onCheckIp={() => void handleCheckIp()}
           onTogglePower={(id, p) => void handleTogglePower(id, p)}
           onChangeCapability={(id, cap) => void handleChangeCap(id, cap)}

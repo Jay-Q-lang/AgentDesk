@@ -583,6 +583,23 @@ export function SettingsModal({
                     />
                   </label>
 
+                  <label className="flex cursor-pointer items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                    <div>
+                      <div className="font-medium">🛡️ 出口 IP 防呆护栏（未核验或高危地区禁止国外 AI 通电）</div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                        借鉴开源 IP 纯净度检测（ipapi.is / ipwho.is）：每次点查 IP 时自动判定住宅家宽 vs 机房/代理及是否位于受限区；开启护栏后红灯状态自动拦截国外 AI 通电。
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.requireSafeIpForForeign)}
+                      onChange={async () => {
+                        await api.patchSettings({ requireSafeIpForForeign: !settings.requireSafeIpForForeign });
+                        await onRefreshSettings();
+                      }}
+                    />
+                  </label>
+
                   <div
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2.5"
                     style={{ background: "var(--hub-surface-soft)" }}
@@ -807,6 +824,23 @@ export function SettingsModal({
 
                   <label className="flex cursor-pointer items-center justify-between gap-3">
                     <div>
+                      <div className="font-medium">服务启动自动预热豆包 & WorkBuddy 常驻热池</div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                        Hub 启动时静默预热国内豆包（ACP 常驻服务）与 WorkBuddy（stream-json 热池），0 Token 消耗、跳过 10 秒冷启动；绝不触碰国外 AI。
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.prewarmDomesticOnBoot !== false}
+                      onChange={async () => {
+                        await api.patchSettings({ prewarmDomesticOnBoot: !(settings.prewarmDomesticOnBoot !== false) });
+                        await onRefreshSettings();
+                      }}
+                    />
+                  </label>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                    <div>
                       <div className="font-medium">Windows 右下角系统桌面提醒</div>
                       <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
                         主动巡检发现可帮你的事，或电脑休眠唤醒检测到停滞待办时，在屏幕右下角轻声弹窗提醒（不抢焦点）
@@ -942,6 +976,12 @@ export function SettingsModal({
                     <p className="text-[11px] leading-relaxed" style={{ color: "var(--hub-text-secondary)" }}>
                       电脑与手机开启 Tailscale 后，浏览器打开下方地址并点「添加到主屏幕」，即可全屏使用并与电脑毫秒级同步。
                     </p>
+                    <div
+                      className="rounded-lg px-2.5 py-1.5 text-[11px]"
+                      style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
+                    >
+                      🔒 IP 安全说明：所有 AI 请求全部从家里这台电脑本地发出，手机只走 Tailscale 加密内网连回电脑，<strong>不会泄露手机 IP，手机无需也不建议再开额外 VPN</strong>。
+                    </div>
                     <div className="space-y-1.5">
                       {networkInfo.tailscaleUrls.length === 0 && (
                         <div className="rounded-lg px-2.5 py-1.5 text-[11px]" style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}>

@@ -50,6 +50,8 @@ export interface HubSettings {
   desktopNotifications: boolean;
   polishEngine: AgentId;
   polishMode: PolishMode;
+  requireSafeIpForForeign: boolean;
+  prewarmDomesticOnBoot: boolean;
   orchestration: OrchestrationDefaults;
   accessPin?: string;
   directLoopback: boolean;
@@ -176,6 +178,8 @@ export const api = {
     desktopNotifications?: boolean;
     polishEngine?: AgentId;
     polishMode?: PolishMode;
+    requireSafeIpForForeign?: boolean;
+    prewarmDomesticOnBoot?: boolean;
     orchestration?: Partial<OrchestrationDefaults>;
     newPin?: string;
   }) => req<{ ok: boolean; agents?: AgentConfig[] }>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
@@ -419,6 +423,7 @@ export const api = {
     }),
 
   testDesktopNotify: () => req<{ ok: boolean }>("/api/notify/test", { method: "POST", body: "{}" }),
+  warmStatus: () => req<{ doubao: boolean; workbuddy: boolean }>("/api/warm/status"),
   getAutostartStatus: () => req<AutostartStatus>("/api/autostart/status"),
   setAutostart: (enabled: boolean) =>
     req<AutostartStatus>("/api/autostart", { method: "POST", body: JSON.stringify({ enabled }) }),

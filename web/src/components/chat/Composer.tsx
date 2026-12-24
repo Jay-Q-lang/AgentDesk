@@ -660,7 +660,7 @@ export function Composer({
 
                 <div className="mt-2.5 mb-1 flex items-center justify-between text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
                   <span>润色引擎</span>
-                  <span className="font-normal text-[10px]">WorkBuddy ⚡热池 ~4s</span>
+                  <span className="font-normal text-[10px]">WorkBuddy ~4s · 豆包ACP ~9s</span>
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {agents
@@ -676,7 +676,7 @@ export function Composer({
                             onChangePolishPrefs({ polishEngine: a.id });
                             setPolishMenuOpen(false);
                           }}
-                          title={a.id === "workbuddy" ? "常驻热池，热身后仅需 3~4 秒（推荐语音自动润色）" : a.id === "doubao" ? "豆包冷启约 15~20 秒" : undefined}
+                          title={a.id === "workbuddy" ? "常驻热池，热身后仅需 3~4 秒（最快）" : a.id === "doubao" ? "豆包 ACP 常驻热池，约 8~10 秒" : undefined}
                           className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
                           style={
                             picked
@@ -685,7 +685,7 @@ export function Composer({
                           }
                         >
                           <AgentBrandIcon id={a.id} size={13} />
-                          <span>{a.name}{a.id === "workbuddy" ? " ⚡极速" : ""}</span>
+                          <span>{a.name}{a.id === "workbuddy" ? " ⚡极速" : a.id === "doubao" ? " ⚡热池" : ""}</span>
                           {!isOn && <span className="text-[9px] opacity-65">(关)</span>}
                         </button>
                       );

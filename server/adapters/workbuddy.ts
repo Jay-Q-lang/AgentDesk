@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentCapability, ModelListResult, ModelOption } from "../types.ts";
-import type { AdapterEvent, AdapterRunOptions, CliAdapter } from "./types.ts";
+import type { AdapterEvent, AdapterRunOptions, CliAdapter, WarmUpOptions } from "./types.ts";
 import { buildChildEnv, killProcessTree, resolveLaunchSpec } from "./windowsLaunch.ts";
 
 export const DEFAULT_WORKBUDDY_BIN = "D:\\work\\openclaw-hub\\tools\\npm-global\\codebuddy.cmd";
@@ -214,12 +214,32 @@ export class WorkbuddyAdapter implements CliAdapter {
   }
 
   /** Report whether a warm persistent process is currently alive for a given conversation prefix. */
-  hasWarmSession(conversationId: string): boolean {
-    const prefix = `${conversationId}:`;
+  hasWarmSession(prefix: string): boolean {
+    const match = prefix.endsWith(":") ? prefix : `${prefix}:`;
     for (const [key, wp] of this.warmPool) {
-      if (wp.alive && key.startsWith(prefix)) return true;
+      if (wp.alive && (key.startsWith(match) || key === prefix)) return true;
     }
     return false;
+  }
+
+  async warmUp(options: WarmUpOptions): Promise<void> {
+    fs.mkdirSync(this.sandboxDir, { recursive: true });
+    const poolKey = `${options.sessionKey}:${options.capability}:${options.model || "default"}:${options.effort || "default"}:`;
+    const existing = this.warmPool.get(poolKey);
+    if (existing && existing.alive) return;
+    const wp = this.spawnWarmProcess(poolKey, {
+      prompt: "",
+      cwd: options.cwd,
+      capability: options.capability,
+      model: options.model,
+      effort: options.effort,
+      sessionKey: options.sessionKey,
+      signal: new AbortController().signal,
+      onEvent: () => {},
+    });
+    // Keep alive for normal idle TTL right after prewarm
+    wp.idleTimer = setTimeout(() => wp.close(), WARM_IDLE_TTL_MS);
+    wp.idleTimer.unref?.();
   }
 
   closeAll(): void {

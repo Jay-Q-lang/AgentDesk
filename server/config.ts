@@ -105,6 +105,8 @@ export function defaultConfig(): HubConfig {
     desktopNotifications: true,
     polishEngine: "doubao",
     polishMode: "clean",
+    requireSafeIpForForeign: false,
+    prewarmDomesticOnBoot: true,
     orchestration: {
       defaultFacilitator: "doubao",
       facilitatorModel: "",
@@ -196,6 +198,8 @@ export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined):
       ? raw.polishEngine
       : "doubao";
   merged.polishMode = raw?.polishMode === "expand" ? "expand" : "clean";
+  merged.requireSafeIpForForeign = Boolean(raw?.requireSafeIpForForeign);
+  merged.prewarmDomesticOnBoot = typeof raw?.prewarmDomesticOnBoot === "boolean" ? raw.prewarmDomesticOnBoot : true;
 
   return merged;
 }

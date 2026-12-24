@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentCapability, ModelListResult, ModelOption } from "../types.ts";
-import type { AdapterEvent, AdapterRunOptions, CliAdapter } from "./types.ts";
+import type { AdapterEvent, AdapterRunOptions, CliAdapter, WarmUpOptions } from "./types.ts";
 import { buildChildEnv, killProcessTree, resolveLaunchSpec } from "./windowsLaunch.ts";
 
 export const DEFAULT_DOUBAO_BIN = "D:\\work\\openclaw-hub\\tools\\doubao-runtime\\doubao-cli-2.41.1-win-x64\\doubao.exe";
@@ -10,6 +10,8 @@ export const DEFAULT_CHAT_SANDBOX = "D:\\work\\openclaw-hub\\data\\hub\\chat-san
 const AUTH_RETRY_RE = /auth_unavailable|无法连接身份验证服务|cli_input_skills_query_failed|所选权限模式不可用/i;
 const MODEL_CACHE_OK_MS = 10 * 60_000;
 const MODEL_CACHE_FAIL_MS = 15_000;
+const ACP_WARM_IDLE_TTL_MS = 20 * 60_000;
+const ACP_HANDSHAKE_TIMEOUT_MS = 25_000;
 
 type Obj = Record<string, unknown>;
 const asObj = (v: unknown): Obj | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null);
@@ -133,6 +135,80 @@ export function buildDoubaoArgs(opts: {
   return args;
 }
 
+export function buildDoubaoAcpArgs(opts: {
+  cwd: string;
+  capability: AgentCapability;
+  model?: string;
+  effort?: string;
+  sandboxDir: string;
+}): string[] {
+  const effectiveCwd = opts.capability === "chat_only" ? opts.sandboxDir : opts.cwd;
+  const args = [
+    "acp",
+    "serve",
+    "-C",
+    effectiveCwd,
+    "--permission-mode",
+    opts.capability === "chat_only" ? "plan" : "bypass_permissions",
+  ];
+  if (opts.model) args.push("--model", opts.model);
+  if (opts.effort) args.push("--effort", opts.effort);
+  return args;
+}
+
+export function parseDoubaoAcpUpdate(update: unknown): AdapterEvent[] {
+  const u = asObj(update);
+  if (!u) return [];
+  const kind = asStr(u.sessionUpdate) ?? asStr(u.type);
+  if (kind === "agent_message_chunk") {
+    const content = asObj(u.content);
+    const text = asStr(content?.text);
+    return text ? [{ type: "delta", text }] : [];
+  }
+  if (kind === "agent_thought_chunk") {
+    const content = asObj(u.content);
+    const text = asStr(content?.text);
+    return text ? [{ type: "thinking", text }] : [];
+  }
+  if (kind === "tool_call") {
+    const title = asStr(u.title) ?? asStr(u.name) ?? "工具";
+    return [{ type: "step", text: `调用工具：${title}` }];
+  }
+  return [];
+}
+
+interface AcpPendingReq {
+  resolve: (result: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface AcpTurnSink {
+  onEvent: (ev: AdapterEvent) => void;
+  emittedChars: number;
+  emittedThinking: boolean;
+  emittedToolStep: boolean;
+  logStream: fs.WriteStream | null;
+}
+
+interface AcpWarmSession {
+  key: string;
+  child: ChildProcess;
+  sessionId: string | null;
+  readyPromise: Promise<void>;
+  alive: boolean;
+  busy: boolean;
+  seq: number;
+  lineBuf: string;
+  stderrTail: string;
+  pending: Map<number, AcpPendingReq>;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  activeSink: AcpTurnSink | null;
+  sendReq: (method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
+  sendNotify: (method: string, params: Record<string, unknown>) => void;
+  close: (reason?: string) => void;
+}
+
 export interface DoubaoAdapterOptions {
   binPath?: string;
   sandboxDir?: string;
@@ -149,6 +225,7 @@ export class DoubaoAdapter implements CliAdapter {
   private readonly spawnFn: typeof spawn;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private modelCache: { at: number; ok: boolean; data: ModelListResult } | null = null;
+  private readonly acpPool = new Map<string, AcpWarmSession>();
 
   constructor(opts: DoubaoAdapterOptions = {}) {
     this.binPath = opts.binPath ?? DEFAULT_DOUBAO_BIN;
@@ -156,6 +233,309 @@ export class DoubaoAdapter implements CliAdapter {
     this.retryDelaysMs = opts.retryDelaysMs ?? [1500, 3000];
     this.spawnFn = opts.spawnFn ?? spawn;
     this.sleepFn = opts.sleepFn ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  }
+
+  private acpPoolKey(opts: { sessionKey: string; capability: AgentCapability; model?: string; effort?: string }): string {
+    return `${opts.sessionKey}:${opts.capability}:${opts.model || "default"}:${opts.effort || "default"}`;
+  }
+
+  hasWarmSession(prefix: string): boolean {
+    const match = prefix.endsWith(":") ? prefix : `${prefix}:`;
+    for (const [key, sess] of this.acpPool) {
+      if (sess.alive && (key.startsWith(match) || key === prefix)) return true;
+    }
+    return false;
+  }
+
+  closeAll(): void {
+    for (const sess of [...this.acpPool.values()]) {
+      sess.close("服务关闭");
+    }
+    this.acpPool.clear();
+  }
+
+  async warmUp(options: WarmUpOptions): Promise<void> {
+    fs.mkdirSync(this.sandboxDir, { recursive: true });
+    const key = this.acpPoolKey(options);
+    const existing = this.acpPool.get(key);
+    if (existing && existing.alive) {
+      await existing.readyPromise;
+      return;
+    }
+    const sess = this.spawnAcpSession(key, {
+      cwd: options.cwd,
+      capability: options.capability,
+      model: options.model,
+      effort: options.effort,
+    });
+    await sess.readyPromise;
+  }
+
+  private spawnAcpSession(
+    key: string,
+    opts: { cwd: string; capability: AgentCapability; model?: string; effort?: string }
+  ): AcpWarmSession {
+    const env = buildChildEnv();
+    const cliArgs = buildDoubaoAcpArgs({
+      cwd: opts.cwd,
+      capability: opts.capability,
+      model: opts.model,
+      effort: opts.effort,
+      sandboxDir: this.sandboxDir,
+    });
+    const launch = this.spawnFn === spawn ? resolveLaunchSpec(this.binPath, cliArgs) : { cmd: this.binPath, args: cliArgs };
+    const effectiveCwd = opts.capability === "chat_only" ? this.sandboxDir : opts.cwd;
+    const child = this.spawnFn(launch.cmd, launch.args, {
+      cwd: effectiveCwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const sess: AcpWarmSession = {
+      key,
+      child,
+      sessionId: null,
+      readyPromise: Promise.resolve(),
+      alive: true,
+      busy: false,
+      seq: 1,
+      lineBuf: "",
+      stderrTail: "",
+      pending: new Map(),
+      idleTimer: null,
+      activeSink: null,
+      sendReq: (method, params, timeoutMs) => {
+        if (!sess.alive) return Promise.reject(new Error("豆包 ACP 常驻进程已退出"));
+        const id = sess.seq++;
+        return new Promise((resolve, reject) => {
+          const timer = timeoutMs
+            ? setTimeout(() => {
+                sess.pending.delete(id);
+                reject(new Error(`豆包 ACP ${method} 超时`));
+              }, timeoutMs)
+            : null;
+          timer?.unref?.();
+          sess.pending.set(id, { resolve, reject, timer });
+          try {
+            child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+          } catch (err) {
+            if (timer) clearTimeout(timer);
+            sess.pending.delete(id);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      },
+      sendNotify: (method, params) => {
+        if (!sess.alive) return;
+        try {
+          child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+        } catch {
+          /* ignore */
+        }
+      },
+      close: (reason) => {
+        if (!sess.alive) return;
+        sess.alive = false;
+        if (sess.idleTimer) {
+          clearTimeout(sess.idleTimer);
+          sess.idleTimer = null;
+        }
+        if (this.acpPool.get(key) === sess) {
+          this.acpPool.delete(key);
+        }
+        const err = new Error(reason || "豆包 ACP 会话已关闭");
+        for (const [id, p] of sess.pending) {
+          if (p.timer) clearTimeout(p.timer);
+          sess.pending.delete(id);
+          p.reject(err);
+        }
+        try {
+          sess.activeSink?.logStream?.end();
+        } catch {
+          /* ignore */
+        }
+        sess.activeSink = null;
+        sess.busy = false;
+        killProcessTree(child);
+      },
+    };
+
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      sess.activeSink?.logStream?.write(`${trimmed}\n`);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      const obj = asObj(parsed);
+      if (!obj) return;
+
+      if (typeof obj.id === "number" && sess.pending.has(obj.id)) {
+        const p = sess.pending.get(obj.id)!;
+        sess.pending.delete(obj.id);
+        if (p.timer) clearTimeout(p.timer);
+        const errObj = asObj(obj.error);
+        if (errObj) {
+          p.reject(new Error(asStr(errObj.message) || JSON.stringify(errObj)));
+        } else {
+          p.resolve(obj.result);
+        }
+        return;
+      }
+
+      if (obj.method === "session/update") {
+        const sink = sess.activeSink;
+        if (!sink) return;
+        const params = asObj(obj.params);
+        for (const ev of parseDoubaoAcpUpdate(params?.update)) {
+          if (ev.type === "delta") sink.emittedChars += ev.text.length;
+          if (ev.type === "thinking") sink.emittedThinking = true;
+          if (ev.type === "step") sink.emittedToolStep = true;
+          sink.onEvent(ev);
+        }
+      }
+    };
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      sess.lineBuf += chunk;
+      const lines = sess.lineBuf.split(/\r?\n/);
+      sess.lineBuf = lines.pop() ?? "";
+      for (const l of lines) handleLine(l);
+    });
+
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      sess.stderrTail = (sess.stderrTail + chunk).slice(-1200);
+      sess.activeSink?.logStream?.write(`[stderr] ${chunk}`);
+    });
+
+    child.on("error", (err) => sess.close(`豆包 ACP 启动失败：${err.message}`));
+    child.on("close", (code) => {
+      if (sess.lineBuf.trim()) handleLine(sess.lineBuf);
+      sess.lineBuf = "";
+      sess.close(
+        code !== 0 && code !== null
+          ? `豆包 ACP 异常退出 (${code})${sess.stderrTail.trim() ? `: ${sess.stderrTail.trim().slice(-200)}` : ""}`
+          : "豆包 ACP 进程已退出"
+      );
+    });
+
+    const resetIdle = () => {
+      if (sess.idleTimer) clearTimeout(sess.idleTimer);
+      sess.idleTimer = setTimeout(() => sess.close("空闲超时释放"), ACP_WARM_IDLE_TTL_MS);
+      sess.idleTimer.unref?.();
+    };
+
+    this.acpPool.set(key, sess);
+    sess.readyPromise = (async () => {
+      try {
+        await sess.sendReq(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: "openclaw-hub", version: "2.0.0" },
+          },
+          ACP_HANDSHAKE_TIMEOUT_MS
+        );
+        const created = asObj(
+          await sess.sendReq("session/new", { cwd: effectiveCwd, mcpServers: [] }, ACP_HANDSHAKE_TIMEOUT_MS)
+        );
+        const sid = asStr(created?.sessionId);
+        if (!sid) throw new Error("豆包 ACP 未返回 sessionId");
+        sess.sessionId = sid;
+        resetIdle();
+      } catch (err) {
+        sess.close(err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    })();
+
+    return sess;
+  }
+
+  private async runOnAcpWarm(
+    sess: AcpWarmSession,
+    options: AdapterRunOptions
+  ): Promise<{ ok: boolean; emittedAny: boolean; errorMessage?: string }> {
+    if (options.signal.aborted) return { ok: true, emittedAny: false };
+    if (sess.idleTimer) {
+      clearTimeout(sess.idleTimer);
+      sess.idleTimer = null;
+    }
+
+    let logStream: fs.WriteStream | null = null;
+    if (options.logFile) {
+      try {
+        fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
+        logStream = fs.createWriteStream(options.logFile, { flags: "a" });
+        logStream.on("error", () => {
+          logStream = null;
+        });
+      } catch {
+        logStream = null;
+      }
+    }
+
+    const sink: AcpTurnSink = {
+      onEvent: options.onEvent,
+      emittedChars: 0,
+      emittedThinking: false,
+      emittedToolStep: false,
+      logStream,
+    };
+
+    const onAbort = () => {
+      if (sess.sessionId) {
+        sess.sendNotify("session/cancel", { sessionId: sess.sessionId });
+      }
+      sess.close("用户中断");
+    };
+    options.signal.addEventListener("abort", onAbort, { once: true });
+
+    sess.busy = true;
+    sess.activeSink = sink;
+
+    try {
+      await sess.readyPromise;
+      if (options.signal.aborted) return { ok: true, emittedAny: false };
+      if (!sess.sessionId) throw new Error("豆包 ACP 会话未就绪");
+      if (options.model) options.onEvent({ type: "model", model: options.model });
+      options.onEvent({ type: "session", sessionId: sess.sessionId });
+
+      await sess.sendReq("session/prompt", {
+        sessionId: sess.sessionId,
+        prompt: [{ type: "text", text: options.prompt }],
+      });
+
+      if (!options.signal.aborted) {
+        options.onEvent({ type: "done", finalText: null });
+      }
+      if (sess.alive) {
+        sess.idleTimer = setTimeout(() => sess.close("空闲超时释放"), ACP_WARM_IDLE_TTL_MS);
+        sess.idleTimer.unref?.();
+      }
+      return { ok: true, emittedAny: sink.emittedChars > 0 || sink.emittedThinking || sink.emittedToolStep };
+    } catch (err) {
+      const emittedAny = sink.emittedChars > 0 || sink.emittedThinking || sink.emittedToolStep;
+      const msg = err instanceof Error ? err.message : String(err);
+      sess.close(msg);
+      return { ok: false, emittedAny, errorMessage: msg };
+    } finally {
+      options.signal.removeEventListener("abort", onAbort);
+      if (sess.activeSink === sink) sess.activeSink = null;
+      sess.busy = false;
+      try {
+        logStream?.end();
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   async listModels(cwd: string, forceRefresh = false): Promise<ModelListResult> {
@@ -200,6 +580,38 @@ export class DoubaoAdapter implements CliAdapter {
 
   async run(options: AdapterRunOptions): Promise<void> {
     fs.mkdirSync(this.sandboxDir, { recursive: true });
+
+    // Use persistent Doubao ACP v1 warm pool when caller supplies a sessionKey!
+    if (options.sessionKey) {
+      const key = this.acpPoolKey({
+        sessionKey: options.sessionKey,
+        capability: options.capability,
+        model: options.model,
+        effort: options.effort,
+      });
+      const existing = this.acpPool.get(key);
+      let sess: AcpWarmSession | null = null;
+      if (existing && existing.alive && !existing.busy) {
+        sess = existing;
+      } else if (!existing || (!existing.alive && !existing.busy)) {
+        sess = this.spawnAcpSession(key, {
+          cwd: options.cwd,
+          capability: options.capability,
+          model: options.model,
+          effort: options.effort,
+        });
+      }
+      if (sess) {
+        const res = await this.runOnAcpWarm(sess, options);
+        if (options.signal.aborted || res.ok) return;
+        if (res.emittedAny) {
+          options.onEvent({ type: "error", message: res.errorMessage || "豆包常驻会话中断" });
+          return;
+        }
+        // Zero output emitted before ACP error -> fall back cleanly to one-shot CLI!
+      }
+    }
+
     const env = buildChildEnv();
     const cliArgsBase = {
       prompt: options.prompt,
