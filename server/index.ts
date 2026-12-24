@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import QRCode from "qrcode";
 import { getAdapter } from "./adapters/index.ts";
 import type { CliAdapter } from "./adapters/types.ts";
@@ -48,14 +49,38 @@ export interface HubServerOptions {
   adapterResolver?: (id: AgentId) => CliAdapter | null;
 }
 
+const resAcceptEncoding = new WeakMap<ServerResponse, string>();
+const COMPRESSIBLE_MIME_RE = /^(?:text\/|application\/(?:javascript|json|manifest\+json|xml)|image\/svg\+xml)/i;
+const staticCompressCache = new Map<string, Buffer>();
+const MAX_STATIC_COMPRESS_CACHE = 64;
+
+function pickStaticEncoding(req: IncomingMessage): "br" | "gzip" | null {
+  const ae = String(req.headers["accept-encoding"] ?? "");
+  if (/\bbr\b/i.test(ae)) return "br";
+  if (/\bgzip\b/i.test(ae)) return "gzip";
+  return null;
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown, extraHeaders: Record<string, string> = {}): void {
-  const body = JSON.stringify(data);
-  res.writeHead(status, {
+  const raw = Buffer.from(JSON.stringify(data), "utf8");
+  const ae = resAcceptEncoding.get(res) ?? "";
+  const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     ...extraHeaders,
-  });
-  res.end(body);
+  };
+  if (raw.length >= 512 && /\bgzip\b/i.test(ae)) {
+    const gz = zlib.gzipSync(raw, { level: 6 });
+    headers["Content-Encoding"] = "gzip";
+    headers["Vary"] = "Accept-Encoding";
+    headers["Content-Length"] = String(gz.length);
+    res.writeHead(status, headers);
+    res.end(gz);
+    return;
+  }
+  headers["Content-Length"] = String(raw.length);
+  res.writeHead(status, headers);
+  res.end(raw);
 }
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -89,7 +114,13 @@ function isAgentId(v: string): v is AgentId {
 const EXECUTABLE_EXTS = new Set([".ps1", ".cmd", ".bat", ".exe", ".com", ".vbs", ".js", ".mjs", ".cjs", ".lnk", ".msi", ".scr"]);
 const SANDBOX_INLINE_EXTS = new Set([".html", ".htm", ".svg", ".xml", ".xhtml"]);
 
-function serveStatic(webDistDir: string, reqPath: string, res: ServerResponse): void {
+function serveStatic(
+  webDistDir: string,
+  reqPath: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  isHead = false
+): void {
   if (!fs.existsSync(webDistDir)) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("前端尚未构建，请运行 npm run build");
@@ -120,13 +151,47 @@ function serveStatic(webDistDir: string, reqPath: string, res: ServerResponse): 
     res.end("Not Found");
     return;
   }
+  const st = fs.statSync(target);
   const mime = guessMime(target);
   const isAsset = cleanPath.startsWith("/assets/");
-  res.writeHead(200, {
+  const headers: Record<string, string> = {
     "Content-Type": mime,
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": isAsset ? "public, max-age=31536000, immutable" : "no-cache",
-  });
+  };
+  const compressible = COMPRESSIBLE_MIME_RE.test(mime);
+  if (compressible) headers["Vary"] = "Accept-Encoding";
+
+  const enc = compressible && st.size >= 512 && st.size <= 4 * 1024 * 1024 ? pickStaticEncoding(req) : null;
+  if (enc) {
+    const cacheKey = `${target}:${st.mtimeMs}:${enc}`;
+    let compressed = staticCompressCache.get(cacheKey);
+    if (!compressed) {
+      const raw = fs.readFileSync(target);
+      compressed =
+        enc === "br"
+          ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+          : zlib.gzipSync(raw, { level: 6 });
+      if (staticCompressCache.size >= MAX_STATIC_COMPRESS_CACHE) {
+        const oldest = staticCompressCache.keys().next().value;
+        if (oldest) staticCompressCache.delete(oldest);
+      }
+      staticCompressCache.set(cacheKey, compressed);
+    }
+    headers["Content-Encoding"] = enc;
+    headers["Content-Length"] = String(compressed.length);
+    res.writeHead(200, headers);
+    if (isHead) res.end();
+    else res.end(compressed);
+    return;
+  }
+
+  headers["Content-Length"] = String(st.size);
+  res.writeHead(200, headers);
+  if (isHead) {
+    res.end();
+    return;
+  }
   const stream = fs.createReadStream(target);
   stream.on("error", () => {
     if (!res.headersSent) res.writeHead(500);
@@ -235,6 +300,7 @@ export function createHubServer(options: HubServerOptions = {}) {
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
+    resAcceptEncoding.set(res, String(req.headers["accept-encoding"] ?? ""));
 
     try {
       const url = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
@@ -245,7 +311,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 405, { error: "Method Not Allowed" });
           return;
         }
-        serveStatic(webDistDir, pathname, res);
+        serveStatic(webDistDir, pathname, req, res, method === "HEAD");
         return;
       }
 

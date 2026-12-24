@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import type {
   AgentCapability,
   AgentId,
@@ -11,14 +11,20 @@ import type {
 } from "../../server/types";
 import { api, type LocalSkill } from "./api/client";
 import { AuthGate } from "./components/AuthGate";
-import { ChatArea } from "./components/chat/ChatArea";
 import { Composer, type ComposerMode } from "./components/chat/Composer";
 import { PowerPopover } from "./components/PowerPopover";
-import { SettingsModal, type SettingsSection } from "./components/SettingsModal";
+import type { SettingsSection } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
-import { RightWorkspace } from "./components/workspace/RightWorkspace";
 import { useHub } from "./hooks/useHub";
+
+const ChatArea = lazy(() => import("./components/chat/ChatArea").then((m) => ({ default: m.ChatArea })));
+const RightWorkspace = lazy(() =>
+  import("./components/workspace/RightWorkspace").then((m) => ({ default: m.RightWorkspace }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -497,6 +503,13 @@ export function App() {
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 flex-1 flex-col">
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center text-xs" style={{ color: "var(--hub-text-muted)" }}>
+                  正在加载对话区…
+                </div>
+              }
+            >
             <ChatArea
               conversation={hub.activeConversation}
               messages={hub.messages}
@@ -577,6 +590,7 @@ export function App() {
               onStopOrchestration={(orchId) => void api.stopOrchestration(orchId)}
               onPickQuickMode={setComposerMode}
             />
+            </Suspense>
 
             <Composer
               agents={hub.agents}
@@ -615,6 +629,8 @@ export function App() {
             />
           </div>
 
+          {rightOpen && (
+          <Suspense fallback={null}>
           <RightWorkspace
             open={rightOpen}
             onClose={() => setRightOpen(false)}
@@ -662,9 +678,13 @@ export function App() {
             }}
             onToast={hub.showToast}
           />
+          </Suspense>
+          )}
         </div>
       </div>
 
+      {settingsOpen && (
+      <Suspense fallback={null}>
       <SettingsModal
         open={settingsOpen}
         initialSection={settingsSection}
@@ -697,6 +717,8 @@ export function App() {
         onRefreshSettings={hub.refreshSettings}
         onToast={hub.showToast}
       />
+      </Suspense>
+      )}
 
       {hub.toast && (
         <div

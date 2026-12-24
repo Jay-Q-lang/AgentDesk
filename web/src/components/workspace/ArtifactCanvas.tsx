@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import hljs from "highlight.js";
+import hljs from "highlight.js/lib/common";
 import { Check, Code2, Copy, Download, ExternalLink, Eye } from "lucide-react";
 import type { Artifact } from "../../../../server/types";
 import { api, copyText } from "../../api/client";

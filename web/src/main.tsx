@@ -8,3 +8,4 @@ createRoot(document.getElementById("root")!).render(
     <App />
   </StrictMode>
 );
+(window as { __HUB_MOUNTED__?: boolean }).__HUB_MOUNTED__ = true;

@@ -13,7 +13,84 @@
     <title>AI 协作室</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="hub-boot-splash"
+        style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;padding:24px;box-sizing:border-box;background:#F7F8FA;color:#181C24;font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;text-align:center;"
+      >
+        <div
+          style="width:40px;height:40px;border-radius:12px;background:#2F6BFF;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;margin-bottom:14px;box-shadow:0 6px 20px rgba(47,107,255,0.22);"
+        >
+          AI
+        </div>
+        <div id="hub-boot-title" style="font-size:15px;font-weight:600;margin-bottom:6px;">
+          AI 协作室
+        </div>
+        <div id="hub-boot-msg" style="font-size:12px;color:#535C6E;max-width:300px;line-height:1.5;">
+          正在加载界面资源，请稍候…
+        </div>
+        <button
+          id="hub-boot-retry"
+          type="button"
+          onclick="location.reload()"
+          style="display:none;margin-top:14px;padding:8px 18px;border:0;border-radius:10px;background:#2F6BFF;color:#fff;font-size:13px;font-weight:500;"
+        >
+          重新加载
+        </button>
+      </div>
+    </div>
+    <script>
+      (function () {
+        if (!Array.prototype.at) {
+          Array.prototype.at = function (n) {
+            n = Math.trunc(n) || 0;
+            if (n < 0) n += this.length;
+            return n < 0 || n >= this.length ? undefined : this[n];
+          };
+        }
+        if (!String.prototype.at) {
+          String.prototype.at = function (n) {
+            n = Math.trunc(n) || 0;
+            if (n < 0) n += this.length;
+            return n < 0 || n >= this.length ? undefined : this.charAt(n);
+          };
+        }
+        function showBootError(msg) {
+          if (window.__HUB_MOUNTED__) return;
+          var el = document.getElementById("hub-boot-msg");
+          var btn = document.getElementById("hub-boot-retry");
+          if (el) {
+            el.style.color = "#D92D20";
+            el.textContent = "加载未完成：" + msg + "（若在手机浏览器持续失败，建议切系统自带浏览器或 Chrome/Edge 试试）";
+          }
+          if (btn) btn.style.display = "inline-block";
+        }
+        window.addEventListener("error", function (e) {
+          if (window.__HUB_MOUNTED__) return;
+          var target = e && e.target;
+          if (target && target.tagName === "SCRIPT") {
+            showBootError("脚本下载中断 (" + (target.src || "module") + ")");
+          } else if (e && e.message) {
+            showBootError(e.message);
+          }
+        }, true);
+        window.addEventListener("unhandledrejection", function (e) {
+          if (window.__HUB_MOUNTED__) return;
+          var reason = e && e.reason;
+          showBootError((reason && reason.message) ? reason.message : String(reason || "未知错误"));
+        });
+        setTimeout(function () {
+          if (!window.__HUB_MOUNTED__) {
+            var btn = document.getElementById("hub-boot-retry");
+            var el = document.getElementById("hub-boot-msg");
+            if (el && el.style.color !== "rgb(217, 45, 32)") {
+              el.textContent = "跨网中继较慢，仍在等待脚本加载…（也可点下方重试）";
+            }
+            if (btn) btn.style.display = "inline-block";
+          }
+        }, 8000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

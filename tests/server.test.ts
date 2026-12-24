@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import type { AddressInfo } from "node:net";
 import { createHubServer } from "../server/index.ts";
 import type { CliAdapter } from "../server/adapters/types.ts";
@@ -206,5 +207,100 @@ test("Chat message + SSE streaming + artifact path protection + open-host reject
     assert.equal(openHostProxied.status, 403);
   } finally {
     await cleanup();
+  }
+});
+
+function httpReqRaw(
+  port: number,
+  reqPath: string,
+  opts: { method?: string; headers?: Record<string, string> } = {}
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: reqPath,
+        method: opts.method ?? "GET",
+        headers: opts.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          })
+        );
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("Static assets and large JSON responses support gzip/br compression, Content-Length, and HEAD", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-compress-"));
+  const workDir = path.join(dir, "work");
+  const webDist = path.join(dir, "web");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(path.join(webDist, "assets"), { recursive: true });
+
+  const sampleJs = `// OpenClaw Hub sample bundle\nexport const msg = ${JSON.stringify("hello mobile ".repeat(400))};\n`;
+  fs.writeFileSync(path.join(webDist, "assets", "app-1234.js"), sampleJs, "utf8");
+  fs.writeFileSync(path.join(webDist, "index.html"), "<!doctype html><html><body><div id='root'></div></body></html>", "utf8");
+
+  const hub = createHubServer({
+    dataDir: path.join(dir, "data"),
+    defaultWorkDir: workDir,
+    webDistDir: webDist,
+    adapterResolver: () => null,
+  });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (hub.server.address() as AddressInfo).port;
+
+  try {
+    // 1. gzip static JS
+    const gzRes = await httpReqRaw(port, "/assets/app-1234.js", {
+      headers: { "Accept-Encoding": "gzip" },
+    });
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.headers["content-encoding"], "gzip");
+    assert.match(String(gzRes.headers["vary"] ?? ""), /accept-encoding/i);
+    assert.equal(Number(gzRes.headers["content-length"]), gzRes.body.length);
+    assert.ok(gzRes.body.length < Buffer.byteLength(sampleJs) / 3);
+    assert.equal(zlib.gunzipSync(gzRes.body).toString("utf8"), sampleJs);
+
+    // 2. brotli static JS
+    const brRes = await httpReqRaw(port, "/assets/app-1234.js", {
+      headers: { "Accept-Encoding": "br, gzip" },
+    });
+    assert.equal(brRes.status, 200);
+    assert.equal(brRes.headers["content-encoding"], "br");
+    assert.equal(Number(brRes.headers["content-length"]), brRes.body.length);
+    assert.equal(zlib.brotliDecompressSync(brRes.body).toString("utf8"), sampleJs);
+
+    // 3. HEAD returns headers + Content-Length and empty body
+    const headRes = await httpReqRaw(port, "/assets/app-1234.js", {
+      method: "HEAD",
+      headers: { "Accept-Encoding": "gzip" },
+    });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.body.length, 0);
+    assert.ok(Number(headRes.headers["content-length"]) > 0);
+
+    // 4. Large JSON API response compresses with gzip
+    const jsonRes = await httpReqRaw(port, "/api/agents", {
+      headers: { "Accept-Encoding": "gzip" },
+    });
+    assert.equal(jsonRes.status, 200);
+    assert.equal(jsonRes.headers["content-encoding"], "gzip");
+    const parsed = JSON.parse(zlib.gunzipSync(jsonRes.body).toString("utf8")) as { agents: unknown[] };
+    assert.ok(Array.isArray(parsed.agents) && parsed.agents.length === 6);
+  } finally {
+    await hub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

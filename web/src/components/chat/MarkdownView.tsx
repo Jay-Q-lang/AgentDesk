@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
-import hljs from "highlight.js";
+import hljs from "highlight.js/lib/common";
 import { Marked } from "marked";
 import { X } from "lucide-react";
 import { copyText } from "../../api/client";
