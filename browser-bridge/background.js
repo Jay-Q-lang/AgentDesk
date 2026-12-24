@@ -47,6 +47,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "bridge:wait") {
+    const ms = Math.max(10, Math.min(Number(message.ms) || 100, 5000));
+    setTimeout(() => sendResponse({ ok: true }), ms);
+    return true;
+  }
   if (message?.type === "bridge:get-state") {
     getState().then(sendResponse);
     return true;

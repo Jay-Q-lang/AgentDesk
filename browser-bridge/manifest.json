@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI 协作室 · 浏览器桥接 (Hub Bridge)",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "minimum_chrome_version": "116",
   "description": "将本机浏览器已登录的 ChatGPT / Claude / Gemini / Grok 网页标签页安全桥接到本地 AI 协作室（改编自开源 RenZekta/AI-Bridge & TED-H-com/multi-ai-chat）。",
   "permissions": ["storage", "tabs", "alarms", "scripting"],

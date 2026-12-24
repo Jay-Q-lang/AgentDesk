@@ -3,7 +3,7 @@
 // without bypassing any security/CAPTCHA checks.
 
 (() => {
-  const BRIDGE_VERSION = "1.1.1";
+  const BRIDGE_VERSION = "1.1.2";
   if (window.__hubBridgeVersion === BRIDGE_VERSION) return;
   window.__hubBridgeVersion = BRIDGE_VERSION;
 
@@ -12,7 +12,7 @@
   let cancelledRequestId = null;
 
   const NON_MODEL_BUTTON_RE =
-    /upgrade|premium|免费试用|升级|share|分享|more|更多|options|选项|delete|删除|settings|设置|new chat|新对话|置顶|重命名|存档|copy|复制|登录|sign in|log in|get app|voice|语音|mic|麦克风|dictate|听写|speech|record|录音|attach|附件|upload|上传|跳过|skip|好的回复|错误响应|滚动至底部|添加文件/i;
+    /upgrade|premium|免费试用|升级|share|分享|more|更多|options|选项|delete|删除|settings|设置|new chat|新对话|置顶|重命名|存档|copy|复制|登录|sign in|log in|get app|voice|语音|mic|麦克风|dictate|听写|speech|record|录音|attach|附件|upload|上传|跳过|skip|good response|bad response|show more|cancel|update|feedback|thumbs|like|dislike|regenerate|retry|重新生成|好的回复|错误响应|滚动至底部|添加文件/i;
   const NON_MODEL_MENU_ITEM_RE =
     /^(分享|置顶|重命名|添加到项目|标记为未读|复制对话|在新标签页中打开|存档|删除|delete|archive|pin|rename|share|copy|settings|设置|sign out|退出|log out|help|帮助|upgrade|premium|免费试用|解锁扩展|subscribe)/i;
 
@@ -596,7 +596,7 @@
     );
   }
 
-  function findSendButton(config, composer) {
+  function findSendButton(config, composer, allowHeuristic = false) {
     const container = findComposerContainer(composer);
     const selectors = [
       ...(config.send ?? []),
@@ -606,7 +606,7 @@
       "button[data-testid*='send' i]",
       "button[data-testid*='submit' i]",
     ];
-    // Pass 1: search explicit send selectors INSIDE composer container first (avoids onboarding cards)
+    // Pass 1: search explicit send selectors INSIDE composer container first (avoids onboarding/message-action cards)
     if (container) {
       for (const sel of selectors) {
         const btn = queryAllDeep(sel, container).find((item) => isButtonEnabled(item) && !isInSidebarOrNav(item));
@@ -622,45 +622,34 @@
       const btn = queryAllDeep(sel).find((item) => isButtonEnabled(item) && !isInSidebarOrNav(item));
       if (btn) return btn;
     }
-    // Pass 3: heuristic fallback — rightmost enabled icon-only button inside composer container (e.g. ↑ submit button)
-    if (composer) {
-      const compRect = composer.getBoundingClientRect();
-      const nearBtns = findButtonsNearComposer(composer).filter((btn) => {
-        if (!isButtonEnabled(btn)) return false;
-        const txt = (btn.innerText || "").trim();
-        const aria = (btn.getAttribute("aria-label") || "").trim();
-        const combined = `${txt} ${aria}`;
-        if (NON_MODEL_BUTTON_RE.test(combined)) return false;
-        if (config.modelKeywordRe?.test(combined)) return false;
-        if (btn.getAttribute("aria-haspopup")) return false;
-        if (txt.length > 8) return false;
-        const r = btn.getBoundingClientRect();
-        // Send button sits vertically aligned with composer and to the right of its center
-        return (
-          Math.abs(r.top - compRect.top) < 85 &&
-          r.left >= compRect.left + compRect.width * 0.45 &&
-          (btn.querySelector("svg, mat-icon") || btn.type === "submit")
-        );
-      });
-      if (nearBtns.length > 0) {
-        nearBtns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-        return nearBtns[0];
-      }
+    if (!allowHeuristic || !composer || !container) return null;
+
+    // Pass 3: heuristic fallback — strictly INSIDE composer container, rightmost enabled icon button (e.g. ↑)
+    const compRect = composer.getBoundingClientRect();
+    const nearBtns = queryAllDeep("button", container).filter((btn) => {
+      if (!isButtonEnabled(btn) || isInSidebarOrNav(btn)) return false;
+      const txt = (btn.innerText || "").trim();
+      const aria = (btn.getAttribute("aria-label") || "").trim();
+      const combined = `${txt} ${aria}`;
+      if (NON_MODEL_BUTTON_RE.test(combined)) return false;
+      if (config.modelKeywordRe?.test(combined)) return false;
+      if (btn.getAttribute("aria-haspopup")) return false;
+      if (txt.length > 8) return false;
+      const r = btn.getBoundingClientRect();
+      return (
+        Math.abs(r.top - compRect.top) < 85 &&
+        r.left >= compRect.left + compRect.width * 0.45 &&
+        (btn.querySelector("svg, mat-icon") || btn.type === "submit")
+      );
+    });
+    if (nearBtns.length > 0) {
+      nearBtns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+      return nearBtns[0];
     }
     return null;
   }
 
-  async function submitComposer(config, composer) {
-    // Try immediately (no timer wait for background tabs!), then retry briefly if send icon fades in asynchronously
-    for (let attempt = 0; attempt < 12; attempt++) {
-      const btn = findSendButton(config, composer);
-      if (btn) {
-        btn.click();
-        return "button";
-      }
-      if (attempt < 11) await delay(100);
-    }
-    // Fallback: Enter key sequence
+  function pressEnter(composer) {
     composer.focus({ preventScroll: true });
     for (const type of ["keydown", "keypress", "keyup"]) {
       composer.dispatchEvent(
@@ -674,6 +663,36 @@
         })
       );
     }
+  }
+
+  async function submitComposer(config, composer) {
+    // Let Quill/React/Angular flush one micro-cycle via unthrottled SW timer so the real Send button swaps in
+    await delay(120);
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const btn = findSendButton(config, composer, attempt >= 5);
+      if (btn) {
+        btn.click();
+        await delay(280);
+        // Verify composer cleared or generation started; if still populated, retry click or Enter!
+        const liveComposer = findVisible(config.input) ?? composer;
+        const stillHasText = liveComposer && liveComposer.isConnected && readComposerText(liveComposer).trim().length > 0;
+        if (!stillHasText || isGenerating(config)) {
+          return "button";
+        }
+        // Retry once more with Enter if button click didn't take on first frame
+        if (attempt >= 2) {
+          pressEnter(liveComposer);
+          await delay(220);
+          if (readComposerText(liveComposer).trim().length === 0 || isGenerating(config)) {
+            return "button+enter";
+          }
+        }
+      } else {
+        await delay(140);
+      }
+    }
+    // Fallback: Enter key sequence + form.requestSubmit
+    pressEnter(composer);
     const form = composer.closest("form");
     if (form && typeof form.requestSubmit === "function") {
       try {
@@ -706,12 +725,10 @@
 
     return new Promise((resolve, reject) => {
       let finished = false;
-      let timer = null;
       let observer = null;
 
       const cleanup = () => {
         finished = true;
-        if (timer) clearInterval(timer);
         if (observer) observer.disconnect();
       };
 
@@ -744,7 +761,11 @@
 
         const now = Date.now();
         const elapsed = now - startedAt;
-        const generating = isGenerating(config);
+        const responses = collectResponses(config);
+        const rawCurrent = responses.at(-1) || "";
+        const isThinkingPlaceholder = isPlaceholderThinkingText(rawCurrent);
+        const current = isThinkingPlaceholder ? "" : cleanProviderReply(PROVIDER, rawCurrent);
+        const generating = isGenerating(config) || isThinkingPlaceholder;
         if (generating) {
           sawGenerating = true;
           sawSubmit = true;
@@ -754,21 +775,19 @@
         const composerCleared = !currentComposer || !currentComposer.isConnected || readComposerText(currentComposer).trim().length === 0;
         if (composerCleared) sawSubmit = true;
 
-        const responses = collectResponses(config);
-        const current = responses.at(-1) || "";
+        const cleanBefore = cleanProviderReply(PROVIDER, baseline.beforeText);
         const hasNewResponse =
-          Boolean(current) && (responses.length > baseline.beforeCount || current !== baseline.beforeText);
+          Boolean(current) && (responses.length > baseline.beforeCount || current !== cleanBefore);
 
         if (hasNewResponse) {
           sawSubmit = true;
           sawResponse = true;
-          if (current.startsWith(lastText) && lastText !== baseline.beforeText) {
+          if (current.startsWith(lastText) && lastText !== cleanBefore) {
             const delta = current.slice(lastText.length);
             if (delta && !config.streamFinalOnly) report({ type: "bridge:chunk", id, text: delta });
-          } else if (lastText === baseline.beforeText) {
+          } else if (lastText === cleanBefore || lastText === baseline.beforeText) {
             if (!config.streamFinalOnly) report({ type: "bridge:chunk", id, text: current });
           } else if (current !== lastText && !config.streamFinalOnly) {
-            // If DOM rewrote markdown block, send only if longer suffix
             if (current.length > lastText.length && current.startsWith(lastText.slice(0, Math.min(40, lastText.length)))) {
               const delta = current.slice(lastText.length);
               if (delta) report({ type: "bridge:chunk", id, text: delta });
@@ -786,10 +805,10 @@
           return;
         }
 
-        // Fast fail #2: submitted & not generating, yet 40s with zero captured response text
-        if (sawSubmit && !sawResponse && !generating && elapsed > 40_000) {
+        // Fast fail #2: submitted & not generating, yet 45s with zero captured response text
+        if (sawSubmit && !sawResponse && !generating && elapsed > 45_000) {
           fail(
-            `${PROVIDER} 网页已提交消息，但 40 秒内未抓取到回复内容（可能是新版页面结构变化或账号限流），请切到标签页查看并告知我适配。`
+            `${PROVIDER} 网页已提交消息，但 45 秒内未抓取到回复内容（可能是新版页面结构变化或账号限流），请切到标签页查看并告知我适配。`
           );
           return;
         }
@@ -801,7 +820,7 @@
         }
 
         const quietFor = now - lastChangeAt;
-        if (sawResponse && ((!generating && sawGenerating && quietFor > 1100) || (!sawGenerating && quietFor > 3500))) {
+        if (sawResponse && ((!generating && sawGenerating && quietFor > 1200) || (!sawGenerating && quietFor > 3500))) {
           succeed(lastText);
         }
       };
@@ -810,8 +829,15 @@
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true, characterData: true });
       }
-      timer = setInterval(check, 380);
-      setTimeout(check, 150);
+      // Unthrottled SW-backed loop so Edge's 5-min hidden-tab timer throttling can NEVER freeze polling!
+      (async () => {
+        await delay(150);
+        while (!finished) {
+          check();
+          if (finished) break;
+          await delay(420);
+        }
+      })();
     });
   }
 
@@ -1016,7 +1042,38 @@
     return null;
   }
 
+  function isPlaceholderThinkingText(raw) {
+    const cleaned = (raw || "")
+      .replace(/^#{1,3}\s*Grok\s*/i, "")
+      .replace(/^(正在思考|思考中|Thinking|Thought for\s+\d+\s*[s秒]|搜索中|Searching)\s*[.…]*$/i, "")
+      .trim();
+    return Boolean(raw && raw.trim()) && cleaned.length === 0;
+  }
+
+  function cleanProviderReply(provider, raw) {
+    let text = (raw || "").trim();
+    if (provider === "grok") {
+      text = text
+        .replace(/^#{1,3}\s*Grok\s*\n+/i, "")
+        .replace(/^(正在思考|思考中|Thinking\.{0,3}|Thought for\s+\d+\s*[s秒])\s*\n+/i, "")
+        .trim();
+    }
+    return text;
+  }
+
   function delay(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    if (document.visibilityState === "visible" || ms <= 20) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      chrome.runtime.sendMessage({ type: "bridge:wait", ms }).then(done).catch(() => {});
+      setTimeout(done, ms + 250);
+    });
   }
 })();
