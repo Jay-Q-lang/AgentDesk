@@ -5,6 +5,8 @@ import {
   FolderOpen,
   GitBranch,
   Menu,
+  PanelLeft,
+  PanelLeftClose,
   PanelRight,
   PanelRightClose,
   Square,
@@ -30,8 +32,10 @@ export function TopBar({
   captainEffort,
   moderatorStatus,
   powerOpen,
+  leftOpen,
   rightOpen,
   onOpenMobileSidebar,
+  onToggleLeft,
   onTogglePower,
   onToggleRight,
   onRename,
@@ -50,8 +54,10 @@ export function TopBar({
   captainEffort: string;
   moderatorStatus: ModeratorStatus;
   powerOpen: boolean;
+  leftOpen: boolean;
   rightOpen: boolean;
   onOpenMobileSidebar: () => void;
+  onToggleLeft: () => void;
   onTogglePower: () => void;
   onToggleRight: () => void;
   onRename: (title: string) => void;
@@ -91,6 +97,16 @@ export function TopBar({
             aria-label="打开话题列表"
           >
             <Menu size={18} />
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleLeft}
+            title={leftOpen ? "收起左侧话题栏" : "展开左侧话题栏"}
+            className="hidden rounded-lg p-1.5 transition-colors hover:bg-[var(--hub-surface-hover)] md:inline-flex"
+            style={{ color: leftOpen ? "var(--hub-text-secondary)" : "var(--hub-accent)" }}
+          >
+            {leftOpen ? <PanelLeftClose size={17} /> : <PanelLeft size={17} />}
           </button>
 
           {conversation && (

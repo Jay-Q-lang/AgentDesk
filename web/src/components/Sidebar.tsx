@@ -34,6 +34,7 @@ export function Sidebar({
   onBranch,
   onDelete,
   onOpenSettings,
+  desktopOpen = true,
   mobileOpen,
   onCloseMobile,
 }: {
@@ -47,6 +48,7 @@ export function Sidebar({
   onBranch: (id: string) => void;
   onDelete: (id: string) => void;
   onOpenSettings: () => void;
+  desktopOpen?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }) {
@@ -295,7 +297,7 @@ export function Sidebar({
 
   return (
     <>
-      <div className="hidden h-full md:block">{inner}</div>
+      {desktopOpen && <div className="hidden h-full md:block">{inner}</div>}
       {mobileOpen && (
         <div className="fixed inset-0 z-50 flex md:hidden">
           <div className="h-full shadow-2xl">{inner}</div>

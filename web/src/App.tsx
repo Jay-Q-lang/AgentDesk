@@ -30,6 +30,7 @@ function readFileAsBase64(file: File): Promise<string> {
 export function App() {
   const hub = useHub();
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [leftOpen, setLeftOpen] = useState(true);
   const [powerOpen, setPowerOpen] = useState(false);
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true));
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -300,6 +301,7 @@ export function App() {
         onBranch={(id) => void handleBranch(id)}
         onDelete={(id) => void api.deleteConversation(id)}
         onOpenSettings={() => setSettingsOpen(true)}
+        desktopOpen={leftOpen}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
@@ -314,8 +316,10 @@ export function App() {
           captainEffort={captainEffort}
           moderatorStatus={hub.moderatorStatus}
           powerOpen={powerOpen}
+          leftOpen={leftOpen}
           rightOpen={rightOpen}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+          onToggleLeft={() => setLeftOpen((v) => !v)}
           onTogglePower={() => setPowerOpen((v) => !v)}
           onToggleRight={() => setRightOpen((v) => !v)}
           onRename={(title) => void api.patchConversation(hub.activeId, { title })}

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, Lock, RefreshCw, Search, Star } from "lucide-react";
 import type { AgentConfig, AgentId, ModelListResult } from "../../../server/types";
 import { AgentBrandIcon } from "./PowerPopover";
@@ -36,10 +37,12 @@ export function ModelPickerPopover({
   align?: "left" | "right";
   placement?: "above" | "below";
 }) {
+  const markerRef = useRef<HTMLSpanElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "free" | "fav">("all");
   const [loading, setLoading] = useState(false);
+  const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null);
 
   const agent = agents.find((a) => a.id === activeAgentId) ?? agents[0];
   const modelResult = agent ? modelsByAgent[agent.id] : undefined;
@@ -54,13 +57,54 @@ export function ModelPickerPopover({
     }
   }, [open, agent, models.length, onLoadModels]);
 
+  // Smart viewport-clamped portal positioning: never clips behind Sidebar or overflow-hidden!
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+    const updatePosition = () => {
+      const anchor = markerRef.current?.parentElement;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const width = Math.min(336, vw - 24);
+      const rawLeft = align === "right" ? rect.right - width : rect.left;
+      const left = Math.max(12, Math.min(rawLeft, vw - width - 12));
+
+      const preferAbove = placement === "above";
+      const enoughAbove = rect.top >= 260;
+      const enoughBelow = vh - rect.bottom >= 260;
+      const showAbove = preferAbove ? enoughAbove || !enoughBelow : !enoughBelow && enoughAbove;
+
+      if (showAbove) {
+        setCoords({ left, bottom: Math.max(12, vh - rect.top + 8), width });
+      } else {
+        setCoords({ left, top: Math.min(vh - 120, rect.bottom + 8), width });
+      }
+    };
+
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, align, placement]);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      const target = e.target as Node;
+      if (ref.current && ref.current.contains(target)) return;
+      const anchor = markerRef.current?.parentElement;
+      if (anchor && anchor.contains(target)) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onDown);
@@ -82,7 +126,7 @@ export function ModelPickerPopover({
       .sort((a, b) => Number(favs.has(b.id)) - Number(favs.has(a.id)));
   }, [models, query, filter, favs]);
 
-  if (!open || !agent) return null;
+  if (!open || !agent) return <span ref={markerRef} className="hidden" />;
 
   const currentModel = selectedModelOverride !== undefined ? selectedModelOverride : agent.model ?? "";
   const currentEffort = selectedEffortOverride !== undefined ? selectedEffortOverride : agent.effort ?? "";
@@ -98,13 +142,19 @@ export function ModelPickerPopover({
     }
   };
 
-  return (
+  const popoverNode = coords ? (
     <div
       ref={ref}
-      className={`absolute z-50 w-[330px] max-w-[calc(100vw-24px)] rounded-2xl p-2.5 text-xs ${
-        placement === "above" ? "bottom-full mb-2" : "top-full mt-2"
-      } ${align === "right" ? "right-0" : "left-0"}`}
-      style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+      className="fixed z-[70] max-h-[75vh] overflow-y-auto rounded-2xl border p-2.5 text-xs"
+      style={{
+        left: coords.left,
+        top: coords.top,
+        bottom: coords.bottom,
+        width: coords.width,
+        borderColor: "var(--hub-border)",
+        background: "var(--hub-surface)",
+        boxShadow: "var(--hub-shadow-popover)",
+      }}
     >
       {headerNote && (
         <div
@@ -285,5 +335,12 @@ export function ModelPickerPopover({
         </div>
       )}
     </div>
+  ) : null;
+
+  return (
+    <>
+      <span ref={markerRef} className="hidden" />
+      {popoverNode && typeof document !== "undefined" ? createPortal(popoverNode, document.body) : null}
+    </>
   );
 }
