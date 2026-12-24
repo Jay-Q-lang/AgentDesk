@@ -149,3 +149,25 @@ test("splitHallToTopic copies range from anchor message and branchFromConversati
     env.cleanup();
   }
 });
+
+test("ChatEngine rejects @mentioning only offline AI instead of broadcasting to other online AIs", async () => {
+  let called = false;
+  const makeMock = (id: AgentId): CliAdapter => ({
+    id,
+    listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+    run: async ({ onEvent }) => {
+      called = true;
+      onEvent({ type: "done", finalText: "should not run" });
+    },
+  });
+  const env = setupEnv({ doubao: makeMock("doubao"), workbuddy: makeMock("workbuddy") });
+  try {
+    await assert.rejects(
+      () => env.engine.sendUserMessage("hall", { text: "hi @Gemini" }),
+      /Gemini.*断电关闭/
+    );
+    assert.equal(called, false);
+  } finally {
+    env.cleanup();
+  }
+});

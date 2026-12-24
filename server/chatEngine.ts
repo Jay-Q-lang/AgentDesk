@@ -29,9 +29,13 @@ const MENTION_ALIASES: Record<string, AgentId | "ALL"> = {
   all: "ALL",
 };
 
-export function parseMentions(text: string, onlineAgentIds: readonly AgentId[]): AgentId[] {
+export function parseMentionsDetailed(
+  text: string,
+  onlineAgentIds: readonly AgentId[]
+): { online: AgentId[]; offline: AgentId[] } {
   const onlineSet = new Set(onlineAgentIds);
-  const picked: AgentId[] = [];
+  const pickedOnline: AgentId[] = [];
+  const pickedOffline: AgentId[] = [];
   const regex = /@([\u4e00-\u9fa5A-Za-z0-9_-]+)/g;
   let m: RegExpExecArray | null;
   while ((m = regex.exec(text)) !== null) {
@@ -40,13 +44,19 @@ export function parseMentions(text: string, onlineAgentIds: readonly AgentId[]):
     if (!mapped) continue;
     if (mapped === "ALL") {
       for (const id of onlineAgentIds) {
-        if (!picked.includes(id)) picked.push(id);
+        if (!pickedOnline.includes(id)) pickedOnline.push(id);
       }
-    } else if (onlineSet.has(mapped) && !picked.includes(mapped)) {
-      picked.push(mapped);
+    } else if (onlineSet.has(mapped)) {
+      if (!pickedOnline.includes(mapped)) pickedOnline.push(mapped);
+    } else if (!pickedOffline.includes(mapped)) {
+      pickedOffline.push(mapped);
     }
   }
-  return picked;
+  return { online: pickedOnline, offline: pickedOffline };
+}
+
+export function parseMentions(text: string, onlineAgentIds: readonly AgentId[]): AgentId[] {
+  return parseMentionsDetailed(text, onlineAgentIds).online;
 }
 
 export interface ChatEngineDeps {
@@ -503,6 +513,29 @@ export class ChatEngine {
       throw new Error("消息内容不能为空");
     }
 
+    const online = this.powerGate.onlineAgentIds();
+    const { online: mentionedOnline, offline: mentionedOffline } = parseMentionsDetailed(text, online);
+    if (mentionedOnline.length === 0 && mentionedOffline.length > 0) {
+      const names = mentionedOffline.map((id) => this.agentDisplayName(id)).join("、");
+      throw new Error(
+        `你 @ 的 ${names} 当前处于断电关闭状态（服务重启后国外 AI 会自动复位关闭）。请先点右上角「⚡ 电源」将其通电开启，再重新发送。`
+      );
+    }
+
+    let targets: AgentId[];
+    if (mentionedOnline.length > 0) {
+      targets = mentionedOnline;
+    } else if (input.targetAgents && input.targetAgents.length > 0) {
+      targets = input.targetAgents.filter((id) => online.includes(id));
+    } else {
+      const fromConv = conv.activeAgents.filter((id) => online.includes(id));
+      targets = fromConv.length > 0 ? fromConv : online;
+    }
+
+    if (targets.length === 0) {
+      throw new Error("当前没有已启动的在线 AI，请先点击右上角「⚡ 电源」启动豆包或 WorkBuddy");
+    }
+
     const userMessage = this.db.insertMessage({
       conversationId,
       role: "user",
@@ -518,22 +551,6 @@ export class ChatEngine {
       const autoTitle = text.replace(/@[\u4e00-\u9fa5A-Za-z0-9_-]+/g, "").trim().slice(0, 22) || "新话题";
       const renamed = this.db.updateConversation(conv.id, { title: autoTitle });
       if (renamed) this.events.publish({ type: "conversation.upsert", conversation: renamed });
-    }
-
-    const online = this.powerGate.onlineAgentIds();
-    const mentioned = parseMentions(text, online);
-    let targets: AgentId[];
-    if (mentioned.length > 0) {
-      targets = mentioned;
-    } else if (input.targetAgents && input.targetAgents.length > 0) {
-      targets = input.targetAgents.filter((id) => online.includes(id));
-    } else {
-      const fromConv = conv.activeAgents.filter((id) => online.includes(id));
-      targets = fromConv.length > 0 ? fromConv : online;
-    }
-
-    if (targets.length === 0) {
-      throw new Error("当前没有已启动的在线 AI，请先点击右上角「⚡ 电源」启动豆包或 WorkBuddy");
     }
 
     const attached =

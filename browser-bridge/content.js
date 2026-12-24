@@ -3,7 +3,7 @@
 // without bypassing any security/CAPTCHA checks.
 
 (() => {
-  const BRIDGE_VERSION = "1.1.0";
+  const BRIDGE_VERSION = "1.1.1";
   if (window.__hubBridgeVersion === BRIDGE_VERSION) return;
   window.__hubBridgeVersion = BRIDGE_VERSION;
 
@@ -12,7 +12,7 @@
   let cancelledRequestId = null;
 
   const NON_MODEL_BUTTON_RE =
-    /upgrade|premium|免费试用|升级|share|分享|more|更多|options|选项|delete|删除|settings|设置|new chat|新对话|置顶|重命名|存档|copy|复制|登录|sign in|log in|get app|voice|语音|mic|麦克风|attach|附件|upload|上传/i;
+    /upgrade|premium|免费试用|升级|share|分享|more|更多|options|选项|delete|删除|settings|设置|new chat|新对话|置顶|重命名|存档|copy|复制|登录|sign in|log in|get app|voice|语音|mic|麦克风|dictate|听写|speech|record|录音|attach|附件|upload|上传|跳过|skip|好的回复|错误响应|滚动至底部|添加文件/i;
   const NON_MODEL_MENU_ITEM_RE =
     /^(分享|置顶|重命名|添加到项目|标记为未读|复制对话|在新标签页中打开|存档|删除|delete|archive|pin|rename|share|copy|settings|设置|sign out|退出|log out|help|帮助|upgrade|premium|免费试用|解锁扩展|subscribe)/i;
 
@@ -95,12 +95,14 @@
         "textarea",
       ],
       modelTrigger: [
+        "button[data-test-id='bard-mode-menu-button']",
+        "button[aria-label*='mode picker' i]",
         "button[data-test-id*='model' i]",
         "button[aria-label*='model' i]",
         "button[aria-haspopup='menu']",
         "button[aria-haspopup='listbox']",
       ],
-      modelKeywordRe: /\b(helium|neon|flash|pro|thinking|ultra|gemini|fast|everyday|deeper)\b/i,
+      modelKeywordRe: /\b(auto|helium|neon|flash|pro|thinking|ultra|gemini|fast|everyday|deeper|mode)\b/i,
       send: [
         "button.send-button:not(.stop)",
         "button.send-message-button",
@@ -158,19 +160,17 @@
         "textarea",
       ],
       modelTrigger: [
+        "button[aria-label^='型号']",
         "button[data-testid*='model' i]",
         "button[aria-label*='model' i]",
         "button[aria-haspopup='menu']",
         "button[aria-haspopup='listbox']",
       ],
-      modelKeywordRe: /\b(fast|build|auto|expert|heavy|think|deeper)\b/i,
+      modelKeywordRe: /\b(fast|build|auto|expert|heavy|think|deeper)\b|型号/i,
       send: [
         "button[data-testid='chat-submit']",
         "button[aria-label='Submit']",
         "button[aria-label='Send']",
-        "button[aria-label='发送']",
-        "form button[type='submit']",
-        "button[type='submit']",
       ],
       stop: [
         "button[data-testid='chat-stop']",
@@ -597,20 +597,32 @@
   }
 
   function findSendButton(config, composer) {
+    const container = findComposerContainer(composer);
     const selectors = [
       ...(config.send ?? []),
       "button[aria-label*='Send' i]",
       "button[aria-label*='Submit' i]",
-      "button[aria-label*='发送']",
-      "button[aria-label*='提交']",
+      "button[aria-label*='发送消息']",
       "button[data-testid*='send' i]",
       "button[data-testid*='submit' i]",
     ];
+    // Pass 1: search explicit send selectors INSIDE composer container first (avoids onboarding cards)
+    if (container) {
+      for (const sel of selectors) {
+        const btn = queryAllDeep(sel, container).find((item) => isButtonEnabled(item) && !isInSidebarOrNav(item));
+        if (btn) return btn;
+      }
+      const containerSubmit = queryAllDeep("button[type='submit'], button[aria-label='发送']", container).find(
+        (item) => isButtonEnabled(item) && !isInSidebarOrNav(item)
+      );
+      if (containerSubmit) return containerSubmit;
+    }
+    // Pass 2: explicit global selectors (excluding generic submit/发送 outside composer)
     for (const sel of selectors) {
       const btn = queryAllDeep(sel).find((item) => isButtonEnabled(item) && !isInSidebarOrNav(item));
       if (btn) return btn;
     }
-    // Heuristic fallback: rightmost enabled icon-only button inside composer container (e.g. ↑ submit button)
+    // Pass 3: heuristic fallback — rightmost enabled icon-only button inside composer container (e.g. ↑ submit button)
     if (composer) {
       const compRect = composer.getBoundingClientRect();
       const nearBtns = findButtonsNearComposer(composer).filter((btn) => {
@@ -623,8 +635,12 @@
         if (btn.getAttribute("aria-haspopup")) return false;
         if (txt.length > 8) return false;
         const r = btn.getBoundingClientRect();
-        // Send button sits to the right of composer center
-        return r.left >= compRect.left + compRect.width * 0.45 && (btn.querySelector("svg, mat-icon") || btn.type === "submit");
+        // Send button sits vertically aligned with composer and to the right of its center
+        return (
+          Math.abs(r.top - compRect.top) < 85 &&
+          r.left >= compRect.left + compRect.width * 0.45 &&
+          (btn.querySelector("svg, mat-icon") || btn.type === "submit")
+        );
       });
       if (nearBtns.length > 0) {
         nearBtns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
