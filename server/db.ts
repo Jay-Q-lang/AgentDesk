@@ -44,12 +44,24 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 export interface CreateConversationInput {
   id?: string;
   title: string;
+  kind?: "hall" | "topic" | "dm";
+  dmAgentId?: AgentId | null;
   workDir?: string;
   isPinned?: boolean;
   activeAgents?: AgentId[];
   parentConversationId?: string | null;
   branchSummary?: string | null;
+  board?: string | null;
+  heartbeatEnabled?: boolean;
   moderatorConfig?: ModeratorConfig | null;
+}
+
+export interface AgentSessionRecord {
+  conversationId: string;
+  agentId: AgentId;
+  sessionId: string | null;
+  lastMessageId: string | null;
+  updatedAt: string;
 }
 
 export interface InsertMessageInput {
@@ -65,6 +77,7 @@ export interface InsertMessageInput {
   thinking?: string | null;
   quoteMessageId?: string | null;
   isInterject?: boolean;
+  isProactive?: boolean;
   usage?: MessageUsage | null;
   steps?: MessageStep[];
   errorText?: string | null;
@@ -216,6 +229,15 @@ export class HubDb {
       );
 
       CREATE INDEX IF NOT EXISTS idx_orchestrations_conv ON orchestrations(conversation_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS agent_sessions (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL,
+        session_id TEXT,
+        last_message_id TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, agent_id)
+      );
     `);
 
     const orchCols = (this.db.prepare("PRAGMA table_info(orchestrations)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -224,6 +246,29 @@ export class HubDb {
     }
     if (!orchCols.includes("facilitator_model")) {
       this.db.exec("ALTER TABLE orchestrations ADD COLUMN facilitator_model TEXT;");
+    }
+
+    const convCols = (this.db.prepare("PRAGMA table_info(conversations)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!convCols.includes("kind")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'topic';");
+      this.db.exec("UPDATE conversations SET kind = 'hall' WHERE is_hall = 1;");
+    }
+    if (!convCols.includes("dm_agent_id")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN dm_agent_id TEXT;");
+    }
+    if (!convCols.includes("board")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN board TEXT;");
+    }
+    if (!convCols.includes("heartbeat_enabled")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN heartbeat_enabled INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!convCols.includes("last_heartbeat_at")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN last_heartbeat_at TEXT;");
+    }
+
+    const msgCols = (this.db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!msgCols.includes("is_proactive")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN is_proactive INTEGER NOT NULL DEFAULT 0;");
     }
   }
 
@@ -254,15 +299,23 @@ export class HubDb {
   }
 
   private mapConversation(row: Record<string, unknown>): Conversation {
+    const isHall = Boolean(row.is_hall);
+    const rawKind = typeof row.kind === "string" ? row.kind : isHall ? "hall" : "topic";
+    const kind: "hall" | "topic" | "dm" = rawKind === "hall" || rawKind === "dm" ? rawKind : isHall ? "hall" : "topic";
     return {
       id: String(row.id),
       title: String(row.title),
-      isHall: Boolean(row.is_hall),
+      kind,
+      dmAgentId: row.dm_agent_id ? (String(row.dm_agent_id) as AgentId) : null,
+      isHall,
       isPinned: Boolean(row.is_pinned),
       workDir: String(row.work_dir),
       activeAgents: parseJson<AgentId[]>(row.active_agents_json, ["doubao", "workbuddy"]),
       parentConversationId: row.parent_conversation_id ? String(row.parent_conversation_id) : null,
       branchSummary: row.branch_summary ? String(row.branch_summary) : null,
+      board: row.board ? String(row.board) : null,
+      heartbeatEnabled: Boolean(row.heartbeat_enabled),
+      lastHeartbeatAt: row.last_heartbeat_at ? String(row.last_heartbeat_at) : null,
       moderatorConfig: parseJson<ModeratorConfig | null>(row.moderator_config_json, null),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
@@ -299,30 +352,52 @@ export class HubDb {
     const id = input.id ?? crypto.randomUUID();
     const ts = nowIso();
     const title = input.title.trim() || "新话题";
+    const kind = input.kind ?? "topic";
+    const dmAgentId = input.dmAgentId ?? null;
     const workDir = input.workDir || DEFAULT_WORK_DIR;
     const isPinned = input.isPinned ? 1 : 0;
     const activeAgents = JSON.stringify(input.activeAgents ?? ["doubao", "workbuddy"]);
     const modJson = input.moderatorConfig ? JSON.stringify(input.moderatorConfig) : null;
+    const board = input.board ?? null;
+    const heartbeatEnabled = input.heartbeatEnabled ? 1 : 0;
 
     this.db
       .prepare(
         `INSERT INTO conversations
-         (id, title, is_hall, is_pinned, work_dir, active_agents_json, parent_conversation_id, branch_summary, moderator_config_json, created_at, updated_at)
-         VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, title, kind, dm_agent_id, is_hall, is_pinned, work_dir, active_agents_json, parent_conversation_id, branch_summary, board, heartbeat_enabled, moderator_config_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         title,
+        kind,
+        dmAgentId,
         isPinned,
         workDir,
         activeAgents,
         input.parentConversationId ?? null,
         input.branchSummary ?? null,
+        board,
+        heartbeatEnabled,
         modJson,
         ts,
         ts
       );
     return this.getConversation(id)!;
+  }
+
+  ensureDmConversation(agentId: AgentId, agentName: string, defaultWorkDir: string = DEFAULT_WORK_DIR): Conversation {
+    const id = `dm-${agentId}`;
+    const existing = this.getConversation(id);
+    if (existing) return existing;
+    return this.createConversation({
+      id,
+      title: `与 ${agentName} 私聊`,
+      kind: "dm",
+      dmAgentId: agentId,
+      workDir: defaultWorkDir,
+      activeAgents: [agentId],
+    });
   }
 
   updateConversation(
@@ -332,6 +407,9 @@ export class HubDb {
       isPinned: boolean;
       workDir: string;
       activeAgents: AgentId[];
+      board: string | null;
+      heartbeatEnabled: boolean;
+      lastHeartbeatAt: string | null;
       moderatorConfig: ModeratorConfig | null;
       updatedAt: string;
     }>
@@ -342,6 +420,9 @@ export class HubDb {
     const nextPinned = existing.isHall ? 1 : patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : existing.isPinned ? 1 : 0;
     const nextWorkDir = patch.workDir !== undefined ? patch.workDir : existing.workDir;
     const nextAgents = patch.activeAgents !== undefined ? JSON.stringify(patch.activeAgents) : JSON.stringify(existing.activeAgents);
+    const nextBoard = patch.board !== undefined ? patch.board : existing.board ?? null;
+    const nextHb = patch.heartbeatEnabled !== undefined ? (patch.heartbeatEnabled ? 1 : 0) : existing.heartbeatEnabled ? 1 : 0;
+    const nextLastHb = patch.lastHeartbeatAt !== undefined ? patch.lastHeartbeatAt : existing.lastHeartbeatAt ?? null;
     const nextMod = patch.moderatorConfig !== undefined
       ? patch.moderatorConfig ? JSON.stringify(patch.moderatorConfig) : null
       : existing.moderatorConfig ? JSON.stringify(existing.moderatorConfig) : null;
@@ -350,11 +431,52 @@ export class HubDb {
     this.db
       .prepare(
         `UPDATE conversations
-         SET title = ?, is_pinned = ?, work_dir = ?, active_agents_json = ?, moderator_config_json = ?, updated_at = ?
+         SET title = ?, is_pinned = ?, work_dir = ?, active_agents_json = ?, board = ?, heartbeat_enabled = ?, last_heartbeat_at = ?, moderator_config_json = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(nextTitle, nextPinned, nextWorkDir, nextAgents, nextMod, nextUpdated, id);
+      .run(nextTitle, nextPinned, nextWorkDir, nextAgents, nextBoard, nextHb, nextLastHb, nextMod, nextUpdated, id);
     return this.getConversation(id);
+  }
+
+  getAgentSession(conversationId: string, agentId: AgentId): AgentSessionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM agent_sessions WHERE conversation_id = ? AND agent_id = ?")
+      .get(conversationId, agentId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      conversationId: String(row.conversation_id),
+      agentId: String(row.agent_id) as AgentId,
+      sessionId: row.session_id ? String(row.session_id) : null,
+      lastMessageId: row.last_message_id ? String(row.last_message_id) : null,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertAgentSession(
+    conversationId: string,
+    agentId: AgentId,
+    patch: { sessionId?: string | null; lastMessageId?: string | null }
+  ): void {
+    const existing = this.getAgentSession(conversationId, agentId);
+    const sid = patch.sessionId !== undefined ? patch.sessionId : existing?.sessionId ?? null;
+    const lastId = patch.lastMessageId !== undefined ? patch.lastMessageId : existing?.lastMessageId ?? null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO agent_sessions (conversation_id, agent_id, session_id, last_message_id, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(conversation_id, agent_id)
+         DO UPDATE SET session_id = excluded.session_id, last_message_id = excluded.last_message_id, updated_at = excluded.updated_at`
+      )
+      .run(conversationId, agentId, sid, lastId, ts);
+  }
+
+  clearAgentSessions(conversationId: string, agentId?: AgentId): void {
+    if (agentId) {
+      this.db.prepare("DELETE FROM agent_sessions WHERE conversation_id = ? AND agent_id = ?").run(conversationId, agentId);
+    } else {
+      this.db.prepare("DELETE FROM agent_sessions WHERE conversation_id = ?").run(conversationId);
+    }
   }
 
   deleteConversation(id: string): void {
@@ -379,6 +501,7 @@ export class HubDb {
       thinking: row.thinking ? String(row.thinking) : null,
       quoteMessageId: row.quote_message_id ? String(row.quote_message_id) : null,
       isInterject: Boolean(row.is_interject),
+      isProactive: Boolean(row.is_proactive),
       usage: parseJson<MessageUsage | null>(row.usage_json, null),
       steps: parseJson<MessageStep[]>(row.steps_json, []),
       errorText: row.error_text ? String(row.error_text) : null,
@@ -407,8 +530,8 @@ export class HubDb {
     this.db
       .prepare(
         `INSERT INTO messages
-         (id, conversation_id, role, agent_id, model, effort, capability, status, content, thinking, quote_message_id, is_interject, usage_json, steps_json, error_text, duration_ms, moderator_meta_json, source_channel, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, conversation_id, role, agent_id, model, effort, capability, status, content, thinking, quote_message_id, is_interject, is_proactive, usage_json, steps_json, error_text, duration_ms, moderator_meta_json, source_channel, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -423,6 +546,7 @@ export class HubDb {
         input.thinking ?? null,
         input.quoteMessageId ?? null,
         input.isInterject ? 1 : 0,
+        input.isProactive ? 1 : 0,
         input.usage ? JSON.stringify(input.usage) : null,
         JSON.stringify(input.steps ?? []),
         input.errorText ?? null,

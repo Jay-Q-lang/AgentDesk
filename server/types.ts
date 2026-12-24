@@ -76,12 +76,17 @@ export interface ModeratorConfig {
 export interface Conversation {
   id: string;
   title: string;
+  kind?: "hall" | "topic" | "dm";
+  dmAgentId?: AgentId | null;
   isHall: boolean;
   isPinned: boolean;
   workDir: string;
   activeAgents: AgentId[];
   parentConversationId?: string | null;
   branchSummary?: string | null;
+  board?: string | null;
+  heartbeatEnabled?: boolean;
+  lastHeartbeatAt?: string | null;
   moderatorConfig?: ModeratorConfig | null;
   createdAt: string;
   updatedAt: string;
@@ -125,6 +130,7 @@ export interface Message {
   thinking?: string | null;
   quoteMessageId?: string | null;
   isInterject: boolean;
+  isProactive?: boolean;
   usage?: MessageUsage | null;
   steps: MessageStep[];
   errorText?: string | null;

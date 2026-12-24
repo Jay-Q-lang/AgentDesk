@@ -9,6 +9,7 @@ import {
   PanelLeftClose,
   PanelRight,
   PanelRightClose,
+  Sparkles,
   Square,
   X,
   Zap,
@@ -45,6 +46,8 @@ export function TopBar({
   onLoadModels,
   onToggleFavorite,
   onStopModerator,
+  onToggleHeartbeat,
+  onRunHeartbeat,
 }: {
   conversation: Conversation | null;
   agents: AgentConfig[];
@@ -67,6 +70,8 @@ export function TopBar({
   onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
   onToggleFavorite: (id: AgentId, modelId: string) => void;
   onStopModerator: () => void;
+  onToggleHeartbeat: (enabled: boolean) => void;
+  onRunHeartbeat: () => void;
 }) {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -252,6 +257,34 @@ export function TopBar({
                 align="right"
                 placement="below"
               />
+            </div>
+          )}
+
+          {conversation && (
+            <div className="hidden items-center gap-1 xl:flex">
+              <button
+                type="button"
+                onClick={() => onToggleHeartbeat(!conversation.heartbeatEnabled)}
+                title="Muse 主动跟进：静默 3 分钟后让主理人轻声提醒遗漏或下一步建议（仅调用国内豆包/WorkBuddy）"
+                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors"
+                style={
+                  conversation.heartbeatEnabled
+                    ? { borderColor: "#D97706", background: "rgba(245,158,11,0.12)", color: "#B45309" }
+                    : { borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }
+                }
+              >
+                <Sparkles size={11} />
+                <span>{conversation.heartbeatEnabled ? "主动跟进: 开" : "主动跟进"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onRunHeartbeat}
+                title="立刻让主理人巡检一次本话题，看看有没有值得主动提醒你的事"
+                className="rounded-full border px-2 py-1 text-[11px] hover:bg-[var(--hub-surface-hover)]"
+                style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
+              >
+                巡检
+              </button>
             </div>
           )}
 

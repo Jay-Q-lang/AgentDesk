@@ -314,6 +314,12 @@ export function App() {
           setSettingsSection("agents");
           setSettingsOpen(true);
         }}
+        onOpenDm={(agentId) => {
+          void api
+            .ensureDm(agentId)
+            .then((res) => hub.selectConversation(res.conversation.id))
+            .catch((e) => hub.showToast(e instanceof Error ? e.message : "打开私聊失败"));
+        }}
         desktopOpen={leftOpen}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
@@ -342,6 +348,18 @@ export function App() {
           onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
           onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
           onStopModerator={() => void api.stopModerator(hub.activeId)}
+          onToggleHeartbeat={(enabled) => {
+            void api
+              .patchConversation(hub.activeId, { heartbeatEnabled: enabled })
+              .then(() => hub.showToast(enabled ? "已开启主动跟进（静默 3 分钟后主理人自动轻声巡检）" : "已关闭本话题主动跟进"))
+              .catch((e) => hub.showToast(e instanceof Error ? e.message : "设置失败"));
+          }}
+          onRunHeartbeat={() => {
+            void api
+              .runHeartbeat(hub.activeId)
+              .then((res) => hub.showToast(res.posted ? "主理人已发出一条主动思考提醒" : res.message || "巡检完成，无需打扰"))
+              .catch((e) => hub.showToast(e instanceof Error ? e.message : "巡检失败"));
+          }}
         />
 
         <PowerPopover
@@ -378,6 +396,25 @@ export function App() {
                   .peerReview(hub.activeId, msg.id)
                   .then(() => hub.showToast("已发起互评"))
                   .catch((e) => hub.showToast(e instanceof Error ? e.message : "互评失败"));
+              }}
+              onRetry={(msg) => {
+                void api
+                  .retryMessage(msg.id)
+                  .then(() => hub.showToast("正在单人原地重试，不打扰其他 AI"))
+                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "重试失败"));
+              }}
+              onHandoff={(msg, target) => {
+                void api
+                  .handoffMessage(msg.id, target)
+                  .then(() => hub.showToast(`已采纳并交给 ${target === "doubao" ? "豆包" : "WorkBuddy"} 落地执行`))
+                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "交棒失败"));
+              }}
+              onRememberRule={(msg) => {
+                const snippet = msg.content.replace(/\s+/g, " ").trim().slice(0, 180);
+                void api
+                  .addMemory("global", snippet)
+                  .then(() => hub.showToast("⭐ 已记为全局规矩，所有话题自动遵循"))
+                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "保存规矩失败"));
               }}
               onSplitFromHere={(msg) => void handleSplitHall(msg.id)}
               onBranchFromHere={(msg) => void handleBranch(hub.activeId, msg.id)}
@@ -436,7 +473,11 @@ export function App() {
           <RightWorkspace
             open={rightOpen}
             onClose={() => setRightOpen(false)}
+            conversation={hub.activeConversation}
             conversationId={hub.activeId}
+            agents={hub.agents}
+            bridgeInfo={hub.bridgeInfo}
+            messages={hub.messages}
             artifacts={hub.artifacts}
             memories={hub.memories}
             tasks={hub.tasks}
@@ -452,6 +493,16 @@ export function App() {
             }}
             onDeleteMemory={async (id) => {
               await api.deleteMemory(id);
+            }}
+            onSaveBoard={async (board) => {
+              await api.patchConversation(hub.activeId, { board });
+              hub.showToast("已更新群公告白板，所有 AI 下一轮自动同步");
+            }}
+            onOpenDm={(agentId) => {
+              void api
+                .ensureDm(agentId)
+                .then((res) => hub.selectConversation(res.conversation.id))
+                .catch((e) => hub.showToast(e instanceof Error ? e.message : "打开私聊失败"));
             }}
             onSelectSkill={(s) => {
               setActiveSkill(s);

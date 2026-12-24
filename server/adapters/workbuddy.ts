@@ -9,11 +9,17 @@ export const DEFAULT_WORKBUDDY_BIN = "D:\\work\\openclaw-hub\\tools\\npm-global\
 export const DEFAULT_CHAT_SANDBOX = "D:\\work\\openclaw-hub\\data\\hub\\chat-sandbox";
 const MODEL_CACHE_OK_MS = 10 * 60_000;
 const MODEL_CACHE_FAIL_MS = 15_000;
+const WARM_IDLE_TTL_MS = 15 * 60_000;
 
 type Obj = Record<string, unknown>;
 const asObj = (v: unknown): Obj | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null);
 const asStr = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const asNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
+/** Strip leaked raw `<tool_calls:...>` XML blocks emitted occasionally when tools are disabled. */
+export function stripLeakedToolCalls(text: string): string {
+  return text.replace(/<tool_calls:[^>]*>[\s\S]*?<\/tool_calls:[^>]*>/g, "").trim();
+}
 
 export function parseWorkbuddyLine(line: string, opts: { hasStreamedDelta?: boolean; hasStreamedThinking?: boolean } = {}): AdapterEvent[] {
   const trimmed = line.trim();
@@ -29,8 +35,12 @@ export function parseWorkbuddyLine(line: string, opts: { hasStreamedDelta?: bool
 
   const type = asStr(obj.type);
   if (type === "system" && obj.subtype === "init") {
+    const out: AdapterEvent[] = [];
     const model = asStr(obj.model);
-    return model ? [{ type: "model", model }] : [];
+    const sid = asStr(obj.session_id);
+    if (model) out.push({ type: "model", model });
+    if (sid) out.push({ type: "session", sessionId: sid });
+    return out;
   }
 
   // Real-time token streaming via --include-partial-messages
@@ -80,6 +90,8 @@ export function parseWorkbuddyLine(line: string, opts: { hasStreamedDelta?: bool
 
   if (type === "result") {
     const out: AdapterEvent[] = [];
+    const sid = asStr(obj.session_id);
+    if (sid) out.push({ type: "session", sessionId: sid });
     const usage = asObj(obj.usage);
     if (usage) {
       const inputTokens =
@@ -143,8 +155,11 @@ export function buildWorkbuddyArgs(opts: {
   model?: string;
   effort?: string;
   uploadDir?: string;
+  warmStreamJson?: boolean;
 }): string[] {
-  const args = ["-p", opts.prompt, "--output-format", "stream-json", "--include-partial-messages"];
+  const args = opts.warmStreamJson
+    ? ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"]
+    : ["-p", opts.prompt, "--output-format", "stream-json", "--include-partial-messages"];
   if (opts.model) args.push("--model", opts.model);
   if (opts.effort) args.push("--effort", opts.effort);
 
@@ -154,14 +169,36 @@ export function buildWorkbuddyArgs(opts: {
     if (opts.uploadDir && opts.uploadDir !== opts.cwd) dirs.push(opts.uploadDir);
     args.push("--add-dir", ...dirs);
   } else {
-    // Pure chat mode: physically disable write/exec tools at CLI level
+    // Pure chat mode: physically disable write/exec tools at CLI level & skip slow MCP loads
     if (opts.uploadDir) {
-      args.push("--tools", "Read", "--permission-mode", "plan", "--add-dir", opts.uploadDir);
+      args.push("--tools", "Read", "--permission-mode", "plan", "--add-dir", opts.uploadDir, "--strict-mcp-config");
     } else {
-      args.push("--tools", "");
+      args.push("--tools", "", "--strict-mcp-config");
     }
   }
   return args;
+}
+
+interface WarmTurn {
+  options: AdapterRunOptions;
+  hasStreamedDelta: boolean;
+  hasStreamedThinking: boolean;
+  accRaw: string;
+  resolve: () => void;
+  onAbort: () => void;
+}
+
+interface WarmProcess {
+  key: string;
+  child: ChildProcess;
+  lineBuf: string;
+  stderrTail: string;
+  logStream: fs.WriteStream | null;
+  busy: boolean;
+  alive: boolean;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  currentTurn: WarmTurn | null;
+  close: (reason?: string) => void;
 }
 
 export class WorkbuddyAdapter implements CliAdapter {
@@ -169,10 +206,27 @@ export class WorkbuddyAdapter implements CliAdapter {
   private readonly binPath: string;
   private readonly sandboxDir: string;
   private modelCache: { at: number; ok: boolean; data: ModelListResult } | null = null;
+  private readonly warmPool = new Map<string, WarmProcess>();
 
   constructor(binPath: string = DEFAULT_WORKBUDDY_BIN, sandboxDir: string = DEFAULT_CHAT_SANDBOX) {
     this.binPath = binPath;
     this.sandboxDir = sandboxDir;
+  }
+
+  /** Report whether a warm persistent process is currently alive for a given conversation prefix. */
+  hasWarmSession(conversationId: string): boolean {
+    const prefix = `${conversationId}:`;
+    for (const [key, wp] of this.warmPool) {
+      if (wp.alive && key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  closeAll(): void {
+    for (const wp of [...this.warmPool.values()]) {
+      wp.close("服务关闭");
+    }
+    this.warmPool.clear();
   }
 
   async listModels(cwd: string, forceRefresh = false): Promise<ModelListResult> {
@@ -198,6 +252,201 @@ export class WorkbuddyAdapter implements CliAdapter {
 
   async run(options: AdapterRunOptions): Promise<void> {
     fs.mkdirSync(this.sandboxDir, { recursive: true });
+    // Use persistent warm stream-json process when caller supplies a sessionKey!
+    if (options.sessionKey) {
+      const poolKey = `${options.sessionKey}:${options.capability}:${options.model || "default"}:${options.effort || "default"}:${options.uploadDir || ""}`;
+      const existing = this.warmPool.get(poolKey);
+      if (existing && existing.alive && !existing.busy) {
+        return this.runOnWarmProcess(existing, options);
+      }
+      if (!existing || (!existing.alive && !existing.busy)) {
+        const wp = this.spawnWarmProcess(poolKey, options);
+        return this.runOnWarmProcess(wp, options);
+      }
+    }
+    return this.runOneShot(options);
+  }
+
+  private spawnWarmProcess(key: string, options: AdapterRunOptions): WarmProcess {
+    const env = buildChildEnv();
+    const cliArgs = buildWorkbuddyArgs({
+      prompt: "",
+      cwd: options.cwd,
+      capability: options.capability,
+      model: options.model,
+      effort: options.effort,
+      uploadDir: options.uploadDir,
+      warmStreamJson: true,
+    });
+    const { cmd, args } = resolveLaunchSpec(this.binPath, cliArgs);
+    const effectiveCwd = options.capability === "chat_only" ? this.sandboxDir : options.cwd;
+    const child = spawn(cmd, args, {
+      cwd: effectiveCwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const wp: WarmProcess = {
+      key,
+      child,
+      lineBuf: "",
+      stderrTail: "",
+      logStream: null,
+      busy: false,
+      alive: true,
+      idleTimer: null,
+      currentTurn: null,
+      close: (reason) => {
+        if (!wp.alive) return;
+        wp.alive = false;
+        if (wp.idleTimer) {
+          clearTimeout(wp.idleTimer);
+          wp.idleTimer = null;
+        }
+        if (this.warmPool.get(key) === wp) {
+          this.warmPool.delete(key);
+        }
+        const turn = wp.currentTurn;
+        wp.currentTurn = null;
+        wp.busy = false;
+        killProcessTree(child);
+        if (turn) {
+          turn.options.signal.removeEventListener("abort", turn.onAbort);
+          if (!turn.options.signal.aborted && reason) {
+            turn.options.onEvent({ type: "error", message: reason });
+          }
+          turn.resolve();
+        }
+        try {
+          wp.logStream?.end();
+        } catch {
+          /* ignore */
+        }
+      },
+    };
+
+    const handleLine = (line: string) => {
+      const turn = wp.currentTurn;
+      if (!turn) return;
+      try {
+        wp.logStream?.write(line + "\n");
+      } catch {
+        /* ignore */
+      }
+      const events = parseWorkbuddyLine(line, {
+        hasStreamedDelta: turn.hasStreamedDelta,
+        hasStreamedThinking: turn.hasStreamedThinking,
+      });
+      for (const ev of events) {
+        if (ev.type === "delta") {
+          turn.hasStreamedDelta = true;
+          turn.accRaw += ev.text;
+        }
+        if (ev.type === "thinking") turn.hasStreamedThinking = true;
+        if (ev.type === "done") {
+          const finalClean =
+            typeof ev.finalText === "string" ? stripLeakedToolCalls(ev.finalText) : stripLeakedToolCalls(turn.accRaw);
+          wp.currentTurn = null;
+          wp.busy = false;
+          turn.options.signal.removeEventListener("abort", turn.onAbort);
+          wp.idleTimer = setTimeout(() => wp.close(), WARM_IDLE_TTL_MS);
+          turn.options.onEvent({ type: "done", finalText: finalClean || null });
+          turn.resolve();
+          return;
+        }
+        if (ev.type === "error") {
+          wp.currentTurn = null;
+          wp.busy = false;
+          turn.options.signal.removeEventListener("abort", turn.onAbort);
+          wp.idleTimer = setTimeout(() => wp.close(), WARM_IDLE_TTL_MS);
+          turn.options.onEvent(ev);
+          turn.resolve();
+          return;
+        }
+        turn.options.onEvent(ev);
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      wp.lineBuf += chunk.toString("utf8");
+      const lines = wp.lineBuf.split(/\r?\n/);
+      wp.lineBuf = lines.pop() ?? "";
+      for (const l of lines) handleLine(l);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const s = chunk.toString("utf8");
+      wp.stderrTail = (wp.stderrTail + s).slice(-1200);
+      try {
+        wp.logStream?.write("[stderr] " + s);
+      } catch {
+        /* ignore */
+      }
+    });
+
+    child.on("error", (err) => wp.close(`WorkBuddy 热会话启动失败：${err.message}`));
+    child.on("close", (code) => {
+      if (wp.lineBuf.trim()) handleLine(wp.lineBuf);
+      wp.lineBuf = "";
+      const errMsg =
+        code !== 0
+          ? wp.stderrTail.trim()
+            ? `WorkBuddy 异常退出 (${code}): ${wp.stderrTail.trim().slice(-240)}`
+            : `WorkBuddy 异常退出 (${code})`
+          : undefined;
+      wp.close(errMsg);
+    });
+
+    this.warmPool.set(key, wp);
+    return wp;
+  }
+
+  private runOnWarmProcess(wp: WarmProcess, options: AdapterRunOptions): Promise<void> {
+    if (options.signal.aborted) return Promise.resolve();
+    if (wp.idleTimer) {
+      clearTimeout(wp.idleTimer);
+      wp.idleTimer = null;
+    }
+    if (options.logFile) {
+      try {
+        fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
+        wp.logStream?.end();
+        wp.logStream = fs.createWriteStream(options.logFile, { flags: "a" });
+      } catch {
+        wp.logStream = null;
+      }
+    }
+
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        wp.close();
+      };
+      const turn: WarmTurn = {
+        options,
+        hasStreamedDelta: false,
+        hasStreamedThinking: false,
+        accRaw: "",
+        resolve,
+        onAbort,
+      };
+      wp.busy = true;
+      wp.currentTurn = turn;
+      options.signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const payload =
+          JSON.stringify({
+            type: "user",
+            message: { role: "user", content: options.prompt },
+          }) + "\n";
+        wp.child.stdin?.write(payload);
+      } catch (err) {
+        wp.close(`WorkBuddy 写入失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  }
+
+  private runOneShot(options: AdapterRunOptions): Promise<void> {
     const env = buildChildEnv();
     const cliArgs = buildWorkbuddyArgs({
       prompt: options.prompt,
@@ -219,80 +468,69 @@ export class WorkbuddyAdapter implements CliAdapter {
       let lineBuf = "";
       let logStream: fs.WriteStream | null = null;
       if (options.logFile) {
-        try {
-          fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
-          logStream = fs.createWriteStream(options.logFile, { flags: "a" });
-          logStream.on("error", () => {
-            logStream = null;
-          });
-        } catch {
-          logStream = null;
-        }
+        fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
+        logStream = fs.createWriteStream(options.logFile, { flags: "a" });
       }
 
-      let child: ChildProcess;
-      try {
-        child = spawn(cmd, args, { cwd: effectiveCwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-      } catch (err) {
-        logStream?.end();
-        options.onEvent({ type: "error", message: err instanceof Error ? err.message : String(err) });
-        resolve();
-        return;
-      }
+      const child: ChildProcess = spawn(cmd, args, {
+        cwd: effectiveCwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
 
       const onAbort = () => {
         killProcessTree(child);
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
-      child.stdin?.end();
 
-      const processLine = (rawLine: string) => {
-        logStream?.write(`${rawLine}\n`);
-        const isStreamEvent = rawLine.trim().includes('"type":"stream_event"') || rawLine.trim().includes('"type": "stream_event"');
-        for (const ev of parseWorkbuddyLine(rawLine, { hasStreamedDelta, hasStreamedThinking })) {
-          if (ev.type === "delta" && isStreamEvent) hasStreamedDelta = true;
-          if (ev.type === "thinking" && isStreamEvent) hasStreamedThinking = true;
+      const handleLine = (line: string) => {
+        logStream?.write(line + "\n");
+        const events = parseWorkbuddyLine(line, { hasStreamedDelta, hasStreamedThinking });
+        for (const ev of events) {
+          if (ev.type === "delta") hasStreamedDelta = true;
+          if (ev.type === "thinking") hasStreamedThinking = true;
           if (ev.type === "done") sentDone = true;
           if (ev.type === "error") sentError = true;
           options.onEvent(ev);
         }
       };
 
-      child.stdout?.setEncoding("utf8");
-      child.stdout?.on("data", (chunk: string) => {
-        lineBuf += chunk;
-        let idx: number;
-        while ((idx = lineBuf.indexOf("\n")) >= 0) {
-          const line = lineBuf.slice(0, idx);
-          lineBuf = lineBuf.slice(idx + 1);
-          processLine(line);
-        }
+      child.stdout?.on("data", (chunk: Buffer) => {
+        lineBuf += chunk.toString("utf8");
+        const lines = lineBuf.split(/\r?\n/);
+        lineBuf = lines.pop() ?? "";
+        for (const l of lines) handleLine(l);
       });
 
-      child.stderr?.setEncoding("utf8");
-      child.stderr?.on("data", (chunk: string) => {
-        logStream?.write(`[stderr] ${chunk}`);
-        stderrTail = (stderrTail + chunk).slice(-1500);
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const s = chunk.toString("utf8");
+        stderrTail = (stderrTail + s).slice(-1200);
+        logStream?.write("[stderr] " + s);
       });
 
       child.on("error", (err) => {
         options.signal.removeEventListener("abort", onAbort);
         logStream?.end();
-        if (!sentError && !options.signal.aborted) {
-          options.onEvent({ type: "error", message: err.message });
+        if (!options.signal.aborted) {
+          options.onEvent({ type: "error", message: `启动 WorkBuddy 失败：${err.message}` });
         }
         resolve();
       });
 
       child.on("close", (code) => {
+        if (lineBuf.trim()) handleLine(lineBuf);
         options.signal.removeEventListener("abort", onAbort);
-        if (lineBuf.trim()) processLine(lineBuf);
         logStream?.end();
-        if (!options.signal.aborted) {
-          if (code !== 0 && code !== null && !sentError) {
-            const tail = stderrTail.trim().split(/\r?\n/).slice(-1)[0];
-            options.onEvent({ type: "error", message: tail || `WorkBuddy 退出码 ${code}` });
-          } else if (!sentDone && !sentError) {
+        if (!sentDone && !sentError && !options.signal.aborted) {
+          if (code !== 0) {
+            options.onEvent({
+              type: "error",
+              message: stderrTail.trim()
+                ? `WorkBuddy 异常退出 (${code}): ${stderrTail.trim().slice(-300)}`
+                : `WorkBuddy 异常退出 (${code})`,
+            });
+          } else {
             options.onEvent({ type: "done", finalText: null });
           }
         }

@@ -87,6 +87,7 @@ export interface ExecuteAgentTurnOptions {
   effortOverride?: string;
   quoteMessageId?: string | null;
   moderatorMeta?: ModeratorMessageMeta | null;
+  isProactive?: boolean;
   displayTransform?: (raw: string) => string;
   attachmentPaths?: string[];
   recordedTurnFiles?: Set<string>;
@@ -151,11 +152,15 @@ export class ChatEngine {
       );
     }
 
+    if (conv.board?.trim()) {
+      parts.push(`【群公告 / 课题活白板】\n${conv.board.trim().slice(0, 1500)}`);
+    }
+
     if (conv.branchSummary) {
       parts.push(`【前情分支摘要】\n${conv.branchSummary}`);
     }
 
-    // Bounded group history from SQLite (excluding the just-inserted latest user msg to avoid duplication)
+    // Bounded group history from SQLite (incremental delta if this AI already has a warm session in this room!)
     let allMsgs = this.db
       .listMessages(conv.id)
       .filter((m) => (m.status === "done" || m.role === "user") && m.id !== opts.excludeMessageId);
@@ -166,9 +171,19 @@ export class ChatEngine {
         if (idx >= 0) allMsgs = allMsgs.slice(idx + 1);
       }
     }
-    const maxMsgs = conv.isHall ? 12 : 16;
-    const maxChars = conv.isHall ? 9_000 : 12_000;
-    const recent = allMsgs.slice(-maxMsgs);
+    const existingSession = this.db.getAgentSession(conv.id, targetAgentId);
+    let contextMsgs = allMsgs;
+    let isIncremental = false;
+    if (existingSession?.sessionId && existingSession.lastMessageId) {
+      const seenIdx = allMsgs.findIndex((m) => m.id === existingSession.lastMessageId);
+      if (seenIdx >= 0 && seenIdx < allMsgs.length) {
+        contextMsgs = allMsgs.slice(seenIdx + 1);
+        isIncremental = true;
+      }
+    }
+    const maxMsgs = isIncremental ? 10 : conv.isHall ? 10 : 14;
+    const maxChars = isIncremental ? 4_500 : conv.isHall ? 7_500 : 10_000;
+    const recent = contextMsgs.slice(-maxMsgs);
     const transcriptLines: string[] = [];
     let totalChars = 0;
     for (let i = recent.length - 1; i >= 0; i--) {
@@ -180,7 +195,10 @@ export class ChatEngine {
       totalChars += line.length;
     }
     if (transcriptLines.length > 0) {
-      parts.push("【群聊上下文】\n" + transcriptLines.join("\n\n"));
+      parts.push(
+        (isIncremental ? "【自你上次发言后的增量新消息】\n" : "【群聊上下文】\n") +
+          transcriptLines.join("\n\n")
+      );
     }
 
     if (opts.quoteMessageId) {
@@ -234,6 +252,7 @@ export class ChatEngine {
       thinking: "",
       quoteMessageId: options.quoteMessageId ?? null,
       moderatorMeta: options.moderatorMeta ?? null,
+      isProactive: Boolean(options.isProactive),
     });
     this.events.publish({ type: "message.upsert", message: msg });
 
@@ -298,6 +317,11 @@ export class ChatEngine {
         options.attachmentPaths && options.attachmentPaths.length > 0
           ? path.join(this.uploadsRoot, conv.id)
           : undefined;
+      const storedSession = !options.modelOverride && !options.effortOverride
+        ? this.db.getAgentSession(conv.id, options.agentId)
+        : null;
+      const sessionKey = !options.modelOverride && !options.effortOverride ? `${conv.id}:${options.agentId}` : undefined;
+      let capturedSessionId: string | null = null;
 
       try {
         await adapter.run({
@@ -306,6 +330,8 @@ export class ChatEngine {
           capability,
           model: effectiveModel,
           effort: effectiveEffort,
+          sessionKey,
+          resumeSessionId: storedSession?.sessionId ?? null,
           uploadDir: convUploadDir && fs.existsSync(convUploadDir) ? convUploadDir : undefined,
           logFile,
           signal: controller.signal,
@@ -313,6 +339,8 @@ export class ChatEngine {
             if (controller.signal.aborted) return;
             if (ev.type === "model") {
               latestModel = ev.model;
+            } else if (ev.type === "session") {
+              capturedSessionId = ev.sessionId;
             } else if (ev.type === "delta") {
               accContent += ev.text;
               this.events.publish({
@@ -375,6 +403,14 @@ export class ChatEngine {
         durationMs,
       })!;
       this.events.publish({ type: "message.upsert", message: finalMsg });
+
+      // Persist warm/resume session pointer on clean completion so next turn is fast & continuous!
+      if (finalStatus === "done" && sessionKey) {
+        this.db.upsertAgentSession(conv.id, options.agentId, {
+          sessionId: capturedSessionId ?? storedSession?.sessionId ?? null,
+          lastMessageId: finalMsg.id,
+        });
+      }
 
       const updatedTask = this.db.updateTask(task.id, {
         status: aborted ? "stopped" : errorText ? "error" : "done",
@@ -527,6 +563,12 @@ export class ChatEngine {
       targets = mentionedOnline;
     } else if (input.targetAgents && input.targetAgents.length > 0) {
       targets = input.targetAgents.filter((id) => online.includes(id));
+    } else if (conv.kind === "dm" && conv.dmAgentId) {
+      if (!online.includes(conv.dmAgentId)) {
+        const dmName = this.agentDisplayName(conv.dmAgentId);
+        throw new Error(`私聊对象「${dmName}」当前处于断电关闭状态，请先在右上角「⚡ 电源」将其开启。`);
+      }
+      targets = [conv.dmAgentId];
     } else {
       // Every AI switched ON in the top-right Power panel participates in group chat by default
       targets = online;
@@ -586,6 +628,94 @@ export class ChatEngine {
 
     const done = Promise.all(promises);
     return { userMessage, targets, done };
+  }
+
+  /** Re-run a single assistant message's agent turn without disturbing any other AI in the room. */
+  retryMessage(messageId: string, modelOverride?: string): { done: Promise<Message> } {
+    const oldMsg = this.db.getMessage(messageId);
+    if (!oldMsg || oldMsg.role !== "assistant" || !oldMsg.agentId) {
+      throw new Error("只能重试 AI 回复消息");
+    }
+    const conv = this.db.getConversation(oldMsg.conversationId);
+    if (!conv) throw new Error("会话不存在");
+    const agent = this.powerGate.assertCallable(oldMsg.agentId);
+
+    // Find the nearest preceding user message so the retried turn answers it accurately
+    const all = this.db.listMessages(conv.id);
+    const idx = all.findIndex((m) => m.id === oldMsg.id);
+    const prevUser = [...all.slice(0, idx >= 0 ? idx : all.length)].reverse().find((m) => m.role === "user");
+    const capability = oldMsg.capability ?? agent.capability;
+    // Clear stale session cursor when explicitly retrying with a fresh run or different model
+    if (modelOverride) {
+      this.db.clearAgentSessions(conv.id, oldMsg.agentId);
+    }
+
+    const done = this.executeAgentTurn({
+      conversationId: conv.id,
+      agentId: oldMsg.agentId,
+      prompt: () => {
+        const freshConv = this.db.getConversation(conv.id)!;
+        return this.buildContextPrompt(freshConv, oldMsg.agentId!, capability, {
+          latestUserText: prevUser?.content,
+          excludeMessageId: oldMsg.id,
+          quoteMessageId: oldMsg.quoteMessageId,
+        });
+      },
+      capabilityOverride: capability,
+      modelOverride,
+      quoteMessageId: oldMsg.quoteMessageId,
+    });
+    return { done };
+  }
+
+  /** One-click handoff: pass a Brain/discussion message straight to a Worker AI (Doubao/WorkBuddy) to execute. */
+  handoffMessageToWorker(messageId: string, targetAgentId: AgentId): { done: Promise<Message> } {
+    const sourceMsg = this.db.getMessage(messageId);
+    if (!sourceMsg) throw new Error("原消息不存在");
+    const conv = this.db.getConversation(sourceMsg.conversationId);
+    if (!conv) throw new Error("会话不存在");
+    this.powerGate.assertCallable(targetAgentId);
+
+    const srcName = sourceMsg.role === "user" ? "我" : sourceMsg.agentId ? this.agentDisplayName(sourceMsg.agentId) : "系统";
+    const userNote = this.db.insertMessage({
+      conversationId: conv.id,
+      role: "user",
+      content: `请「${this.agentDisplayName(targetAgentId)}」采纳 ${srcName} 的上述方案并直接推进落地执行。`,
+      quoteMessageId: sourceMsg.id,
+      sourceChannel: "web",
+    });
+    this.events.publish({ type: "message.upsert", message: userNote });
+
+    const done = this.executeAgentTurn({
+      conversationId: conv.id,
+      agentId: targetAgentId,
+      prompt: () => {
+        const freshConv = this.db.getConversation(conv.id)!;
+        return this.buildContextPrompt(freshConv, targetAgentId, "work_chat", {
+          quoteMessageId: sourceMsg.id,
+          extraInstruction: `用户已决定采纳上述「${srcName}」提出的方案/思路，请你立即在工作目录（${freshConv.workDir}）落地执行，并在聊天里简洁汇报做了什么与核心结果。`,
+        });
+      },
+      capabilityOverride: "work_chat",
+      quoteMessageId: sourceMsg.id,
+    });
+    return { done };
+  }
+
+  ensureDmConversation(agentId: AgentId): Conversation {
+    const agent = this.powerGate.getAgent(agentId);
+    const cfg = this.powerGate.getConfig();
+    const conv = this.db.ensureDmConversation(agentId, agent.name, cfg.defaultWorkDir);
+    this.events.publish({ type: "conversation.upsert", conversation: conv });
+    return conv;
+  }
+
+  listBusyAgents(): AgentId[] {
+    const set = new Set<AgentId>();
+    for (const run of this.activeRuns.values()) {
+      set.add(run.agentId);
+    }
+    return [...set];
   }
 
   triggerPeerReview(conversationId: string, anchorMessageId?: string): { done: Promise<Message[]> } {

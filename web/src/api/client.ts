@@ -180,11 +180,26 @@ export const api = {
   getConversation: (id: string) => req<ConversationDetail>(`/api/conversations/${encodeURIComponent(id)}`),
   patchConversation: (
     id: string,
-    patch: { title?: string; isPinned?: boolean; workDir?: string; activeAgents?: AgentId[] }
+    patch: {
+      title?: string;
+      isPinned?: boolean;
+      workDir?: string;
+      activeAgents?: AgentId[];
+      board?: string | null;
+      heartbeatEnabled?: boolean;
+    }
   ) =>
     req<{ conversation: Conversation }>(`/api/conversations/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+  ensureDm: (agentId: AgentId) =>
+    req<{ conversation: Conversation }>(`/api/conversations/dm/${encodeURIComponent(agentId)}`, {
+      method: "POST",
+    }),
+  runHeartbeat: (convId: string) =>
+    req<{ posted: boolean; message?: string }>(`/api/conversations/${encodeURIComponent(convId)}/heartbeat`, {
+      method: "POST",
     }),
   deleteConversation: (id: string) =>
     req<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -206,6 +221,16 @@ export const api = {
     }),
   stopMessage: (msgId: string) =>
     req<{ stopped: boolean }>(`/api/messages/${encodeURIComponent(msgId)}/stop`, { method: "POST" }),
+  retryMessage: (msgId: string, model?: string) =>
+    req<{ ok: boolean }>(`/api/messages/${encodeURIComponent(msgId)}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    }),
+  handoffMessage: (msgId: string, targetAgentId: AgentId) =>
+    req<{ ok: boolean; targetAgentId: AgentId }>(`/api/messages/${encodeURIComponent(msgId)}/handoff`, {
+      method: "POST",
+      body: JSON.stringify({ targetAgentId }),
+    }),
   peerReview: (convId: string, anchorMessageId?: string) =>
     req<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(convId)}/peer-review`, {
       method: "POST",

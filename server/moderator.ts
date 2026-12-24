@@ -259,7 +259,7 @@ export class ModeratorEngine {
       const focusLine = focus ? `本轮聚焦：${focus}。` : "";
       const speakerGen = session.generation;
 
-      await Promise.all(
+      await Promise.allSettled(
         speakers.map(async (speakerId) => {
           if (session.stopped || session.generation !== speakerGen || session.forceRedirected) return;
           const myStance = normalized.stances?.[speakerId];
@@ -286,13 +286,14 @@ export class ModeratorEngine {
               moderatorMeta: { round, part: "speak", focus },
             });
           } catch (err) {
+            // Fault-tolerant: skip ONLY the failing/offline speaker instead of killing the entire discussion!
+            const name = this.powerGate.getAgent(speakerId).name;
             const notice = this.db.insertMessage({
               conversationId,
               role: "system",
-              content: `成员发言异常，已暂停本轮：${err instanceof Error ? err.message : String(err)}`,
+              content: `已跳过「${name}」本轮发言（${err instanceof Error ? err.message : String(err)}），其余成员继续。`,
             });
             this.events.publish({ type: "message.upsert", message: notice });
-            session.stopped = true;
           }
         })
       );
@@ -372,7 +373,7 @@ export class ModeratorEngine {
               .join("\n"),
           });
           try {
-            await this.chatEngine.executeAgentTurn({
+            const summaryMsg = await this.chatEngine.executeAgentTurn({
               conversationId,
               agentId: normalized.facilitator,
               prompt: concludePrompt,
@@ -382,6 +383,13 @@ export class ModeratorEngine {
               moderatorMeta: { round, part: "conclude" },
               displayTransform: (raw) => parseModeratorDecision(raw).displayText || raw.trim(),
             });
+            // Persist post-meeting summary straight onto the room's living whiteboard ("群公告")!
+            if (summaryMsg.status === "done" && summaryMsg.content.trim()) {
+              const updatedConv = this.db.updateConversation(conversationId, {
+                board: summaryMsg.content.trim().slice(0, 1500),
+              });
+              if (updatedConv) this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
+            }
           } catch (err) {
             const notice = this.db.insertMessage({
               conversationId,
@@ -465,6 +473,10 @@ export class ModeratorEngine {
         if (action === "conclude") {
           const summaryText = parsed.decision?.message || parsed.displayText || "本轮讨论已达成共识并收口。";
           publishCaptainMessage(summaryText, "conclude", parsed.decision?.focus, silentRes);
+          const updatedConv = this.db.updateConversation(conversationId, {
+            board: summaryText.trim().slice(0, 1500),
+          });
+          if (updatedConv) this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
           break;
         }
 

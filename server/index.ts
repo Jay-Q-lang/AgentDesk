@@ -19,6 +19,7 @@ import { ChatEngine } from "./chatEngine.ts";
 import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
 import { HubDb } from "./db.ts";
 import { EventBus } from "./events.ts";
+import { HeartbeatService } from "./heartbeat.ts";
 import { ModeratorEngine } from "./moderator.ts";
 import { discoverNetworkUrls } from "./network.ts";
 import { LeadOrchestrator } from "./orchestrator.ts";
@@ -183,6 +184,8 @@ export function createHubServer(options: HubServerOptions = {}) {
   });
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
   const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator });
+  const heartbeat = new HeartbeatService({ db, powerGate, events, chatEngine });
+  heartbeat.start();
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
@@ -515,6 +518,8 @@ export function createHubServer(options: HubServerOptions = {}) {
             isPinned?: boolean;
             workDir?: string;
             activeAgents?: AgentId[];
+            board?: string | null;
+            heartbeatEnabled?: boolean;
           }>(req);
           if (body.workDir !== undefined) {
             if (!isDirectLoopback(req)) {
@@ -574,12 +579,53 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
+      // QQ-style 1v1 DM conversation with any AI
+      const dmMatch = /^\/api\/conversations\/dm\/([a-z]+)$/.exec(pathname);
+      if (dmMatch && method === "POST") {
+        const agentId = dmMatch[1] as AgentId;
+        const conv = chatEngine.ensureDmConversation(agentId);
+        sendJson(res, 200, { conversation: conv });
+        return;
+      }
+
+      // Muse-style proactive heartbeat check on demand
+      const hbMatch = /^\/api\/conversations\/([^/]+)\/heartbeat$/.exec(pathname);
+      if (hbMatch && method === "POST") {
+        const id = decodeURIComponent(hbMatch[1]);
+        const result = await heartbeat.runCheck(id);
+        sendJson(res, 200, result);
+        return;
+      }
+
       // Stop a running message
       const msgStopMatch = /^\/api\/messages\/([^/]+)\/stop$/.exec(pathname);
       if (msgStopMatch && method === "POST") {
         const msgId = decodeURIComponent(msgStopMatch[1]);
         const stopped = chatEngine.stopMessage(msgId);
         sendJson(res, 200, { stopped });
+        return;
+      }
+
+      // Single-message retry (with optional model override)
+      const msgRetryMatch = /^\/api\/messages\/([^/]+)\/retry$/.exec(pathname);
+      if (msgRetryMatch && method === "POST") {
+        const msgId = decodeURIComponent(msgRetryMatch[1]);
+        const body = await readJson<{ model?: string }>(req).catch(() => ({} as { model?: string }));
+        const run = chatEngine.retryMessage(msgId, body.model);
+        void run.done.catch(() => {});
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      // One-click handoff: pass a Brain/discussion bubble to a Worker AI (Doubao/WorkBuddy)
+      const msgHandoffMatch = /^\/api\/messages\/([^/]+)\/handoff$/.exec(pathname);
+      if (msgHandoffMatch && method === "POST") {
+        const msgId = decodeURIComponent(msgHandoffMatch[1]);
+        const body = await readJson<{ targetAgentId?: AgentId }>(req);
+        const target = (body.targetAgentId || "doubao") as AgentId;
+        const run = chatEngine.handoffMessageToWorker(msgId, target);
+        void run.done.catch(() => {});
+        sendJson(res, 202, { ok: true, targetAgentId: target });
         return;
       }
 
@@ -964,6 +1010,7 @@ export function createHubServer(options: HubServerOptions = {}) {
   });
 
   const close = async () => {
+    heartbeat.stop();
     browserBridge.close();
     events.close();
     server.closeAllConnections?.();

@@ -5,15 +5,20 @@ import {
   ClipboardList,
   FolderClock,
   Maximize2,
+  Megaphone,
+  MessageCircle,
   Minimize2,
+  Pencil,
   Plus,
   Terminal,
   Trash2,
+  Users,
   Wrench,
   X,
 } from "lucide-react";
-import type { Artifact, Memory, TaskRun } from "../../../../server/types";
-import { api, type LocalSkill, type RecentFileEntry } from "../../api/client";
+import type { AgentConfig, AgentId, Artifact, Conversation, Memory, Message, TaskRun } from "../../../../server/types";
+import { api, type BridgeInfo, type LocalSkill, type RecentFileEntry } from "../../api/client";
+import { AgentBrandIcon } from "../PowerPopover";
 import { ArtifactFileIcon } from "../chat/MessageBubble";
 import { ArtifactCanvas } from "./ArtifactCanvas";
 
@@ -26,7 +31,11 @@ function formatBytes(n: number): string {
 export function RightWorkspace({
   open,
   onClose,
+  conversation,
   conversationId,
+  agents,
+  bridgeInfo,
+  messages,
   artifacts,
   memories,
   tasks,
@@ -39,12 +48,18 @@ export function RightWorkspace({
   onSelectTab,
   onAddMemory,
   onDeleteMemory,
+  onSaveBoard,
+  onOpenDm,
   onSelectSkill,
   onToast,
 }: {
   open: boolean;
   onClose: () => void;
+  conversation: Conversation | null;
   conversationId: string;
+  agents: AgentConfig[];
+  bridgeInfo: BridgeInfo | null;
+  messages: Message[];
   artifacts: Artifact[];
   memories: Memory[];
   tasks: TaskRun[];
@@ -57,6 +72,8 @@ export function RightWorkspace({
   onSelectTab: (tabId: string) => void;
   onAddMemory: (scope: "global" | "conversation", content: string) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
+  onSaveBoard: (board: string) => Promise<void>;
+  onOpenDm: (agentId: AgentId) => void;
   onSelectSkill: (skill: LocalSkill) => void;
   onToast: (msg: string) => void;
 }) {
@@ -64,6 +81,8 @@ export function RightWorkspace({
   const [addingMem, setAddingMem] = useState(false);
   const [memInput, setMemInput] = useState("");
   const [memScope, setMemScope] = useState<"conversation" | "global">("conversation");
+  const [editingBoard, setEditingBoard] = useState(false);
+  const [boardDraft, setBoardDraft] = useState("");
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [recentOpen, setRecentOpen] = useState(false);
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
@@ -207,8 +226,156 @@ export function RightWorkspace({
       {activeArtifact ? (
         <ArtifactCanvas artifact={activeArtifact} directLoopback={directLoopback} onToast={onToast} />
       ) : (
-        /* Mode 1: Doubao-style Agent Summary & Resource Drawer */
+        /* Mode 1: QQ-style Group Notice (Whiteboard) + Live Member Roster + Summary Drawer */
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 text-xs">
+          {/* 0a. QQ Group Notice / Living Whiteboard */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                <Megaphone size={12} style={{ color: "var(--hub-accent)" }} />
+                群公告 · 课题活白板
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setBoardDraft(conversation?.board ?? "");
+                  setEditingBoard((v) => !v);
+                }}
+                className="rounded-md p-1 hover:bg-[var(--hub-surface-hover)]"
+                style={{ color: "var(--hub-text-secondary)" }}
+                title="编辑群公告/白板"
+              >
+                <Pencil size={12} />
+              </button>
+            </div>
+            {editingBoard ? (
+              <div className="space-y-1.5 rounded-xl border p-2" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                <textarea
+                  rows={4}
+                  value={boardDraft}
+                  onChange={(e) => setBoardDraft(e.target.value)}
+                  placeholder="记下本话题已拍板结论、待办分工、踩坑备忘，所有 AI 每轮都会读到它…"
+                  className="w-full resize-none bg-transparent text-xs leading-relaxed outline-none"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingBoard(false)}
+                    className="rounded-lg px-2 py-1 text-[11px]"
+                    style={{ color: "var(--hub-text-muted)" }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void onSaveBoard(boardDraft).then(() => setEditingBoard(false));
+                    }}
+                    className="rounded-lg px-2.5 py-1 text-[11px] font-medium text-white"
+                    style={{ background: "var(--hub-accent)" }}
+                  >
+                    发布公告
+                  </button>
+                </div>
+              </div>
+            ) : conversation?.board?.trim() ? (
+              <div
+                className="whitespace-pre-wrap rounded-xl border p-2.5 text-[11.5px] leading-relaxed"
+                style={{
+                  borderColor: "color-mix(in srgb, var(--hub-accent) 25%, var(--hub-border))",
+                  background: "var(--hub-accent-soft)",
+                  color: "var(--hub-text)",
+                }}
+              >
+                {conversation.board}
+              </div>
+            ) : (
+              <div
+                className="rounded-xl border border-dashed px-3 py-2.5 text-[11px]"
+                style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }}
+              >
+                主理人会后总结会自动贴在这里，也可点右上角铅笔手动钉住目标与结论。
+              </div>
+            )}
+          </section>
+
+          {/* 0b. QQ-style Group Member List with live status & 1v1 DM button */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+                <Users size={12} />
+                群成员（{agents.filter((a) => !a.locked && a.power === "on").length}/{agents.length} 在线）
+              </span>
+            </div>
+            <div className="space-y-1">
+              {agents.map((a) => {
+                const isOn = !a.locked && a.power === "on";
+                const isThinking = messages.some(
+                  (m) => m.agentId === a.id && (m.status === "running" || m.status === "queued")
+                );
+                const isWeb = a.group === "brain";
+                const tabOpen = bridgeInfo?.openProviders.includes(a.id) ?? false;
+                const dotColor = isThinking ? "#2F6BFF" : isOn ? "#10B981" : isWeb && tabOpen ? "#F59E0B" : "#9CA3AF";
+                const statusLabel = isThinking
+                  ? "思考中…"
+                  : isOn
+                    ? isWeb
+                      ? "网页热在线"
+                      : "热在线"
+                    : a.locked
+                      ? "未解锁桥接"
+                      : isWeb && tabOpen
+                        ? "标签已开·未通电"
+                        : "未启动";
+                return (
+                  <div
+                    key={a.id}
+                    className="flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-[var(--hub-surface-soft)]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <div className="relative shrink-0">
+                        <AgentBrandIcon id={a.id} size={26} />
+                        <span
+                          className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--hub-surface)] ${isThinking ? "animate-pulse" : ""}`}
+                          style={{ background: dotColor }}
+                        />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1">
+                          <span className="truncate text-[12px] font-medium" style={{ color: "var(--hub-text)" }}>
+                            {a.name}
+                          </span>
+                          <span
+                            className="shrink-0 rounded px-1 py-[1px] text-[9px]"
+                            style={{
+                              background: a.group === "brain" ? "rgba(139,92,246,0.12)" : "var(--hub-accent-soft)",
+                              color: a.group === "brain" ? "#7C3AED" : "var(--hub-accent)",
+                            }}
+                          >
+                            {a.group === "brain" ? "大脑" : "干将"}
+                          </span>
+                        </div>
+                        <div className="truncate text-[10px]" style={{ color: isThinking ? "var(--hub-accent)" : "var(--hub-text-muted)" }}>
+                          {statusLabel}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenDm(a.id)}
+                      title={`与 ${a.name} 1v1 私聊`}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10px] transition-colors hover:border-[var(--hub-accent)] hover:text-[var(--hub-accent)]"
+                      style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
+                    >
+                      <MessageCircle size={10} />
+                      私聊
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
           {/* 1. Related memories */}
           <section>
             <div className="mb-2 flex items-center justify-between">

@@ -29,8 +29,12 @@ export function parseDoubaoLine(line: string): AdapterEvent[] {
 
   const type = asStr(obj.type);
   if (type === "system" && obj.subtype === "init") {
+    const out: AdapterEvent[] = [];
     const model = asStr(obj.model);
-    return model ? [{ type: "model", model }] : [];
+    const sid = asStr(obj.session_id);
+    if (model) out.push({ type: "model", model });
+    if (sid) out.push({ type: "session", sessionId: sid });
+    return out;
   }
   if (type === "stream_event") {
     const ev = asObj(obj.event);
@@ -56,15 +60,20 @@ export function parseDoubaoLine(line: string): AdapterEvent[] {
   }
   if (type === "result") {
     const resObj = asObj(obj.result);
+    const sid = asStr(obj.session_id);
     const errorsArr = Array.isArray(obj.errors)
       ? obj.errors.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
       : [];
     const resultText = asStr(obj.result) ?? asStr(resObj?.content) ?? (errorsArr.length > 0 ? errorsArr.join("；") : null);
     const isError = obj.is_error === true || (typeof obj.subtype === "string" && obj.subtype !== "success");
+    const evs: AdapterEvent[] = [];
+    if (sid) evs.push({ type: "session", sessionId: sid });
     if (isError) {
-      return [{ type: "error", message: resultText?.trim() || "豆包执行失败" }];
+      evs.push({ type: "error", message: resultText?.trim() || "豆包执行失败" });
+    } else {
+      evs.push({ type: "done", finalText: resultText?.trim() ? resultText : null });
     }
-    return [{ type: "done", finalText: resultText?.trim() ? resultText : null }];
+    return evs;
   }
   return [];
 }
@@ -109,11 +118,16 @@ export function buildDoubaoArgs(opts: {
   capability: AgentCapability;
   model?: string;
   effort?: string;
+  resumeSessionId?: string | null;
   sandboxDir: string;
 }): string[] {
   // In chat_only mode, isolate cwd to the empty sandboxDir (avoiding --permission-mode ask_always which fails in headless -p mode!)
   const effectiveCwd = opts.capability === "chat_only" ? opts.sandboxDir : opts.cwd;
-  const args = ["-p", opts.prompt, "--output-format", "stream-json", "-C", effectiveCwd];
+  const args: string[] = [];
+  if (opts.resumeSessionId && /^[A-Za-z0-9._:-]+$/.test(opts.resumeSessionId)) {
+    args.push("--resume", opts.resumeSessionId);
+  }
+  args.push("-p", opts.prompt, "--output-format", "stream-json", "-C", effectiveCwd);
   if (opts.model) args.push("--model", opts.model);
   if (opts.effort) args.push("--effort", opts.effort);
   return args;
@@ -187,15 +201,15 @@ export class DoubaoAdapter implements CliAdapter {
   async run(options: AdapterRunOptions): Promise<void> {
     fs.mkdirSync(this.sandboxDir, { recursive: true });
     const env = buildChildEnv();
-    const cliArgs = buildDoubaoArgs({
+    const cliArgsBase = {
       prompt: options.prompt,
       cwd: options.cwd,
       capability: options.capability,
       model: options.model,
       effort: options.effort,
       sandboxDir: this.sandboxDir,
-    });
-    const launch = this.spawnFn === spawn ? resolveLaunchSpec(this.binPath, cliArgs) : { cmd: this.binPath, args: cliArgs };
+    };
+    let resumeId: string | null = options.resumeSessionId ?? null;
     const effectiveCwd = options.capability === "chat_only" ? this.sandboxDir : options.cwd;
 
     let attempt = 0;
@@ -203,8 +217,23 @@ export class DoubaoAdapter implements CliAdapter {
       attempt += 1;
       if (options.signal.aborted) return;
 
+      const cliArgs = buildDoubaoArgs({ ...cliArgsBase, resumeSessionId: resumeId });
+      const launch = this.spawnFn === spawn ? resolveLaunchSpec(this.binPath, cliArgs) : { cmd: this.binPath, args: cliArgs };
       const outcome = await this.runSingleAttempt(launch.cmd, launch.args, effectiveCwd, env, options);
       if (options.signal.aborted) return;
+
+      // If resuming a stale session failed before any output, fall back cleanly once to a fresh session
+      if (
+        resumeId &&
+        outcome.errored &&
+        outcome.emittedChars === 0 &&
+        !outcome.emittedToolStep &&
+        !outcome.sentDone &&
+        attempt <= this.retryDelaysMs.length
+      ) {
+        resumeId = null;
+        continue;
+      }
 
       // Critical invariant: ONLY retry on auth_unavailable when ZERO text, thinking, tool side-effects, or done occurred!
       if (

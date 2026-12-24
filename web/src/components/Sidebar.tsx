@@ -10,7 +10,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AgentConfig, Conversation } from "../../../server/types";
+import type { AgentConfig, AgentId, Conversation } from "../../../server/types";
+import { AgentBrandIcon } from "./PowerPopover";
 
 function relativeTime(iso: string): string {
   const diff = Math.max(0, Date.now() - Date.parse(iso));
@@ -34,6 +35,7 @@ export function Sidebar({
   onBranch,
   onDelete,
   onOpenSettings,
+  onOpenDm,
   desktopOpen = true,
   mobileOpen,
   onCloseMobile,
@@ -48,6 +50,7 @@ export function Sidebar({
   onBranch: (id: string) => void;
   onDelete: (id: string) => void;
   onOpenSettings: () => void;
+  onOpenDm: (agentId: AgentId) => void;
   desktopOpen?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -57,20 +60,25 @@ export function Sidebar({
 
   const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
 
-  const { pinnedList, topicList } = useMemo(() => {
+  const { pinnedList, dmList, topicList } = useMemo(() => {
     const q = query.trim().toLowerCase();
     const filtered = q
-      ? conversations.filter((c) => c.title.toLowerCase().includes(q))
+      ? conversations.filter(
+          (c) => c.title.toLowerCase().includes(q) || (c.lastMessagePreview ?? "").toLowerCase().includes(q)
+        )
       : conversations;
     return {
-      pinnedList: filtered.filter((c) => c.isHall || c.isPinned),
-      topicList: filtered.filter((c) => !c.isHall && !c.isPinned),
+      pinnedList: filtered.filter((c) => c.isHall || (c.isPinned && c.kind !== "dm")),
+      dmList: filtered.filter((c) => c.kind === "dm"),
+      topicList: filtered.filter((c) => !c.isHall && !c.isPinned && c.kind !== "dm"),
     };
   }, [conversations, query]);
 
   const renderItem = (conv: Conversation) => {
     const active = conv.id === activeId;
     const menuOpen = menuId === conv.id;
+    const dmAgent = conv.kind === "dm" && conv.dmAgentId ? agents.find((a) => a.id === conv.dmAgentId) : null;
+    const dmOnline = Boolean(dmAgent && !dmAgent.locked && dmAgent.power === "on");
     return (
       <div
         key={conv.id}
@@ -85,55 +93,74 @@ export function Sidebar({
             onSelect(conv.id);
             onCloseMobile();
           }}
-          className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all"
+          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all"
           style={
             active
-              ? { background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-card)" }
+              ? { background: "var(--hub-accent-soft)", boxShadow: "inset 2px 0 0 var(--hub-accent)" }
               : { background: "transparent" }
           }
         >
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              {conv.isHall && <Pin size={12} className="shrink-0" style={{ color: "var(--hub-accent)" }} />}
-              {!conv.isHall && conv.isPinned && (
-                <Pin size={11} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
-              )}
-              <span
-                className="truncate text-[13px] font-medium"
-                style={{ color: active ? "var(--hub-text)" : "var(--hub-text-secondary)" }}
-              >
-                {conv.title}
-              </span>
-            </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-              {conv.isHall ? (
-                <>
-                  <span className="truncate">
-                    {onlineAgents.length > 0 ? onlineAgents.map((a) => a.name).join("、") : "暂无在线 AI"}
-                  </span>
-                  <span>·</span>
-                  <span className="shrink-0">{relativeTime(conv.updatedAt)}</span>
-                </>
-              ) : (
-                <>
-                  {conv.artifactCount ? <span>{conv.artifactCount} 个产物 ·</span> : null}
-                  <span className="shrink-0">{relativeTime(conv.updatedAt)}</span>
-                </>
-              )}
-            </div>
-          </div>
-
-          {conv.isHall && onlineAgents.length > 0 && (
-            <div className="mt-1 flex shrink-0 items-center gap-1">
-              {onlineAgents.map((a) => (
-                <span
+          {/* QQ-style avatar slot */}
+          {conv.isHall ? (
+            <div className="relative grid h-9 w-9 shrink-0 grid-cols-2 gap-[1px] overflow-hidden rounded-xl bg-[var(--hub-surface-soft)] p-[2px]">
+              {(onlineAgents.length > 0 ? onlineAgents : agents).slice(0, 4).map((a) => (
+                <img
                   key={a.id}
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{ background: a.id === "doubao" ? "var(--hub-accent)" : "var(--hub-emerald)" }}
+                  src={a.id === "doubao" ? "/brands/doubao.png" : a.id === "workbuddy" ? "/brands/workbuddy.png" : `/brands/${a.id}.svg`}
+                  alt=""
+                  className="h-full w-full rounded-[4px] object-cover"
                 />
               ))}
             </div>
+          ) : dmAgent ? (
+            <div className="relative shrink-0">
+              <AgentBrandIcon id={dmAgent.id} size={34} />
+              <span
+                className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--hub-sidebar)]"
+                style={{ background: dmOnline ? "#10B981" : "#9CA3AF" }}
+              />
+            </div>
+          ) : (
+            <div
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs font-semibold"
+              style={{ background: "var(--hub-surface)", color: active ? "var(--hub-accent)" : "var(--hub-text-muted)" }}
+            >
+              #
+            </div>
           )}
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-1">
+              <div className="flex min-w-0 items-center gap-1">
+                {conv.isHall && <Pin size={11} className="shrink-0" style={{ color: "var(--hub-accent)" }} />}
+                {!conv.isHall && conv.isPinned && (
+                  <Pin size={10} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
+                )}
+                <span
+                  className="truncate text-[13px] font-medium"
+                  style={{ color: active ? "var(--hub-text)" : "var(--hub-text-secondary)" }}
+                >
+                  {dmAgent ? dmAgent.name : conv.title}
+                </span>
+              </div>
+              <span className="shrink-0 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                {relativeTime(conv.updatedAt)}
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-center gap-1.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+              {conv.lastMessagePreview ? (
+                <span className="truncate">{conv.lastMessagePreview.replace(/\s+/g, " ")}</span>
+              ) : conv.isHall ? (
+                <span className="truncate">
+                  {onlineAgents.length > 0 ? `${onlineAgents.length} 位在线：${onlineAgents.map((a) => a.name).join("、")}` : "暂无在线 AI"}
+                </span>
+              ) : dmAgent ? (
+                <span>{dmOnline ? "1v1 在线可聊" : "离线（需先开电源）"}</span>
+              ) : (
+                <span>{conv.artifactCount ? `${conv.artifactCount} 个产物` : "空话题"}</span>
+              )}
+            </div>
+          </div>
         </button>
 
         {!conv.isHall && (
@@ -246,18 +273,51 @@ export function Sidebar({
       </div>
 
       {/* Lists */}
-      <div className="flex-1 overflow-y-auto px-2.5 pb-3">
+      <div className="flex-1 overflow-y-auto px-2 pb-3">
         {pinnedList.length > 0 && (
           <div className="mb-3">
-            <div className="px-2 pb-1 text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
-              置顶
+            <div className="px-2 pb-1 text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
+              置顶群聊
             </div>
-            <div className="space-y-1">{pinnedList.map(renderItem)}</div>
+            <div className="space-y-0.5">{pinnedList.map(renderItem)}</div>
           </div>
         )}
 
+        {/* QQ-style quick 1v1 DM strip */}
+        <div className="mb-3">
+          <div className="flex items-center justify-between px-2 pb-1 text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
+            <span>1v1 私聊</span>
+            <span className="font-normal">点头像直聊</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5 px-1.5 pb-1">
+            {agents.map((a) => {
+              const isOn = !a.locked && a.power === "on";
+              return (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => {
+                    onOpenDm(a.id);
+                    onCloseMobile();
+                  }}
+                  title={`与 ${a.name} 1v1 私聊（${isOn ? "在线" : "未通电"}）`}
+                  className="relative rounded-full p-0.5 transition-transform hover:scale-105"
+                  style={{ opacity: isOn ? 1 : 0.45 }}
+                >
+                  <AgentBrandIcon id={a.id} size={26} />
+                  <span
+                    className="absolute right-0 bottom-0 h-2 w-2 rounded-full ring-1 ring-[var(--hub-sidebar)]"
+                    style={{ background: isOn ? "#10B981" : "#9CA3AF" }}
+                  />
+                </button>
+              );
+            })}
+          </div>
+          {dmList.length > 0 && <div className="mt-1 space-y-0.5">{dmList.map(renderItem)}</div>}
+        </div>
+
         <div>
-          <div className="px-2 pb-1 text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
+          <div className="px-2 pb-1 text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
             阶段话题
           </div>
           {topicList.length === 0 ? (
@@ -265,7 +325,7 @@ export function Sidebar({
               暂无独立话题
             </p>
           ) : (
-            <div className="space-y-1">{topicList.map(renderItem)}</div>
+            <div className="space-y-0.5">{topicList.map(renderItem)}</div>
           )}
         </div>
       </div>

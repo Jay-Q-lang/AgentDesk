@@ -2,6 +2,7 @@ import type { AgentCapability, AgentId, MessageUsage, ModelListResult } from "..
 
 export type AdapterEvent =
   | { type: "model"; model: string }
+  | { type: "session"; sessionId: string }
   | { type: "delta"; text: string }
   | { type: "thinking"; text: string }
   | { type: "step"; text: string }
@@ -16,6 +17,8 @@ export interface AdapterRunOptions {
   capability: AgentCapability;
   model?: string;
   effort?: string;
+  sessionKey?: string;
+  resumeSessionId?: string | null;
   uploadDir?: string;
   logFile?: string;
   signal: AbortSignal;

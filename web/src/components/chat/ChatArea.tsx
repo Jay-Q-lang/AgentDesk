@@ -4,6 +4,7 @@ import type { AgentConfig, Artifact, Conversation, Message, OrchestrationRun } f
 import type { ComposerMode } from "./Composer";
 import { MessageBubble } from "./MessageBubble";
 import { OrchestrationCard } from "./OrchestrationCard";
+import { AgentBrandIcon } from "../PowerPopover";
 
 export function ChatArea({
   conversation,
@@ -13,6 +14,9 @@ export function ChatArea({
   agents,
   onQuote,
   onPeerReview,
+  onRetry,
+  onHandoff,
+  onRememberRule,
   onSplitFromHere,
   onBranchFromHere,
   onStop,
@@ -31,6 +35,9 @@ export function ChatArea({
   agents: AgentConfig[];
   onQuote: (msg: Message) => void;
   onPeerReview: (msg: Message) => void;
+  onRetry: (msg: Message) => void;
+  onHandoff: (msg: Message, targetAgentId: "doubao" | "workbuddy") => void;
+  onRememberRule: (msg: Message) => void;
   onSplitFromHere: (msg: Message) => void;
   onBranchFromHere: (msg: Message) => void;
   onStop: (msgId: string) => void;
@@ -44,6 +51,14 @@ export function ChatArea({
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const onlineCount = agents.filter((a) => !a.locked && a.power === "on").length;
+  const typingAgents = useMemo(() => {
+    const ids = new Set(
+      messages
+        .filter((m) => m.role === "assistant" && m.agentId && (m.status === "running" || m.status === "queued"))
+        .map((m) => m.agentId!)
+    );
+    return agents.filter((a) => ids.has(a.id));
+  }, [messages, agents]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -191,12 +206,40 @@ export function ChatArea({
               isHall={Boolean(conversation?.isHall)}
               onQuote={onQuote}
               onPeerReview={onPeerReview}
+              onRetry={onRetry}
+              onHandoff={onHandoff}
+              onRememberRule={onRememberRule}
               onSplitFromHere={onSplitFromHere}
               onBranchFromHere={onBranchFromHere}
               onStop={onStop}
               onPreviewArtifact={onPreviewArtifact}
             />
           )
+        )}
+
+        {typingAgents.length > 0 && (
+          <div
+            className="inline-flex w-fit items-center gap-2 rounded-full border px-3 py-1 text-[11px]"
+            style={{
+              borderColor: "var(--hub-border)",
+              background: "var(--hub-surface)",
+              color: "var(--hub-text-secondary)",
+            }}
+          >
+            <span className="flex -space-x-1">
+              {typingAgents.map((a) => (
+                <span key={a.id} className="rounded-full ring-1 ring-[var(--hub-surface)]">
+                  <AgentBrandIcon id={a.id} size={16} />
+                </span>
+              ))}
+            </span>
+            <span>{typingAgents.map((a) => a.name).join("、")} 正在输入</span>
+            <span className="inline-flex gap-0.5">
+              <span className="h-1 w-1 animate-bounce rounded-full bg-current" />
+              <span className="h-1 w-1 animate-bounce rounded-full bg-current [animation-delay:120ms]" />
+              <span className="h-1 w-1 animate-bounce rounded-full bg-current [animation-delay:240ms]" />
+            </span>
+          </div>
         )}
 
         <div ref={bottomRef} className="h-2" />

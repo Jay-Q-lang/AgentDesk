@@ -11,9 +11,12 @@ import {
   GitBranch,
   MessageSquareQuote,
   Presentation,
+  RotateCcw,
   Scissors,
   Sparkles,
   Square,
+  Star,
+  Zap,
 } from "lucide-react";
 import type { AgentConfig, Artifact, Message } from "../../../../server/types";
 import { copyText } from "../../api/client";
@@ -51,6 +54,9 @@ export function MessageBubble({
   isHall,
   onQuote,
   onPeerReview,
+  onRetry,
+  onHandoff,
+  onRememberRule,
   onSplitFromHere,
   onBranchFromHere,
   onStop,
@@ -63,6 +69,9 @@ export function MessageBubble({
   isHall: boolean;
   onQuote: (msg: Message) => void;
   onPeerReview: (msg: Message) => void;
+  onRetry: (msg: Message) => void;
+  onHandoff: (msg: Message, targetAgentId: "doubao" | "workbuddy") => void;
+  onRememberRule: (msg: Message) => void;
   onSplitFromHere: (msg: Message) => void;
   onBranchFromHere: (msg: Message) => void;
   onStop: (msgId: string) => void;
@@ -205,6 +214,14 @@ export function MessageBubble({
               {message.capability === "work_chat" ? "Work+Chat" : "纯 Chat"}
             </span>
           )}
+          {message.isProactive && (
+            <span
+              className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
+              style={{ background: "rgba(245, 158, 11, 0.16)", color: "#B45309" }}
+            >
+              ✨ 主动思考提醒
+            </span>
+          )}
           {message.moderatorMeta && (
             <span
               className="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
@@ -246,9 +263,10 @@ export function MessageBubble({
         <div
           className="w-fit max-w-full rounded-[18px] rounded-tl-[6px] px-4 py-3"
           style={{
-            background: "var(--hub-surface)",
+            background: message.isProactive ? "rgba(255, 251, 235, 0.9)" : "var(--hub-surface)",
             boxShadow: "var(--hub-shadow-card)",
             ...(isConclude ? { borderLeft: "3px solid var(--hub-accent)" } : {}),
+            ...(message.isProactive ? { borderLeft: "3px solid #D97706" } : {}),
           }}
         >
           {/* Quoted snippet */}
@@ -375,6 +393,16 @@ export function MessageBubble({
             <>
               <button
                 type="button"
+                onClick={() => onRetry(message)}
+                className="inline-flex items-center gap-1 hover:text-[var(--hub-accent)]"
+                style={{ color: message.status === "error" || message.status === "stopped" ? "var(--hub-accent)" : "var(--hub-text-muted)" }}
+                title="仅重试这一位 AI 的本轮回复（不打扰其他人）"
+              >
+                <RotateCcw size={11} />
+                重试
+              </button>
+              <button
+                type="button"
                 onClick={() => onQuote(message)}
                 className="inline-flex items-center gap-1 hover:text-[var(--hub-text)]"
                 style={{ color: "var(--hub-text-muted)" }}
@@ -391,6 +419,30 @@ export function MessageBubble({
                 {copied ? <Check size={11} style={{ color: "var(--hub-emerald)" }} /> : <Copy size={11} />}
                 {copied ? "已复制" : "复制"}
               </button>
+              {message.content && (
+                <button
+                  type="button"
+                  onClick={() => onHandoff(message, message.agentId === "doubao" ? "workbuddy" : "doubao")}
+                  className="inline-flex items-center gap-1 hover:text-[var(--hub-accent)]"
+                  style={{ color: "var(--hub-text-muted)" }}
+                  title="采纳这条方案并直接交给豆包/WorkBuddy 落地执行"
+                >
+                  <Zap size={11} />
+                  交给干将
+                </button>
+              )}
+              {message.content && (
+                <button
+                  type="button"
+                  onClick={() => onRememberRule(message)}
+                  className="inline-flex items-center gap-1 hover:text-amber-600"
+                  style={{ color: "var(--hub-text-muted)" }}
+                  title="记为全局偏好/规矩（以后所有话题自动记住）"
+                >
+                  <Star size={11} />
+                  记为规矩
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onPeerReview(message)}
