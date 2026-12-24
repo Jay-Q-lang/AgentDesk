@@ -10,6 +10,8 @@ import type { AgentId } from "./types.ts";
 
 const TICK_INTERVAL_MS = 60_000;
 const IDLE_THRESHOLD_MS = 3 * 60_000;
+// Only auto-follow-up conversations active within the last 60 minutes (never spam old archived topics!)
+const MAX_STALE_MS = 60 * 60_000;
 
 export class HeartbeatService {
   private readonly db: HubDb;
@@ -62,8 +64,9 @@ export class HeartbeatService {
       const updatedMs = Date.parse(conv.updatedAt || "");
       const lastHbMs = conv.lastHeartbeatAt ? Date.parse(conv.lastHeartbeatAt) : 0;
       if (!Number.isFinite(updatedMs)) continue;
-      // Only fire once per idle period (at least 3 min after last message and after last heartbeat)
-      if (now - updatedMs < IDLE_THRESHOLD_MS) continue;
+      // Only fire once per idle period, on recently active conversations (3 min ~ 60 min idle)
+      const idleMs = now - updatedMs;
+      if (idleMs < IDLE_THRESHOLD_MS || idleMs > MAX_STALE_MS) continue;
       if (lastHbMs >= updatedMs) continue;
       void this.runCheck(conv.id, captain).catch(() => {});
     }

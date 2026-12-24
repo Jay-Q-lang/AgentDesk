@@ -278,8 +278,8 @@ export class HubDb {
       const ts = nowIso();
       this.db
         .prepare(
-          `INSERT INTO conversations (id, title, is_hall, is_pinned, work_dir, active_agents_json, created_at, updated_at)
-           VALUES (?, ?, 1, 1, ?, '["doubao","workbuddy"]', ?, ?)`
+          `INSERT INTO conversations (id, title, is_hall, is_pinned, work_dir, active_agents_json, heartbeat_enabled, created_at, updated_at)
+           VALUES (?, ?, 1, 1, ?, '["doubao","workbuddy"]', 1, ?, ?)`
         )
         .run(HALL_ID, "日常协作大厅", defaultWorkDir, ts, ts);
     }
@@ -359,7 +359,8 @@ export class HubDb {
     const activeAgents = JSON.stringify(input.activeAgents ?? ["doubao", "workbuddy"]);
     const modJson = input.moderatorConfig ? JSON.stringify(input.moderatorConfig) : null;
     const board = input.board ?? null;
-    const heartbeatEnabled = input.heartbeatEnabled ? 1 : 0;
+    // Muse-style default: new conversations follow up proactively by default (user can opt out anytime)
+    const heartbeatEnabled = input.heartbeatEnabled === false ? 0 : 1;
 
     this.db
       .prepare(

@@ -265,7 +265,7 @@ export function TopBar({
               <button
                 type="button"
                 onClick={() => onToggleHeartbeat(!conversation.heartbeatEnabled)}
-                title="Muse 主动跟进：静默 3 分钟后让主理人轻声提醒遗漏或下一步建议（仅调用国内豆包/WorkBuddy）"
+                title="Muse 自觉跟进（默认开启）：话题静默 3 分钟后主理人自动轻声巡检，仅限活跃 1 小时内的会话且仅调用国内豆包/WorkBuddy；不想被打扰点此关闭"
                 className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors"
                 style={
                   conversation.heartbeatEnabled
@@ -274,7 +274,7 @@ export function TopBar({
                 }
               >
                 <Sparkles size={11} />
-                <span>{conversation.heartbeatEnabled ? "主动跟进: 开" : "主动跟进"}</span>
+                <span>{conversation.heartbeatEnabled ? "主动跟进: 自动" : "主动跟进: 已关"}</span>
               </button>
               <button
                 type="button"
