@@ -196,10 +196,12 @@ export const api = {
   ensureDm: (agentId: AgentId) =>
     req<{ conversation: Conversation }>(`/api/conversations/dm/${encodeURIComponent(agentId)}`, {
       method: "POST",
+      body: "{}",
     }),
   runHeartbeat: (convId: string) =>
     req<{ posted: boolean; message?: string }>(`/api/conversations/${encodeURIComponent(convId)}/heartbeat`, {
       method: "POST",
+      body: "{}",
     }),
   deleteConversation: (id: string) =>
     req<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" }),
