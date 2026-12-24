@@ -5,6 +5,8 @@ import {
   ChevronDown,
   Crown,
   Maximize2,
+  Mic,
+  MicOff,
   Minimize2,
   Paperclip,
   SendHorizontal,
@@ -22,6 +24,7 @@ import type {
   ModeratorStatus,
 } from "../../../../server/types";
 import type { LocalSkill } from "../../api/client";
+import { useVoiceInput } from "../../hooks/useVoiceInput";
 import { ModelPickerPopover } from "../ModelPickerPopover";
 import { AgentBrandIcon } from "../PowerPopover";
 import { ArtifactFileIcon } from "./MessageBubble";
@@ -93,6 +96,19 @@ export function Composer({
 
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const submitRef = useRef<(forceInterject?: boolean, overrideText?: string) => Promise<void>>(async () => {});
+
+  const voice = useVoiceInput({
+    currentText: text,
+    onChangeText: (next) => {
+      setText(next);
+      if (!next.startsWith("/")) setSlashForced(false);
+    },
+    onAutoSend: (finalText) => {
+      void submitRef.current(false, finalText);
+    },
+    disabled: sending,
+  });
 
   // Spacious auto-growing textarea (3 lines default, up to 260px!)
   useEffect(() => {
@@ -151,8 +167,9 @@ export function Composer({
     areaRef.current?.focus();
   };
 
-  const submit = async (forceInterject = false) => {
-    const trimmed = text.trim();
+  const submit = async (forceInterject = false, overrideText?: string) => {
+    voice.stop();
+    const trimmed = (overrideText ?? text).trim();
     if (!trimmed && pendingUploads.length === 0) return;
     if (sending) return;
 
@@ -194,6 +211,7 @@ export function Composer({
       setSending(false);
     }
   };
+  submitRef.current = submit;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
@@ -267,11 +285,13 @@ export function Composer({
     }
   };
 
-  const placeholder = moderatorStatus.running
-    ? "直接输入插话内容（发送=温和插话，点闪电=立即打断当前发言）..."
-    : mode === "captain"
-      ? "直接说出需求或议题：主理人会自动分辨干活还是讨论，分工并发或组织辩论并自动收口..."
-      : "输入消息或长需求（打 / 呼出技能与命令，打 @ 点名在线 AI，支持粘贴截图）...";
+  const placeholder = voice.listening
+    ? "正在聆听中文口述（说「艾特豆包 / Gemini / Grok」可自动点名）..."
+    : moderatorStatus.running
+      ? "直接输入或点 🎤 语音插话（发送=温和插话，点闪电=立即打断当前发言）..."
+      : mode === "captain"
+        ? "直接说出需求或议题：主理人会自动分辨干活还是讨论，分工并发或组织辩论并自动收口..."
+        : "输入消息或点 🎤 语音口述（打 / 呼出技能，打 @ 点名在线 AI，Alt+V 开关麦）...";
 
   const composerCard = (
     <div
@@ -454,6 +474,35 @@ export function Composer({
             </button>
           )}
 
+          {voice.supported && (
+            <button
+              type="button"
+              disabled={sending}
+              onClick={voice.toggle}
+              title={voice.listening ? "停止语音输入 (Alt+V)" : "中文语音口述 (Alt+V)"}
+              className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition-all ${
+                voice.listening ? "animate-pulse" : "hover:bg-[var(--hub-surface-hover)]"
+              }`}
+              style={
+                voice.listening
+                  ? {
+                      borderColor: "var(--hub-danger)",
+                      background: "var(--hub-danger)",
+                      color: "#fff",
+                      boxShadow: "0 0 0 3px rgba(239,68,68,0.18)",
+                    }
+                  : {
+                      borderColor: "var(--hub-border)",
+                      background: "var(--hub-surface-soft)",
+                      color: "var(--hub-text-secondary)",
+                    }
+              }
+            >
+              {voice.listening ? <MicOff size={13} /> : <Mic size={13} />}
+              <span className="hidden sm:inline">{voice.listening ? "停止" : "语音"}</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={sending || (!text.trim() && pendingUploads.length === 0)}
@@ -488,6 +537,106 @@ export function Composer({
           )}
           {!expandedEditor && mentionOptions.length > 0 && (
             <MentionMenu options={mentionOptions} selectedIndex={menuIdx} onSelect={handlePickMention} />
+          )}
+
+          {voice.listening && (
+            <div
+              className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs"
+              style={{
+                borderColor: "rgba(239,68,68,0.35)",
+                background: "rgba(239,68,68,0.08)",
+                color: "var(--hub-text)",
+              }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="inline-flex h-3.5 items-center gap-0.5" aria-hidden="true">
+                  {[0, 120, 240, 90].map((delayMs, i) => (
+                    <span
+                      key={i}
+                      className="hub-voice-bar inline-block h-3.5 w-[2.5px] rounded-full"
+                      style={{ background: "var(--hub-danger)", animationDelay: `${delayMs}ms` }}
+                    />
+                  ))}
+                </span>
+                <span className="font-medium" style={{ color: "var(--hub-danger)" }}>
+                  {voice.autoSendPending ? "停顿完毕，即将自动发送…" : "正在聆听（中文）"}
+                </span>
+                {voice.interimText ? (
+                  <span className="truncate text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
+                    「{voice.interimText}」
+                  </span>
+                ) : (
+                  <span className="hidden truncate text-[11px] sm:inline" style={{ color: "var(--hub-text-muted)" }}>
+                    说「艾特豆包 / Gemini / Grok」可自动点名 · Alt+V 结束
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {voice.autoSendPending && (
+                  <button
+                    type="button"
+                    onClick={voice.clearAutoSendTimer}
+                    className="rounded-lg border px-2 py-0.5 text-[11px] font-medium"
+                    style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
+                  >
+                    取消自动发
+                  </button>
+                )}
+                <label
+                  className="inline-flex cursor-pointer select-none items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px]"
+                  style={{
+                    borderColor: voice.autoSend ? "var(--hub-accent)" : "var(--hub-border)",
+                    background: voice.autoSend ? "var(--hub-accent-soft)" : "var(--hub-surface)",
+                    color: voice.autoSend ? "var(--hub-accent)" : "var(--hub-text-secondary)",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={voice.autoSend}
+                    onChange={(e) => voice.setAutoSend(e.target.checked)}
+                    className="h-3 w-3 accent-[var(--hub-accent)]"
+                  />
+                  说完自动发
+                </label>
+                {text && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      voice.stop();
+                      setText("");
+                    }}
+                    className="rounded-lg px-2 py-0.5 text-[11px] hover:bg-black/5"
+                    style={{ color: "var(--hub-text-muted)" }}
+                  >
+                    清空
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={voice.stop}
+                  className="rounded-lg px-2 py-0.5 text-[11px] font-semibold"
+                  style={{ color: "var(--hub-danger)" }}
+                >
+                  完成
+                </button>
+              </div>
+            </div>
+          )}
+
+          {voice.error && !voice.listening && (
+            <div
+              className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs"
+              style={{
+                borderColor: "rgba(239,68,68,0.3)",
+                background: "rgba(239,68,68,0.06)",
+                color: "var(--hub-danger)",
+              }}
+            >
+              <span>🎤 {voice.error}</span>
+              <button type="button" onClick={voice.clearError}>
+                <X size={13} />
+              </button>
+            </div>
           )}
 
           {moderatorStatus.running && (

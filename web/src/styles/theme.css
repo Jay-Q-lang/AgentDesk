@@ -195,3 +195,13 @@ html[data-theme="dark"] .hljs-literal,
 html[data-theme="dark"] .hljs-variable { color: #fbbf24; }
 html[data-theme="dark"] .hljs-type,
 html[data-theme="dark"] .hljs-built_in { color: #c084fc; }
+
+/* Live voice dictation waveform */
+@keyframes hub-voice-bar {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+.hub-voice-bar {
+  transform-origin: center;
+  animation: hub-voice-bar 0.78s ease-in-out infinite;
+}
