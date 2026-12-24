@@ -13,7 +13,7 @@ import type {
   OrchestrationRun,
   TaskRun,
 } from "../../../server/types";
-import { api, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
+import { api, type BridgeInfo, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
 
 function sortConversations(list: Conversation[]): Conversation[] {
   return [...list].sort((a, b) => {
@@ -30,6 +30,7 @@ export function useHub() {
 
   const [settings, setSettings] = useState<HubSettings | null>(null);
   const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
+  const [bridgeInfo, setBridgeInfo] = useState<BridgeInfo | null>(null);
   const [egressIp, setEgressIp] = useState<EgressIpInfo | null>(null);
   const [agents, setAgents] = useState<AgentConfig[]>([]);
   const [modelsByAgent, setModelsByAgent] = useState<Partial<Record<AgentId, ModelListResult>>>({});
@@ -76,12 +77,13 @@ export function useHub() {
   }, [showToast]);
 
   const bootstrap = useCallback(async () => {
-    const [aRes, cRes, sRes, nRes, skRes] = await Promise.all([
+    const [aRes, cRes, sRes, nRes, skRes, bRes] = await Promise.all([
       api.listAgents(),
       api.listConversations(),
       api.getSettings(),
       api.networkInfo(),
       api.listSkills(),
+      api.bridgeStatus(),
     ]);
     setAgents(aRes.agents);
     const sorted = sortConversations(cRes.conversations);
@@ -91,6 +93,7 @@ export function useHub() {
     setNetworkInfo(nRes);
     if (nRes.lastEgressIp) setEgressIp(nRes.lastEgressIp);
     setSkills(skRes.skills);
+    setBridgeInfo(bRes);
 
     const targetId = sorted.some((c) => c.id === activeIdRef.current) ? activeIdRef.current : sorted[0]?.id ?? "hall";
     setActiveId(targetId);
@@ -230,6 +233,8 @@ export function useHub() {
           }
           return [...prev, parsed.orchestration];
         });
+      } else if (parsed.type === "bridge.changed") {
+        setBridgeInfo((prev) => (prev ? { ...prev, ...parsed.status } : null));
       }
     };
     return () => es.close();
@@ -257,10 +262,11 @@ export function useHub() {
   );
 
   const refreshSettings = useCallback(async () => {
-    const [s, n] = await Promise.all([api.getSettings(), api.networkInfo()]);
+    const [s, n, b] = await Promise.all([api.getSettings(), api.networkInfo(), api.bridgeStatus()]);
     setSettings(s);
     document.documentElement.dataset.theme = s.theme;
     setNetworkInfo(n);
+    setBridgeInfo(b);
   }, []);
 
   const activeConversation = conversations.find((c) => c.id === activeId) ?? conversations[0] ?? null;
@@ -274,6 +280,7 @@ export function useHub() {
     settings,
     refreshSettings,
     networkInfo,
+    bridgeInfo,
     egressIp,
     setEgressIp,
     agents,

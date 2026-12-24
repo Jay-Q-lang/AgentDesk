@@ -5,6 +5,7 @@ import type {
   AgentPowerState,
   AgentRolePreset,
   Artifact,
+  BrowserBridgeStatus,
   Conversation,
   EgressIpInfo,
   Memory,
@@ -40,9 +41,17 @@ export interface HubSettings {
   workDirWhitelist: string[];
   safeSkillDirs: string[];
   powerOffAllOnBoot: boolean;
+  browserBridgeEnabled: boolean;
+  bridgeToken?: string;
   orchestration: OrchestrationDefaults;
   accessPin?: string;
   directLoopback: boolean;
+}
+
+export interface BridgeInfo extends BrowserBridgeStatus {
+  enabled: boolean;
+  bridgeToken?: string;
+  extensionDir: string;
 }
 
 export interface ConversationDetail {
@@ -132,9 +141,12 @@ export const api = {
     defaultWorkDir?: string;
     safeSkillDirs?: string[];
     powerOffAllOnBoot?: boolean;
+    browserBridgeEnabled?: boolean;
     orchestration?: Partial<OrchestrationDefaults>;
     newPin?: string;
-  }) => req<{ ok: boolean }>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
+  }) => req<{ ok: boolean; agents?: AgentConfig[] }>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
+
+  bridgeStatus: () => req<BridgeInfo>("/api/bridge/status"),
 
   networkInfo: () => req<NetworkInfo>("/api/network/info"),
   checkEgressIp: () => req<EgressIpInfo>("/api/network/egress-ip", { method: "POST" }),

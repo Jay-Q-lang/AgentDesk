@@ -1,0 +1,24 @@
+* { box-sizing: border-box; font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+body { margin: 0; width: 340px; background: #f8fafc; color: #111827; font-size: 12px; }
+main { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+h1 { margin: 0; font-size: 14px; font-weight: 700; }
+h2 { margin: 0 0 6px; font-size: 11px; color: #6b7280; font-weight: 600; }
+.status { margin: 2px 0 0; font-size: 11px; color: #4b5563; }
+.header-actions { display: flex; align-items: center; gap: 8px; }
+.dot { width: 10px; height: 10px; border-radius: 999px; background: #dc2626; }
+.dot.connected { background: #10b981; }
+.dot.pending { background: #f59e0b; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #374151; font-weight: 500; }
+input { width: 100%; border: 1px solid #d1d5db; border-radius: 10px; padding: 7px 10px; font-size: 12px; background: #fff; outline: none; }
+input:focus { border-color: #2f6bff; }
+.actions { display: flex; gap: 8px; }
+button { cursor: pointer; border-radius: 10px; border: 1px solid #d1d5db; padding: 7px 12px; font-size: 12px; font-weight: 600; background: #fff; color: #1f2937; }
+button.primary { flex: 1; background: #2f6bff; border-color: #2f6bff; color: #fff; }
+button.secondary { background: #fff; }
+button.pause { padding: 4px 8px; font-size: 11px; }
+.providers { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.providers button { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; font-weight: 500; }
+.providers button.open { border-color: #10b981; background: #ecfdf5; color: #065f46; }
+.hint { margin: 0; font-size: 11px; line-height: 1.5; color: #6b7280; }
+.error { margin: 0; padding: 7px 9px; border-radius: 8px; background: #fef2f2; color: #b91c1c; font-size: 11px; }

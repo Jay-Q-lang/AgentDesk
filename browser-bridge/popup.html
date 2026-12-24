@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AI 协作室 · 浏览器桥接</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>AI 协作室 · 浏览器桥接</h1>
+          <p id="status" class="status">正在检查本地连接…</p>
+        </div>
+        <div class="header-actions">
+          <button id="pause" class="pause" type="button">暂停</button>
+          <span id="dot" class="dot"></span>
+        </div>
+      </header>
+
+      <label>
+        本地协作室地址
+        <input id="serverUrl" type="url" spellcheck="false" placeholder="http://127.0.0.1:3220">
+      </label>
+      <label>
+        桥接令牌（从协作室「设置 → 浏览器扩展桥」一键复制）
+        <input id="token" type="password" spellcheck="false" placeholder="粘贴桥接令牌">
+      </label>
+
+      <div class="actions">
+        <button id="save" class="primary">保存并连接</button>
+        <button id="reconnect" class="secondary">重连</button>
+      </div>
+
+      <section>
+        <h2>快捷打开已支持的国外 AI 网页</h2>
+        <div id="providers" class="providers"></div>
+      </section>
+      <p class="hint">在浏览器中保持已登录标签页打开即可。只有当你在协作室手动打开对应 AI 的「电源开关」后，扩展才会转发消息，全程不抢鼠标焦点。</p>
+      <p id="error" class="error" hidden></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

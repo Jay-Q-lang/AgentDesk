@@ -23,6 +23,7 @@ const MENTION_ALIASES: Record<string, AgentId | "ALL"> = {
   chatgpt: "chatgpt",
   gpt: "chatgpt",
   gemini: "gemini",
+  grok: "grok",
   全体在线: "ALL",
   全体: "ALL",
   all: "ALL",

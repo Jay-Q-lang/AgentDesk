@@ -31,13 +31,14 @@ import type {
   Memory,
   ModelListResult,
 } from "../../../server/types";
-import { api, copyText, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
+import { api, copyText, type BridgeInfo, type HubSettings, type LocalSkill, type NetworkInfo } from "../api/client";
 import { AgentBrandIcon, CaptainAvatar } from "./PowerPopover";
 
-type SettingsSection = "agents" | "orchestration" | "mobile" | "memory" | "workspace" | "appearance";
+export type SettingsSection = "agents" | "bridge" | "orchestration" | "mobile" | "memory" | "workspace" | "appearance";
 
 const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Zap }> = [
   { id: "agents", label: "AI 成员与模型库", icon: Zap },
+  { id: "bridge", label: "国外 AI 扩展桥", icon: Globe },
   { id: "orchestration", label: "主理人与编排", icon: Mic },
   { id: "mobile", label: "手机 / Tailscale 联动", icon: Smartphone },
   { id: "memory", label: "记忆与技能库", icon: Brain },
@@ -47,9 +48,11 @@ const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Zap }>
 
 export function SettingsModal({
   open,
+  initialSection = "agents",
   onClose,
   settings,
   networkInfo,
+  bridgeInfo,
   agents,
   modelsByAgent,
   memories,
@@ -70,9 +73,11 @@ export function SettingsModal({
   onToast,
 }: {
   open: boolean;
+  initialSection?: SettingsSection;
   onClose: () => void;
   settings: HubSettings | null;
   networkInfo: NetworkInfo | null;
+  bridgeInfo: BridgeInfo | null;
   agents: AgentConfig[];
   modelsByAgent: Partial<Record<AgentId, ModelListResult>>;
   memories: Memory[];
@@ -92,7 +97,11 @@ export function SettingsModal({
   onRefreshSettings: () => Promise<void>;
   onToast: (msg: string) => void;
 }) {
-  const [section, setSection] = useState<SettingsSection>("agents");
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+
+  useEffect(() => {
+    if (open) setSection(initialSection);
+  }, [open, initialSection]);
   const [selectedAgentId, setSelectedAgentId] = useState<AgentId>("doubao");
   const [modelQuery, setModelQuery] = useState("");
   const [modelFilter, setModelFilter] = useState<"all" | "free" | "fav">("all");
@@ -243,6 +252,7 @@ export function SettingsModal({
               </h2>
               <p className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
                 {section === "agents" && "管理本机 CLI 电源总闸、默认能力模式与自定义模型库"}
+                {section === "bridge" && "复用开源浏览器扩展桥，把你本机已登录的 ChatGPT / Claude / Gemini / Grok 免费网页号接入群聊"}
                 {section === "orchestration" && "配置 Grok 式主理人分工并发策略与成员角色"}
                 {section === "mobile" && "手机与电脑经 Tailscale 加密直连，共享同一份会话与产物"}
                 {section === "memory" && "集中管理长期记忆与本机安全技能目录"}
@@ -532,6 +542,122 @@ export function SettingsModal({
                 >
                   <Shield size={14} className="shrink-0" />
                   防封号保护：外网 AI（Claude / ChatGPT / Gemini）一期物理断电锁定，绝不在后台探测登录态或发起联网请求。
+                </div>
+              </div>
+            )}
+
+            {/* 1.5 Browser Extension Bridge for Foreign Free Web AIs */}
+            {section === "bridge" && (
+              <div className="space-y-4">
+                <div className="rounded-2xl border p-4 space-y-3" style={{ borderColor: "var(--hub-border)" }}>
+                  <label className="flex cursor-pointer items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-semibold">启用本机浏览器扩展桥（ChatGPT / Claude / Gemini / Grok）</div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                        改编自开源 RenZekta/AI-Bridge & TED-H-com/multi-ai-chat。复用你 Edge/Chrome 里已登录的免费网页标签页（不抓 Cookie、不抢焦点、仅纯 Chat）。每次重启后 4 个国外 AI 仍强制默认断电，查完出口 IP 再手动通电！
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.browserBridgeEnabled)}
+                      onChange={async () => {
+                        const nextEnabled = !settings.browserBridgeEnabled;
+                        await api.patchSettings({ browserBridgeEnabled: nextEnabled });
+                        await onRefreshSettings();
+                        onToast(nextEnabled ? "已解锁国外 AI 网页桥开关（开机仍默认断电）" : "已重新锁定并断电所有国外 AI");
+                      }}
+                    />
+                  </label>
+
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2.5"
+                    style={{ background: "var(--hub-surface-soft)" }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ background: bridgeInfo?.connected ? "var(--hub-emerald)" : "var(--hub-warn)" }}
+                      />
+                      <span className="font-semibold">
+                        {bridgeInfo?.connected
+                          ? `浏览器扩展已在线 (v${bridgeInfo.extensionVersion || "1.0"})`
+                          : "尚未检测到浏览器扩展连接"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(["chatgpt", "claude", "gemini", "grok"] as const).map((pid) => {
+                        const ready = bridgeInfo?.openProviders.includes(pid);
+                        return (
+                          <span
+                            key={pid}
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                            style={
+                              ready
+                                ? { background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
+                                : { background: "var(--hub-surface)", color: "var(--hub-text-muted)" }
+                            }
+                          >
+                            <AgentBrandIcon id={pid} size={13} />
+                            {ready ? "已开" : "未开"}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 30-second Load Unpacked Guide + Copyable Path & Token */}
+                <div className="rounded-2xl border p-4 space-y-3" style={{ borderColor: "var(--hub-border)" }}>
+                  <div className="text-sm font-semibold">30 秒安装步骤（Edge / Chrome 通用）</div>
+                  <ol className="list-decimal space-y-2 pl-4 text-[12px] leading-relaxed" style={{ color: "var(--hub-text-secondary)" }}>
+                    <li>
+                      在浏览器地址栏打开 <code className="rounded bg-[var(--hub-surface-soft)] px-1.5 py-0.5 font-mono">edge://extensions</code>（或 <code className="rounded bg-[var(--hub-surface-soft)] px-1.5 py-0.5 font-mono">chrome://extensions</code>），打开右上角/左侧「<strong>开发人员模式</strong>」。
+                    </li>
+                    <li>
+                      点「<strong>加载解压缩的扩展</strong>」，选择下面这个本地目录：
+                      <div className="mt-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 font-mono text-[11px]" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                        <span className="truncate">{bridgeInfo?.extensionDir || "D:\\work\\openclaw-hub\\hub\\browser-bridge"}</span>
+                        <button
+                          type="button"
+                          onClick={() => void copyAddr(bridgeInfo?.extensionDir || "D:\\work\\openclaw-hub\\hub\\browser-bridge")}
+                          className="inline-flex shrink-0 items-center gap-1 font-sans font-medium"
+                          style={{ color: "var(--hub-accent)" }}
+                        >
+                          {copiedUrl === (bridgeInfo?.extensionDir || "D:\\work\\openclaw-hub\\hub\\browser-bridge") ? <Check size={12} /> : <Copy size={12} />}
+                          复制路径
+                        </button>
+                      </div>
+                    </li>
+                    <li>
+                      点击浏览器右上角「AI 协作室 · 浏览器桥接」扩展图标，把下面这个<strong>本机桥接令牌</strong>粘贴进去点「保存并连接」，再保持已登录的 ChatGPT / Claude / Gemini / Grok 网页标签打开即可：
+                      {bridgeInfo?.bridgeToken ? (
+                        <div className="mt-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 font-mono text-[11px]" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                          <span className="truncate">{bridgeInfo.bridgeToken}</span>
+                          <button
+                            type="button"
+                            onClick={() => void copyAddr(bridgeInfo.bridgeToken!)}
+                            className="inline-flex shrink-0 items-center gap-1 font-sans font-medium"
+                            style={{ color: "var(--hub-accent)" }}
+                          >
+                            {copiedUrl === bridgeInfo.bridgeToken ? <Check size={12} /> : <Copy size={12} />}
+                            复制令牌
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                          （安全限制：仅电脑本机访问 127.0.0.1 时显示桥接令牌）
+                        </div>
+                      )}
+                    </li>
+                  </ol>
+                </div>
+
+                <div
+                  className="flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-[11px]"
+                  style={{ borderColor: "var(--hub-warn-soft)", background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
+                >
+                  <Shield size={14} className="shrink-0" />
+                  人机验证保护：如网页端触发 Cloudflare 验证或免费额度用满，扩展会立即暂停并提示你切回浏览器手动处理，绝不尝试绕过任何安全验证。
                 </div>
               </div>
             )}

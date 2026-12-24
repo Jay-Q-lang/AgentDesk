@@ -14,6 +14,7 @@ import {
   validateWorkDir,
 } from "./artifacts.ts";
 import { AuthManager, checkCsrf, clientRateKey, isDirectLoopback, isHttpsRequest } from "./auth.ts";
+import { BROWSER_BRIDGE_AGENTS, BrowserBridgeHub } from "./browserBridge.ts";
 import { ChatEngine } from "./chatEngine.ts";
 import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
 import { HubDb } from "./db.ts";
@@ -163,6 +164,14 @@ export function createHubServer(options: HubServerOptions = {}) {
   const powerGate = new PowerGate(configPath, initialConfig);
   const db = new HubDb(dbPath, defaultWorkDir);
   const events = new EventBus();
+  const browserBridge = new BrowserBridgeHub(events, () => powerGate.getConfig().bridgeToken);
+  const effectiveAdapterResolver = (id: AgentId): CliAdapter | null => {
+    if (options.adapterResolver) return options.adapterResolver(id);
+    if (BROWSER_BRIDGE_AGENTS.includes(id)) {
+      return powerGate.getConfig().browserBridgeEnabled ? browserBridge.createAdapter(id) : null;
+    }
+    return adapterResolver(id);
+  };
   const auth = new AuthManager(() => powerGate.getConfig());
   const chatEngine = new ChatEngine({
     db,
@@ -170,7 +179,7 @@ export function createHubServer(options: HubServerOptions = {}) {
     events,
     uploadsRoot: uploadsDir,
     runsDir,
-    adapterResolver,
+    adapterResolver: effectiveAdapterResolver,
   });
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
   const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator });
@@ -262,6 +271,19 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
+      // Browser Bridge status & extension path
+      if (pathname === "/api/bridge/status" && method === "GET") {
+        const direct = isDirectLoopback(req);
+        const cfg = powerGate.getConfig();
+        sendJson(res, 200, {
+          ...browserBridge.getStatus(),
+          enabled: cfg.browserBridgeEnabled,
+          bridgeToken: direct ? cfg.bridgeToken : undefined,
+          extensionDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../browser-bridge"),
+        });
+        return;
+      }
+
       // Settings
       if (pathname === "/api/settings" && method === "GET") {
         const cfg = powerGate.getConfig();
@@ -272,6 +294,8 @@ export function createHubServer(options: HubServerOptions = {}) {
           workDirWhitelist: cfg.workDirWhitelist,
           safeSkillDirs: cfg.safeSkillDirs,
           powerOffAllOnBoot: cfg.powerOffAllOnBoot,
+          browserBridgeEnabled: cfg.browserBridgeEnabled,
+          bridgeToken: direct ? cfg.bridgeToken : undefined,
           orchestration: cfg.orchestration,
           accessPin: direct ? cfg.accessPin : undefined,
           directLoopback: direct,
@@ -284,6 +308,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           defaultWorkDir?: string;
           safeSkillDirs?: string[];
           powerOffAllOnBoot?: boolean;
+          browserBridgeEnabled?: boolean;
           orchestration?: Partial<OrchestrationDefaults>;
           newPin?: string;
         }>(req);
@@ -340,7 +365,11 @@ export function createHubServer(options: HubServerOptions = {}) {
           next = updatePin(next, body.newPin);
         }
         powerGate.replaceConfig(next);
-        sendJson(res, 200, { ok: true });
+        if (typeof body.browserBridgeEnabled === "boolean") {
+          powerGate.setBrowserBridgeEnabled(body.browserBridgeEnabled, (aid) => chatEngine.abortAgent(aid));
+          events.publish({ type: "agents.changed", agents: powerGate.listAgents() });
+        }
+        sendJson(res, 200, { ok: true, agents: powerGate.listAgents() });
         return;
       }
 
@@ -376,7 +405,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         powerGate.assertCallable(id);
-        const adapter = adapterResolver(id);
+        const adapter = effectiveAdapterResolver(id);
         if (!adapter) {
           sendJson(res, 403, { error: "该 AI 无可用适配器", code: "AGENT_LOCKED" });
           return;
@@ -916,14 +945,22 @@ export function createHubServer(options: HubServerOptions = {}) {
     }
   });
 
+  server.on("upgrade", (req, socket, head) => {
+    if (!browserBridge.handleUpgrade(req, socket, head)) {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+      socket.destroy();
+    }
+  });
+
   const close = async () => {
+    browserBridge.close();
     events.close();
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
   };
 
-  return { server, db, powerGate, events, chatEngine, moderator, orchestrator, close };
+  return { server, db, powerGate, events, browserBridge, chatEngine, moderator, orchestrator, close };
 }
 
 // Direct CLI entrypoint

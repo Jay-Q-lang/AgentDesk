@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentConfig, AgentId, HubConfig } from "./types.ts";
 
-export const FOREIGN_LOCKED_AGENTS: readonly AgentId[] = ["claude", "chatgpt", "gemini"];
+export const FOREIGN_LOCKED_AGENTS: readonly AgentId[] = ["claude", "chatgpt", "gemini", "grok"];
 export const DOMESTIC_AGENTS: readonly AgentId[] = ["doubao", "workbuddy"];
-export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "claude", "chatgpt", "gemini"];
+export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "chatgpt", "claude", "gemini", "grok"];
 
 export const DEFAULT_WORK_DIR = "D:\\work\\openclaw-hub\\workspace";
 export const DEFAULT_SAFE_SKILL_DIRS = [
@@ -76,6 +76,16 @@ export function defaultAgents(): Record<AgentId, AgentConfig> {
       capability: "chat_only",
       locked: true,
       power: "off",
+      defaultRole: "thinker",
+    },
+    grok: {
+      id: "grok",
+      name: "Grok",
+      group: "brain",
+      capability: "chat_only",
+      locked: true,
+      power: "off",
+      defaultRole: "critic",
     },
   };
 }
@@ -90,6 +100,8 @@ export function defaultConfig(): HubConfig {
     workDirWhitelist: [DEFAULT_WORK_DIR, "D:\\work"],
     safeSkillDirs: [...DEFAULT_SAFE_SKILL_DIRS],
     powerOffAllOnBoot: false,
+    browserBridgeEnabled: false,
+    bridgeToken: crypto.randomBytes(18).toString("hex"),
     orchestration: {
       defaultFacilitator: "doubao",
       facilitatorModel: "",
@@ -126,14 +138,16 @@ export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined):
     }
   }
 
-  // Hard anti-ban invariant: foreign agents are ALWAYS locked and OFF in Phase 1.
+  // Hard anti-ban invariant: foreign agents are ALWAYS powered OFF on boot and pinned to chat_only.
+  // They remain locked unless the user explicitly enables the local Browser Bridge.
+  const bridgeUnlocked = Boolean(merged.browserBridgeEnabled);
   for (const id of FOREIGN_LOCKED_AGENTS) {
     merged.agents[id] = {
       ...merged.agents[id],
       id,
       group: "brain",
       capability: "chat_only",
-      locked: true,
+      locked: !bridgeUnlocked,
       power: "off",
     };
   }
@@ -159,6 +173,9 @@ export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined):
   }
   if (!merged.sessionSecret || merged.sessionSecret.length < 32) {
     merged.sessionSecret = crypto.randomBytes(32).toString("hex");
+  }
+  if (!merged.bridgeToken || merged.bridgeToken.length < 16) {
+    merged.bridgeToken = crypto.randomBytes(18).toString("hex");
   }
   if (!Array.isArray(merged.workDirWhitelist) || merged.workDirWhitelist.length === 0) {
     merged.workDirWhitelist = [...base.workDirWhitelist];

@@ -1,4 +1,4 @@
-import { ALL_AGENT_IDS, saveConfig } from "./config.ts";
+import { ALL_AGENT_IDS, FOREIGN_LOCKED_AGENTS, saveConfig } from "./config.ts";
 import type {
   AgentCapability,
   AgentConfig,
@@ -94,9 +94,29 @@ export class PowerGate {
     if (!cur || cur.locked) {
       throw new AgentPowerOffError(id, "AGENT_LOCKED", `${cur?.name ?? id} 处于防封号锁定状态，不可修改能力模式`);
     }
+    if (FOREIGN_LOCKED_AGENTS.includes(id) && capability !== "chat_only") {
+      throw new AgentPowerOffError(id, "AGENT_LOCKED", `${cur.name} 仅支持纯 Chat 讨论模式（浏览器网页桥接不修改本地文件）`);
+    }
     this.cfg.agents[id] = { ...cur, capability };
     saveConfig(this.configPath, this.cfg);
     return { ...this.cfg.agents[id] };
+  }
+
+  setBrowserBridgeEnabled(enabled: boolean, onAbortForeign?: (id: AgentId) => void): void {
+    this.cfg.browserBridgeEnabled = enabled;
+    for (const id of FOREIGN_LOCKED_AGENTS) {
+      const cur = this.cfg.agents[id];
+      if (!cur) continue;
+      this.cfg.agents[id] = {
+        ...cur,
+        capability: "chat_only",
+        locked: !enabled,
+        // Always stay OFF when toggling bridge; user explicitly powers ON each AI after checking IP!
+        power: enabled ? cur.power : "off",
+      };
+      if (!enabled && onAbortForeign) onAbortForeign(id);
+    }
+    saveConfig(this.configPath, this.cfg);
   }
 
   setModel(id: AgentId, model?: string, effort?: string): AgentConfig {

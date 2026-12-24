@@ -1,0 +1,328 @@
+// Adapted from RenZekta/AI-Bridge (AGPL-3.0) for local AI 协作室 Hub integration.
+// Non-focus-stealing background WebSocket bridge with real-time tab reporting and cancellation.
+
+const PROVIDERS = {
+  chatgpt: { label: "ChatGPT", home: "https://chatgpt.com/", matches: ["https://chatgpt.com/*"] },
+  claude: { label: "Claude", home: "https://claude.ai/", matches: ["https://claude.ai/*"] },
+  gemini: { label: "Gemini", home: "https://gemini.google.com/app", matches: ["https://gemini.google.com/*"] },
+  grok: { label: "Grok", home: "https://grok.com/", matches: ["https://grok.com/*"] },
+};
+
+const DEFAULT_SETTINGS = {
+  serverUrl: "http://127.0.0.1:3220",
+  token: "",
+  paused: false,
+};
+
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const RECONNECT_ALARM = "hub-bridge-reconnect";
+let socket = null;
+let reconnectTimer = null;
+let heartbeatTimer = null;
+let socketState = "disconnected";
+let lastError = "";
+let closingForPause = false;
+const leases = new Map(); // jobId -> tabId
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const existing = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  await chrome.storage.local.set(existing);
+  connect();
+});
+
+chrome.runtime.onStartup.addListener(connect);
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === RECONNECT_ALARM) connect();
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.paused) {
+    if (changes.paused.newValue) pauseBridge();
+    else connect(true);
+    return;
+  }
+  if (changes.serverUrl || changes.token) connect(true);
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "bridge:get-state") {
+    getState().then(sendResponse);
+    return true;
+  }
+  if (message?.type === "bridge:open-provider") {
+    openProvider(message.provider)
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "bridge:reconnect") {
+    connect(true);
+    sendResponse({ ok: true });
+    return;
+  }
+  if (message?.type === "bridge:toggle-pause") {
+    chrome.storage.local.get(DEFAULT_SETTINGS).then(async (settings) => {
+      await chrome.storage.local.set({ paused: !settings.paused });
+      sendResponse({ ok: true, paused: !settings.paused });
+    });
+    return true;
+  }
+  if (message?.type === "bridge:site-message") {
+    const provider = providerForUrl(sender.tab?.url);
+    const payload = message.message;
+    if ((payload?.type === "bridge:complete" || payload?.type === "bridge:error") && typeof payload.id === "string") {
+      leases.delete(payload.id);
+    }
+    sendToServer({ ...payload, provider });
+  }
+});
+
+chrome.tabs.onRemoved.addListener((closedTabId) => {
+  for (const [jobId, leasedTabId] of [...leases]) {
+    if (leasedTabId === closedTabId) {
+      leases.delete(jobId);
+      sendToServer({ type: "bridge:error", id: jobId, message: "对应的 AI 网页标签页已关闭。" });
+    }
+  }
+  void reportOpenTabs();
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+  if (changeInfo.status === "complete" || changeInfo.url) {
+    void reportOpenTabs();
+  }
+});
+
+chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+connect();
+
+async function connect(force = false) {
+  clearTimeout(reconnectTimer);
+  closingForPause = false;
+  if (socket && !force && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+  if (socket) {
+    stopHeartbeat();
+    socket.onclose = null;
+    socket.close();
+    socket = null;
+  }
+  const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  if (settings.paused) {
+    socketState = "paused";
+    lastError = "";
+    updateBadge();
+    return;
+  }
+  if (!settings.token.trim()) {
+    socketState = "needs-token";
+    lastError = "请从 AI 协作室「设置 → 浏览器扩展桥」复制令牌粘贴到下方。";
+    updateBadge();
+    return;
+  }
+  let endpoint;
+  try {
+    endpoint = toWebSocketUrl(settings.serverUrl, settings.token);
+  } catch {
+    socketState = "disconnected";
+    lastError = "本地服务地址格式无效。";
+    updateBadge();
+    return;
+  }
+  socketState = "connecting";
+  lastError = "";
+  updateBadge();
+  try {
+    socket = new WebSocket(endpoint);
+  } catch (error) {
+    scheduleReconnect(error.message);
+    return;
+  }
+  socket.onopen = async () => {
+    socketState = "connected";
+    lastError = "";
+    leases.clear();
+    const openProviders = await listOpenProviders();
+    sendToServer({
+      type: "bridge:hello",
+      version: chrome.runtime.getManifest().version,
+      providers: Object.keys(PROVIDERS),
+      openProviders,
+    });
+    startHeartbeat();
+    updateBadge();
+  };
+  socket.onmessage = (event) => {
+    try {
+      handleServerMessage(JSON.parse(event.data));
+    } catch {
+      lastError = "收到本地服务无效消息。";
+    }
+  };
+  socket.onerror = () => {
+    lastError = "无法连接到本地 AI 协作室（请确认 3220 服务已启动）。";
+  };
+  socket.onclose = () => {
+    stopHeartbeat();
+    socket = null;
+    if (closingForPause) return;
+    socketState = "disconnected";
+    updateBadge();
+    scheduleReconnect(lastError || "连接已断开，正在重连…");
+  };
+}
+
+function scheduleReconnect(error) {
+  lastError = error;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(async () => {
+    const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
+    if (!settings.paused) connect(true);
+  }, 3000);
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(async () => {
+    if (socket?.readyState !== WebSocket.OPEN) return stopHeartbeat();
+    const openProviders = await listOpenProviders();
+    sendToServer({ type: "bridge:ping", at: Date.now(), openProviders });
+  }, HEARTBEAT_INTERVAL_MS);
+}
+
+function stopHeartbeat() {
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+}
+
+function pauseBridge() {
+  closingForPause = true;
+  clearTimeout(reconnectTimer);
+  stopHeartbeat();
+  socketState = "paused";
+  lastError = "";
+  if (socket) {
+    socket.onclose = null;
+    socket.close();
+    socket = null;
+  }
+  updateBadge();
+}
+
+async function handleServerMessage(message) {
+  if (message?.type === "bridge:cancel" && typeof message.id === "string") {
+    const tabId = leases.get(message.id);
+    leases.delete(message.id);
+    if (tabId) {
+      chrome.tabs.sendMessage(tabId, { type: "bridge:cancel", id: message.id }).catch(() => {});
+    }
+    return;
+  }
+  if (message?.type !== "bridge:run" || typeof message.id !== "string") return;
+  const tab = await findTargetTab(message.provider, new Set(leases.values()));
+  if (!tab?.id) {
+    const label = PROVIDERS[message.provider]?.label ?? message.provider ?? "AI";
+    const anyTab = await findTargetTab(message.provider);
+    sendToServer(
+      anyTab?.id
+        ? { type: "bridge:error", id: message.id, message: `${label} 标签页正在处理另一条请求，请稍后再试。` }
+        : { type: "bridge:error", id: message.id, message: `未检测到已打开的 ${label} 标签页，请在浏览器中打开并登录 ${PROVIDERS[message.provider]?.home ?? ""}` }
+    );
+    return;
+  }
+  leases.set(message.id, tab.id);
+  try {
+    // Runs quietly in the background tab without stealing user's active window focus!
+    await chrome.tabs.sendMessage(tab.id, { type: "bridge:run", id: message.id, prompt: message.prompt });
+  } catch {
+    leases.delete(message.id);
+    sendToServer({
+      type: "bridge:error",
+      id: message.id,
+      message: `${PROVIDERS[message.provider]?.label ?? message.provider} 标签页脚本尚未就绪，请刷新一下该网页标签后重试。`,
+    });
+  }
+}
+
+async function listOpenProviders() {
+  const found = [];
+  for (const [id, item] of Object.entries(PROVIDERS)) {
+    const tabs = await chrome.tabs.query({ url: item.matches });
+    if (tabs.length > 0) found.push(id);
+  }
+  return found;
+}
+
+async function reportOpenTabs() {
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  const openProviders = await listOpenProviders();
+  sendToServer({ type: "bridge:tabs", openProviders });
+}
+
+async function findTargetTab(requestedProvider, excludeTabIds = new Set()) {
+  const patterns = requestedProvider ? PROVIDERS[requestedProvider]?.matches : null;
+  if (!patterns?.length) return null;
+  const tabs = await chrome.tabs.query({ url: patterns });
+  return (
+    tabs
+      .filter((tab) => !excludeTabIds.has(tab.id))
+      .sort(
+        (left, right) =>
+          Number(Boolean(right.active)) - Number(Boolean(left.active)) ||
+          Number(Boolean(right.highlighted)) - Number(Boolean(left.highlighted))
+      )[0] ?? null
+  );
+}
+
+function sendToServer(message) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+}
+
+function toWebSocketUrl(serverUrl, token) {
+  const url = new URL(serverUrl.trim());
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = "/api/bridge/ws";
+  url.search = "";
+  url.searchParams.set("token", token.trim());
+  return url.toString();
+}
+
+async function openProvider(provider) {
+  const item = PROVIDERS[provider];
+  if (!item) throw new Error("未知的 AI 平台");
+  const existing = await chrome.tabs.query({ url: item.matches });
+  if (existing[0]?.id) {
+    await chrome.tabs.update(existing[0].id, { active: true });
+    await chrome.windows.update(existing[0].windowId, { focused: true });
+    return;
+  }
+  await chrome.tabs.create({ url: item.home, active: true });
+}
+
+function providerForUrl(url) {
+  if (!url) return null;
+  return (
+    Object.entries(PROVIDERS).find(([, item]) =>
+      item.matches.some((pattern) => url.startsWith(pattern.replace("*", "")))
+    )?.[0] ?? null
+  );
+}
+
+async function getState() {
+  const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  const openProviders = await listOpenProviders();
+  return { settings, socketState, lastError, providers: PROVIDERS, openProviders };
+}
+
+function updateBadge() {
+  const text = socketState === "connected" ? "ON" : socketState === "paused" ? "停" : socketState === "needs-token" ? "!" : "×";
+  const color =
+    socketState === "connected"
+      ? "#16794a"
+      : socketState === "paused" || socketState === "needs-token"
+        ? "#b7791f"
+        : "#a73737";
+  chrome.action.setBadgeText({ text });
+  chrome.action.setBadgeBackgroundColor({ color });
+}

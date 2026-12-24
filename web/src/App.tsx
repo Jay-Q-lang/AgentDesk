@@ -12,7 +12,7 @@ import { AuthGate } from "./components/AuthGate";
 import { ChatArea } from "./components/chat/ChatArea";
 import { Composer, type ComposerMode } from "./components/chat/Composer";
 import { PowerPopover } from "./components/PowerPopover";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type SettingsSection } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { RightWorkspace } from "./components/workspace/RightWorkspace";
@@ -34,6 +34,7 @@ export function App() {
   const [powerOpen, setPowerOpen] = useState(false);
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true));
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("agents");
   const [checkingIp, setCheckingIp] = useState(false);
   const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
 
@@ -309,7 +310,10 @@ export function App() {
         onPin={(id, pinned) => void api.patchConversation(id, { isPinned: pinned })}
         onBranch={(id) => void handleBranch(id)}
         onDelete={(id) => void api.deleteConversation(id)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsSection("agents");
+          setSettingsOpen(true);
+        }}
         desktopOpen={leftOpen}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
@@ -345,6 +349,7 @@ export function App() {
           onClose={() => setPowerOpen(false)}
           agents={hub.agents}
           modelsByAgent={hub.modelsByAgent}
+          bridgeInfo={hub.bridgeInfo}
           egressIp={hub.egressIp}
           checkingIp={checkingIp}
           onCheckIp={() => void handleCheckIp()}
@@ -353,6 +358,10 @@ export function App() {
           onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
           onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
           onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
+          onOpenBridgeSettings={() => {
+            setSettingsSection("bridge");
+            setSettingsOpen(true);
+          }}
         />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -455,9 +464,11 @@ export function App() {
 
       <SettingsModal
         open={settingsOpen}
+        initialSection={settingsSection}
         onClose={() => setSettingsOpen(false)}
         settings={hub.settings}
         networkInfo={hub.networkInfo}
+        bridgeInfo={hub.bridgeInfo}
         agents={hub.agents}
         modelsByAgent={hub.modelsByAgent}
         memories={hub.memories}

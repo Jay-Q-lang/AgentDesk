@@ -1,0 +1,86 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHubServer } from "../server/index.ts";
+import { normalizeBootConfig } from "../server/config.ts";
+
+test("BrowserBridgeHub accepts loopback WebSocket with valid token, streams chunks/complete, and enforces boot-OFF anti-ban invariant", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bridge-test-"));
+  const workDir = path.join(dir, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+  const hub = createHubServer({ dataDir: path.join(dir, "data"), defaultWorkDir: workDir, port: 0 });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", resolve));
+  const addr = hub.server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Default boot: Grok + ChatGPT + Claude + Gemini are locked & OFF
+    assert.equal(hub.powerGate.getAgent("grok").locked, true);
+    assert.equal(hub.powerGate.getAgent("grok").power, "off");
+
+    // 2. Enable browserBridgeEnabled -> unlocks foreign agents, keeps power OFF and pins chat_only
+    const patchRes = await fetch(`${baseUrl}/api/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ browserBridgeEnabled: true }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(hub.powerGate.getAgent("grok").locked, false);
+    assert.equal(hub.powerGate.getAgent("grok").power, "off");
+    assert.throws(() => hub.powerGate.setCapability("grok", "work_chat"));
+
+    // Power ON grok and verify reboot STILL resets grok to power: "off"
+    hub.powerGate.setPower("grok", "on");
+    const rebooted = normalizeBootConfig(hub.powerGate.getConfig());
+    assert.equal(rebooted.agents.grok.power, "off");
+    assert.equal(rebooted.agents.grok.locked, false);
+
+    // 3. Connect using Node 24's built-in WebSocket client with valid bridgeToken
+    const statusRes = await (await fetch(`${baseUrl}/api/bridge/status`)).json() as {
+      connected: boolean;
+      bridgeToken: string;
+    };
+    assert.equal(statusRes.connected, false);
+    assert.ok(statusRes.bridgeToken);
+
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/bridge/ws?token=${encodeURIComponent(statusRes.bridgeToken)}`);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(), { once: true });
+      ws.addEventListener("error", () => reject(new Error("ws connect failed")), { once: true });
+    });
+
+    ws.send(JSON.stringify({ type: "bridge:hello", version: "1.0.0", openProviders: ["chatgpt", "grok"] }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    const st2 = hub.browserBridge.getStatus();
+    assert.equal(st2.connected, true);
+    assert.deepEqual(st2.openProviders.sort(), ["chatgpt", "grok"]);
+
+    // Echo incoming bridge:run with chunk + complete
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { type?: string; id?: string; provider?: string; prompt?: string };
+      if (msg.type === "bridge:run" && msg.id) {
+        ws.send(JSON.stringify({ type: "bridge:chunk", id: msg.id, text: "来自 Grok 网页：" }));
+        ws.send(JSON.stringify({ type: "bridge:chunk", id: msg.id, text: "收到！" }));
+        ws.send(JSON.stringify({ type: "bridge:complete", id: msg.id, text: "来自 Grok 网页：收到！" }));
+      }
+    });
+
+    // 4. Send a real chat turn to Grok via ChatEngine through BrowserBridgeAdapter!
+    const { done } = await hub.chatEngine.sendUserMessage("hall", {
+      text: "@Grok 测一下桥接",
+      targetAgents: ["grok"],
+    });
+    const replies = await done;
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].status, "done");
+    assert.equal(replies[0].content, "来自 Grok 网页：收到！");
+
+    ws.close();
+  } finally {
+    await hub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

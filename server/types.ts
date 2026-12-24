@@ -1,4 +1,4 @@
-export type AgentId = "doubao" | "workbuddy" | "claude" | "chatgpt" | "gemini";
+export type AgentId = "doubao" | "workbuddy" | "claude" | "chatgpt" | "gemini" | "grok";
 
 export type DomesticAgentId = "doubao" | "workbuddy";
 
@@ -34,6 +34,13 @@ export interface OrchestrationDefaults {
   sendShortcut: "enter" | "ctrl_enter";
 }
 
+export interface BrowserBridgeStatus {
+  connected: boolean;
+  extensionVersion: string | null;
+  openProviders: AgentId[];
+  lastSeenAt: string | null;
+}
+
 export interface HubConfig {
   version: number;
   theme: "light" | "dark";
@@ -41,6 +48,8 @@ export interface HubConfig {
   workDirWhitelist: string[];
   safeSkillDirs: string[];
   powerOffAllOnBoot: boolean;
+  browserBridgeEnabled: boolean;
+  bridgeToken: string;
   orchestration: OrchestrationDefaults;
   accessPin: string;
   pinHash: string;
@@ -263,4 +272,5 @@ export type HubEvent =
   | { type: "task.upsert"; task: TaskRun }
   | { type: "agents.changed"; agents: AgentConfig[] }
   | { type: "moderator.status"; status: ModeratorStatus }
-  | { type: "orchestration.upsert"; orchestration: OrchestrationRun };
+  | { type: "orchestration.upsert"; orchestration: OrchestrationRun }
+  | { type: "bridge.changed"; status: BrowserBridgeStatus };
