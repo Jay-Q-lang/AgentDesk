@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronDown, Globe, Lock, ShieldAlert, X, Zap } from "lucide-react";
 import type {
   AgentCapability,
@@ -94,6 +95,17 @@ export function PowerPopover({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [modelPickerFor, setModelPickerFor] = useState<AgentId | null>(null);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const onChange = () => setIsDesktop(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -101,10 +113,16 @@ export function PowerPopover({
       return;
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (modelPickerFor) setModelPickerFor(null);
+        else onClose();
+      }
     };
     const onClick = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      const target = e.target as HTMLElement | null;
+      // Do NOT close PowerPopover when clicking inside a child portal (e.g. ModelPickerPopover) or its TopBar trigger!
+      if (target?.closest("[data-hub-popover]") || target?.closest("[data-hub-power-trigger]")) return;
+      if (ref.current && !ref.current.contains(target)) onClose();
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onClick);
@@ -112,7 +130,7 @@ export function PowerPopover({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onClick);
     };
-  }, [open, onClose]);
+  }, [open, onClose, modelPickerFor]);
 
   if (!open) return null;
 
@@ -491,18 +509,30 @@ export function PowerPopover({
     </div>
   );
 
-  return (
-    <>
+  if (typeof document === "undefined") return null;
+
+  // Render strictly ONE mounted copy via body portal at z-[60] so it NEVER gets buried behind RightWorkspace
+  // and child ModelPickerPopover portals never duplicate!
+  return createPortal(
+    isDesktop ? (
       <div
         ref={ref}
-        className="absolute right-3 top-13 z-40 hidden w-[356px] rounded-2xl md:block"
-        style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+        data-hub-popover="power-panel"
+        className="fixed right-3 top-14 z-[60] max-h-[calc(100vh-4.5rem)] w-[356px] overflow-y-auto rounded-2xl border"
+        style={{
+          borderColor: "var(--hub-border)",
+          background: "var(--hub-surface)",
+          boxShadow: "var(--hub-shadow-popover)",
+        }}
       >
         {panelBody}
       </div>
-      <div className="fixed inset-0 z-50 flex flex-col justify-end md:hidden">
+    ) : (
+      <div className="fixed inset-0 z-[60] flex flex-col justify-end">
         <div className="flex-1 bg-black/35 backdrop-blur-[1px]" onClick={onClose} />
         <div
+          ref={ref}
+          data-hub-popover="power-panel"
           className="max-h-[85vh] overflow-y-auto rounded-t-3xl pb-[env(safe-area-inset-bottom)]"
           style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
         >
@@ -510,6 +540,7 @@ export function PowerPopover({
           {panelBody}
         </div>
       </div>
-    </>
+    ),
+    document.body
   );
 }

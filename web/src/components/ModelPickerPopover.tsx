@@ -67,6 +67,11 @@ export function ModelPickerPopover({
       const anchor = markerRef.current?.parentElement;
       if (!anchor) return;
       const rect = anchor.getBoundingClientRect();
+      // Never spawn a ghost top-left portal when the anchor is hidden (display: none)
+      if (rect.width === 0 && rect.height === 0) {
+        setCoords(null);
+        return;
+      }
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const width = Math.min(336, vw - 24);
@@ -145,6 +150,7 @@ export function ModelPickerPopover({
   const popoverNode = coords ? (
     <div
       ref={ref}
+      data-hub-popover="model-picker"
       className="fixed z-[70] max-h-[75vh] overflow-y-auto rounded-2xl border p-2.5 text-xs"
       style={{
         left: coords.left,

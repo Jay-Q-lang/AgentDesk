@@ -315,6 +315,7 @@ export function TopBar({
           {/* Power Popover trigger */}
           <button
             type="button"
+            data-hub-power-trigger="true"
             onClick={onTogglePower}
             className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-all hover:bg-[var(--hub-surface-hover)]"
             style={{

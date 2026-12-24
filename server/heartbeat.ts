@@ -511,6 +511,9 @@ export class HeartbeatService {
       const idleMs = now - updatedMs;
       if (idleMs < IDLE_THRESHOLD_MS || idleMs > MAX_STALE_MS) continue;
       if (lastHbMs >= updatedMs) continue;
+      // Never talk to itself twice in a row when the user hasn't replied since the last proactive reminder
+      const lastMsg = this.db.listMessages(conv.id).at(-1);
+      if (lastMsg?.isProactive) continue;
       void this.runCheck(conv.id, captain).catch(() => {});
     }
   }
@@ -556,12 +559,11 @@ export class HeartbeatService {
         prompt,
       });
 
-      const now = new Date().toISOString();
-      const updatedConv = this.db.updateConversation(conversationId, { lastHeartbeatAt: now });
-      if (updatedConv) this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
-
       const clean = res.content.trim();
       if (res.status !== "done" || !clean || /^NO_NEED$/i.test(clean)) {
+        const now = new Date().toISOString();
+        const updatedConv = this.db.updateConversation(conversationId, { lastHeartbeatAt: now, updatedAt: conv.updatedAt });
+        if (updatedConv) this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
         return { posted: false, message: "巡检完成：目前一切井然有序，无需打扰" };
       }
 
@@ -577,6 +579,12 @@ export class HeartbeatService {
         isProactive: true,
         durationMs: res.durationMs,
       });
+      // Record lastHeartbeatAt AFTER inserting the bubble so lastHeartbeatAt >= updatedAt (prevents self-trigger loop!)
+      const updatedConv = this.db.updateConversation(conversationId, {
+        lastHeartbeatAt: bubble.createdAt,
+        updatedAt: bubble.createdAt,
+      });
+      if (updatedConv) this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
       this.events.publish({ type: "message.upsert", message: bubble });
       this.fireNotification(`✨ 主动巡检提醒 · ${conv.title}`, clean.slice(0, 140), "heartbeat", conversationId);
       return { posted: true, message: clean };

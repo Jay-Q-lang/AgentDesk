@@ -192,6 +192,10 @@ test("HeartbeatService posts a proactive bubble only when helpful and stays quie
     assert.equal(proactive.posted, true);
     const last = env.db.listMessages("hall").at(-1)!;
     assert.equal(last.isProactive, true);
+
+    // Regression: lastHeartbeatAt must be >= conversation.updatedAt so Heartbeat NEVER self-triggers!
+    const convAfter = env.db.getConversation("hall")!;
+    assert.ok(convAfter.lastHeartbeatAt && Date.parse(convAfter.lastHeartbeatAt) >= Date.parse(convAfter.updatedAt));
   } finally {
     env.cleanup();
   }
