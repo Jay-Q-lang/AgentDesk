@@ -52,6 +52,7 @@ export function MessageBubble({
   onBranchFromHere,
   onStop,
   onPreviewArtifact,
+  onHandToCaptain,
 }: {
   message: Message;
   quotedMessage?: Message;
@@ -68,6 +69,7 @@ export function MessageBubble({
   onBranchFromHere: (msg: Message) => void;
   onStop: (msgId: string) => void;
   onPreviewArtifact: (art: Artifact) => void;
+  onHandToCaptain?: (prompt: string) => void;
 }) {
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -414,6 +416,26 @@ export function MessageBubble({
                 >
                   <Zap size={11} />
                   交给干将
+                </button>
+              )}
+              {message.isProactive && message.content && onHandToCaptain && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onHandToCaptain(
+                      `请主理人根据巡检汇报的问题，拉起独立 Git 沙箱自动修复并验收：\n\n${message.content.slice(0, 1000)}`
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors hover:brightness-95"
+                  style={{
+                    borderColor: "var(--hub-accent)",
+                    background: "var(--hub-accent-soft)",
+                    color: "var(--hub-accent)",
+                  }}
+                  title="一键把这条巡检/提醒交给主理人拉沙箱自动修复"
+                >
+                  <Sparkles size={11} />
+                  交给主理人自动修复
                 </button>
               )}
               {message.content && (

@@ -30,6 +30,7 @@ import { discoverNetworkUrls } from "./network.ts";
 import { LeadOrchestrator } from "./orchestrator.ts";
 import { polishText } from "./polish.ts";
 import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
+import { ProjectMemoryStore } from "./projectMemory.ts";
 import { scanLocalSkills } from "./skills.ts";
 import {
   createWorktree,
@@ -262,8 +263,9 @@ export function createHubServer(options: HubServerOptions = {}) {
     runsDir,
     adapterResolver: effectiveAdapterResolver,
   });
+  const projectMemory = new ProjectMemoryStore(path.join(dataDir, "project-memories"));
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
-  const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator });
+  const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator, projectMemory });
   const heartbeat = new HeartbeatService({ db, powerGate, events, chatEngine });
   const bots = new BotManager({
     botsRoot: path.join(dataDir, "bots"),
@@ -271,6 +273,7 @@ export function createHubServer(options: HubServerOptions = {}) {
     powerGate,
     events,
     chatEngine,
+    projectMemory,
   });
   const mcpServer = new HubMcpServer({
     db,
@@ -284,6 +287,11 @@ export function createHubServer(options: HubServerOptions = {}) {
   });
   heartbeat.start();
   bots.startScheduler();
+  if (!options.adapterResolver && process.env.HUB_DISABLE_PREWARM !== "1") {
+    events.onEvent((ev) => {
+      void bots.handleHubEvent(ev);
+    });
+  }
 
   const prewarmEnabled = !options.adapterResolver && process.env.HUB_DISABLE_PREWARM !== "1";
   const prewarmTimers: Array<ReturnType<typeof setTimeout>> = [];
@@ -784,7 +792,24 @@ export function createHubServer(options: HubServerOptions = {}) {
         }
       }
 
-      // Standing Bots (Orca Bots style: SOUL.md + MEMORY.md + schedules)
+      // Standing Bots (Orca Bots style: SOUL.md + MEMORY.md + schedules + event triggers)
+      if (pathname === "/api/project-memory" && method === "GET") {
+        const wd = url.searchParams.get("workDir")?.trim() || powerGate.getConfig().defaultWorkDir;
+        sendJson(res, 200, { workDir: wd, content: projectMemory.read(wd) });
+        return;
+      }
+      if (pathname === "/api/project-memory" && method === "PUT") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "修改项目共享记忆仅允许本机操作" });
+          return;
+        }
+        const body = await readJson<{ workDir?: string; content?: string }>(req);
+        const wd = body.workDir?.trim() || powerGate.getConfig().defaultWorkDir;
+        const saved = projectMemory.write(wd, String(body.content ?? ""));
+        sendJson(res, 200, { workDir: wd, content: saved });
+        return;
+      }
+
       if (pathname === "/api/bots" && method === "GET") {
         sendJson(res, 200, { bots: bots.listBots(), templates: BOT_TEMPLATES });
         return;
@@ -803,6 +828,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           conversationId?: string;
           workDir?: string;
           scheduleMinutes?: number;
+          triggerEvents?: Array<"worktree_ready" | "orchestration_concluded">;
           enabled?: boolean;
           soul?: string;
           memory?: string;
@@ -827,6 +853,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             conversationId: body.conversationId,
             workDir: safeDir,
             scheduleMinutes: body.scheduleMinutes,
+            triggerEvents: body.triggerEvents,
             enabled: body.enabled,
             soul: body.soul,
             memory: body.memory,
@@ -867,6 +894,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             conversationId?: string;
             workDir?: string;
             scheduleMinutes?: number;
+            triggerEvents?: Array<"worktree_ready" | "orchestration_concluded">;
             enabled?: boolean;
             soul?: string;
             memory?: string;

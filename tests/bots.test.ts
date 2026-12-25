@@ -9,6 +9,7 @@ import { loadConfig } from "../server/config.ts";
 import { HubDb } from "../server/db.ts";
 import { EventBus } from "../server/events.ts";
 import { PowerGate } from "../server/powerGate.ts";
+import { ProjectMemoryStore } from "../server/projectMemory.ts";
 import type { CliAdapter } from "../server/adapters/types.ts";
 import type { AgentId } from "../server/types.ts";
 
@@ -30,12 +31,14 @@ function setupBotEnv(adapters: Partial<Record<AgentId, CliAdapter>>) {
     runsDir: path.join(dir, "runs"),
     adapterResolver: (id) => adapters[id] ?? null,
   });
+  const projectMemory = new ProjectMemoryStore(path.join(dir, "project-memories"));
   const bots = new BotManager({
     botsRoot: path.join(dir, "bots"),
     db,
     powerGate: gate,
     events: bus,
     chatEngine: chat,
+    projectMemory,
   });
   return {
     dir,
@@ -43,6 +46,7 @@ function setupBotEnv(adapters: Partial<Record<AgentId, CliAdapter>>) {
     db,
     gate,
     bots,
+    projectMemory,
     cleanup: () => {
       bots.stopScheduler();
       bus.close();
@@ -118,6 +122,41 @@ test("BotManager persists SOUL.md + MEMORY.md, auto-appends bot-memory, stays si
     const offRes = await env.bots.runBot(created.id, "manual");
     assert.equal(offRes.status, "skipped");
     assert.equal(offRes.posted, false);
+
+    // Event trigger + shared ProjectMemoryStore verification
+    env.gate.setPower("doubao", "on");
+    mode = "report";
+    const evBot = env.bots.createBot({
+      name: "沙箱事件审查Bot",
+      emoji: "🌿",
+      agentId: "doubao",
+      capability: "chat_only",
+      workDir: env.workDir,
+      scheduleMinutes: 0,
+      triggerEvents: ["worktree_ready"],
+    });
+    const triggered = await env.bots.handleHubEvent({
+      type: "worktree.upsert",
+      worktree: {
+        id: "wt-1",
+        conversationId: "hall",
+        agentId: "workbuddy",
+        title: "修复登录",
+        repoDir: env.workDir,
+        worktreePath: env.workDir,
+        branch: "hub/workbuddy-fix-1",
+        baseBranch: "main",
+        status: "active",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    assert.equal(triggered, 1);
+    // Shared project memory received the bot-memory learning!
+    const shared = env.projectMemory.read(env.workDir);
+    assert.ok(shared.includes("严格检查 TODO"));
+    assert.ok(shared.includes("沙箱事件审查Bot"));
+    assert.ok(evBot.id);
   } finally {
     env.cleanup();
   }

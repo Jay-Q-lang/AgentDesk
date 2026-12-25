@@ -32,6 +32,7 @@ export interface BotTemplate {
   description: string;
   capability: AgentCapability;
   scheduleMinutes: number;
+  triggerEvents?: Array<"worktree_ready" | "orchestration_concluded">;
   soul: string;
 }
 
@@ -367,6 +368,7 @@ export const api = {
     conversationId?: string;
     workDir: string;
     scheduleMinutes?: number;
+    triggerEvents?: Array<"worktree_ready" | "orchestration_concluded">;
     enabled?: boolean;
     soul?: string;
     memory?: string;
@@ -386,6 +388,7 @@ export const api = {
       conversationId?: string;
       workDir?: string;
       scheduleMinutes?: number;
+      triggerEvents?: Array<"worktree_ready" | "orchestration_concluded">;
       enabled?: boolean;
       soul?: string;
       memory?: string;
@@ -402,6 +405,13 @@ export const api = {
       `/api/bots/${encodeURIComponent(id)}/run`,
       { method: "POST", body: "{}" }
     ),
+  getProjectMemory: (workDir: string) =>
+    req<{ workDir: string; content: string }>(`/api/project-memory?workDir=${encodeURIComponent(workDir)}`),
+  saveProjectMemory: (workDir: string, content: string) =>
+    req<{ workDir: string; content: string }>("/api/project-memory", {
+      method: "PUT",
+      body: JSON.stringify({ workDir, content }),
+    }),
 
   listConversations: () => req<{ conversations: Conversation[] }>("/api/conversations"),
   createConversation: (input: { title?: string; workDir?: string; isPinned?: boolean; projectId?: string } = {}) =>

@@ -6,6 +6,7 @@ import { HubDb } from "./db.ts";
 import { EventBus } from "./events.ts";
 import type { ModeratorEngine } from "./moderator.ts";
 import { PowerGate } from "./powerGate.ts";
+import type { ProjectMemoryStore } from "./projectMemory.ts";
 import { createWorktree, getWorktreeDiff, inspectGitRepo } from "./worktree.ts";
 import type {
   AgentCapability,
@@ -162,6 +163,7 @@ export interface LeadOrchestratorDeps {
   events: EventBus;
   chatEngine: ChatEngine;
   moderator?: ModeratorEngine;
+  projectMemory?: ProjectMemoryStore;
 }
 
 export interface StartOrchestrationInput {
@@ -181,6 +183,7 @@ export class LeadOrchestrator {
   private readonly events: EventBus;
   private readonly chatEngine: ChatEngine;
   private readonly moderator?: ModeratorEngine;
+  private readonly projectMemory?: ProjectMemoryStore;
   private readonly stoppedIds = new Set<string>();
   private readonly captainOverrides = new Map<string, { model?: string; effort?: string; attachmentPaths?: string[] }>();
 
@@ -190,6 +193,7 @@ export class LeadOrchestrator {
     this.events = deps.events;
     this.chatEngine = deps.chatEngine;
     this.moderator = deps.moderator;
+    this.projectMemory = deps.projectMemory;
   }
 
   private emit(run: OrchestrationRun): OrchestrationRun {
@@ -275,6 +279,7 @@ export class LeadOrchestrator {
       })
       .join("\n");
 
+    const sharedMem = this.projectMemory?.read(conv.workDir)?.trim() || "";
     const planPrompt = this.chatEngine.buildContextPrompt(conv, input.facilitatorId, "chat_only", {
       excludeMessageId: userMsg.id,
       attachmentPaths: attachmentPaths.length > 0 ? attachmentPaths : undefined,
@@ -282,6 +287,7 @@ export class LeadOrchestrator {
         `你是本群的「智能主理人（Captain）」。你的职责是先判断用户意图，再用 1~2 句简短自然的话开场/定调（千万别自己写长文把辩论或任务直接做了！）。`,
         `当前在线成员（注意：你可以同时担任主理人，也把同名成员列入分工或辩手名单）：`,
         rosterDesc,
+        sharedMem ? `【项目共享记忆（来自历史 Bot 与团队经验）】\n${sharedMem.slice(-2000)}` : "",
         `用户输入：${effectiveGoal}`,
         `智能意图判断规则：`,
         `A. 如果用户在探讨方案、辩论、头脑风暴、对比利弊、聊观点，不需要写代码改文件 → 必须判定 intent="discuss"（自动进入纯 Chat 多轮来回交锋）。把参与发言的成员 ID 放进 speakers，如果用户指定了立场（如正方/反方），填进 stances！`,

@@ -11,6 +11,7 @@ export class EventBus {
   private readonly maxHistory: number;
   private readonly history: StoredEvent[] = [];
   private readonly clients = new Set<ServerResponse>();
+  private readonly listeners = new Set<(event: HubEvent) => void>();
   private readonly heartbeatTimer: NodeJS.Timeout;
 
   constructor(maxHistory = 500) {
@@ -42,7 +43,19 @@ export class EventBus {
         this.clients.delete(res);
       }
     }
+    for (const fn of this.listeners) {
+      try {
+        fn(event);
+      } catch {
+        /* ignore listener error */
+      }
+    }
     return entry.id;
+  }
+
+  onEvent(listener: (event: HubEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   historySince(lastEventId: number): StoredEvent[] {
@@ -77,5 +90,6 @@ export class EventBus {
       }
     }
     this.clients.clear();
+    this.listeners.clear();
   }
 }

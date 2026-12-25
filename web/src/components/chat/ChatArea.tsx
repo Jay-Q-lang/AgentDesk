@@ -270,6 +270,7 @@ export function ChatArea({
               onBranchFromHere={onBranchFromHere}
               onStop={onStop}
               onPreviewArtifact={onPreviewArtifact}
+              onHandToCaptain={onPickSuggestion}
             />
           )
         )}

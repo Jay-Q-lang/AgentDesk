@@ -7,9 +7,12 @@ import type { HubDb } from "./db.ts";
 import { sendDesktopNotification } from "./desktopNotify.ts";
 import type { EventBus } from "./events.ts";
 import type { PowerGate } from "./powerGate.ts";
+import type { ProjectMemoryStore } from "./projectMemory.ts";
 import type {
   AgentCapability,
+  BotTriggerEvent,
   DomesticAgentId,
+  HubEvent,
   StandingBot,
   StandingBotDetail,
 } from "./types.ts";
@@ -27,6 +30,7 @@ export interface BotTemplate {
   description: string;
   capability: AgentCapability;
   scheduleMinutes: number;
+  triggerEvents?: BotTriggerEvent[];
   soul: string;
 }
 
@@ -38,6 +42,7 @@ export const BOT_TEMPLATES: BotTemplate[] = [
     description: "定期检查项目目录里的改动、潜在 Bug、未清理的调试代码与 TODO，发现问题才汇报。",
     capability: "chat_only",
     scheduleMinutes: 60,
+    triggerEvents: ["orchestration_concluded"],
     soul: [
       "# 角色设定：代码巡检官",
       "",
@@ -74,6 +79,7 @@ export const BOT_TEMPLATES: BotTemplate[] = [
     description: "紧盯项目仓库主干与并行沙箱分支，提醒未合并的改动与合并风险。",
     capability: "chat_only",
     scheduleMinutes: 60,
+    triggerEvents: ["worktree_ready"],
     soul: [
       "# 角色设定：Git 审查助手",
       "",
@@ -94,6 +100,7 @@ export interface CreateBotInput {
   conversationId?: string;
   workDir: string;
   scheduleMinutes?: number;
+  triggerEvents?: BotTriggerEvent[];
   enabled?: boolean;
   soul?: string;
   memory?: string;
@@ -108,6 +115,7 @@ export interface UpdateBotInput {
   conversationId?: string;
   workDir?: string;
   scheduleMinutes?: number;
+  triggerEvents?: BotTriggerEvent[];
   enabled?: boolean;
   soul?: string;
   memory?: string;
@@ -127,6 +135,7 @@ export interface BotManagerDeps {
   powerGate: PowerGate;
   events: EventBus;
   chatEngine: ChatEngine;
+  projectMemory?: ProjectMemoryStore;
 }
 
 function nowIso(): string {
@@ -152,7 +161,9 @@ export class BotManager {
   private readonly powerGate: PowerGate;
   private readonly events: EventBus;
   private readonly chatEngine: ChatEngine;
+  private readonly projectMemory?: ProjectMemoryStore;
   private readonly runningIds = new Set<string>();
+  private readonly lastEventTriggerAt = new Map<string, number>();
   private timer: NodeJS.Timeout | null = null;
 
   constructor(deps: BotManagerDeps) {
@@ -161,6 +172,7 @@ export class BotManager {
     this.powerGate = deps.powerGate;
     this.events = deps.events;
     this.chatEngine = deps.chatEngine;
+    this.projectMemory = deps.projectMemory;
     fs.mkdirSync(this.botsRoot, { recursive: true });
   }
 
@@ -242,6 +254,7 @@ export class BotManager {
       conversationId: input.conversationId?.trim() || "hall",
       workDir: input.workDir.trim(),
       scheduleMinutes,
+      triggerEvents: Array.isArray(input.triggerEvents) ? input.triggerEvents : [],
       enabled: input.enabled !== false,
       lastRunAt: null,
       lastRunStatus: null,
@@ -285,6 +298,7 @@ export class BotManager {
       conversationId: patch.conversationId !== undefined ? patch.conversationId.trim() || cur.conversationId : cur.conversationId,
       workDir: patch.workDir !== undefined ? patch.workDir.trim() || cur.workDir : cur.workDir,
       scheduleMinutes: nextSched,
+      triggerEvents: patch.triggerEvents !== undefined ? patch.triggerEvents : cur.triggerEvents ?? [],
       enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
       lastRunAt: cur.lastRunAt,
       lastRunStatus: cur.lastRunStatus,
@@ -323,7 +337,11 @@ export class BotManager {
     fs.writeFileSync(memFile, next, "utf8");
   }
 
-  async runBot(id: string, reason: "manual" | "schedule" = "manual"): Promise<BotRunResult> {
+  async runBot(
+    id: string,
+    reason: "manual" | "schedule" | "event" = "manual",
+    eventContext?: string
+  ): Promise<BotRunResult> {
     const bot = this.getBot(id);
     if (!bot) throw new Error("Bot 不存在");
     if (this.runningIds.has(bot.id)) {
@@ -347,9 +365,11 @@ export class BotManager {
       const recentFiles = listRecentWorkFiles(workDir, 12);
       const gitInfo = await inspectGitRepo(workDir).catch(() => null);
       const activeWts = this.db.listWorktrees(conv.id).filter((w) => w.status === "active");
+      const sharedMem = this.projectMemory?.read(workDir)?.trim() || "";
 
       const envBrief = [
-        `【常驻 Bot 身份】${bot.emoji} ${bot.name}（触发方式：${reason === "manual" ? "用户手动立即执行" : "定时自动巡检"}）`,
+        `【常驻 Bot 身份】${bot.emoji} ${bot.name}（触发方式：${reason === "manual" ? "用户手动立即执行" : reason === "event" ? "事件自动触发" : "定时自动巡检"}）`,
+        eventContext ? `【触发事件上下文】${eventContext}` : "",
         `【绑定项目目录】${workDir}`,
         gitInfo?.isGitRepo
           ? `【Git 仓库状态】分支=${gitInfo.branch ?? "未知"}，工作区=${gitInfo.dirty ? "有未提交改动" : "干净"}，待审查沙箱=${activeWts.length}个`
@@ -363,18 +383,21 @@ export class BotManager {
         "",
         "=== MEMORY.md（你的长期记忆）===",
         bot.memory.slice(-3000),
+        sharedMem ? `\n=== 项目共享记忆（所有 Bot 与主理人共用）===\n${sharedMem.slice(-2500)}` : "",
         "",
-        reason === "schedule"
-          ? "【巡检铁律】如果经过检查发现没有值得打扰群主的新变化，请只输出 `NO_ACTION` 两个词（绝不刷屏）。如果有值得汇报的进展/风险/建议，请用清晰简洁的中文汇报，并在末尾可选附带 ```bot-memory\\n一行新的长期备忘\\n``` 存入你的 MEMORY.md。"
-          : "【执行要求】这是群主主动点「立即执行」触发的巡检/任务，请按 SOUL.md 认真检查并给出清晰、有干货的中文结果；如需沉淀长期记忆，可在末尾附带 ```bot-memory\\n一行新的长期备忘\\n```。",
-      ].join("\n");
+        reason !== "manual"
+          ? "【巡检铁律】如果经过检查发现没有值得打扰群主的新变化，请只输出 `NO_ACTION` 两个词（绝不刷屏）。如果有值得汇报的进展/风险/建议，请用清晰简洁的中文汇报，并在末尾可选附带 ```bot-memory\\n一行新的长期备忘\\n```（会自动同步到你的 MEMORY.md 与项目共享记忆）。"
+          : "【执行要求】这是群主主动点「立即执行」触发的巡检/任务，请按 SOUL.md 认真检查并给出清晰、有干货的中文结果；如需沉淀长期记忆，可在末尾附带 ```bot-memory\\n一行新的长期备忘\\n```（会自动同步到你的 MEMORY.md 与项目共享记忆）。",
+      ]
+        .filter((s) => s !== undefined)
+        .join("\n");
 
       const prompt = this.chatEngine.buildContextPrompt(conv, bot.agentId, bot.capability, {
         extraInstruction: envBrief,
       });
 
-      // Scheduled chat_only checks run silently first so NO_ACTION never flashes a bubble!
-      if (reason === "schedule" && bot.capability === "chat_only") {
+      // Scheduled or event-triggered chat_only checks run silently first so NO_ACTION never flashes a bubble!
+      if (reason !== "manual" && bot.capability === "chat_only") {
         const silent = await this.chatEngine.runSilentPrompt({
           conversationId: conv.id,
           agentId: bot.agentId,
@@ -382,12 +405,15 @@ export class BotManager {
         });
         const raw = silent.content.trim();
         if (silent.status !== "done") {
-          const errSum = raw || "Bot 定时巡检失败";
+          const errSum = raw || "Bot 自动巡检失败";
           this.saveRunMeta(bot.id, "error", errSum);
           return { bot: this.getBot(bot.id)!, posted: false, status: "error", summary: errSum };
         }
         const m = BOT_MEMORY_RE.exec(raw);
-        if (m?.[1]?.trim()) this.appendMemory(bot.id, m[1].trim());
+        if (m?.[1]?.trim()) {
+          this.appendMemory(bot.id, m[1].trim());
+          this.projectMemory?.append(workDir, `${bot.emoji}${bot.name}`, m[1].trim());
+        }
         const cleaned = raw.replace(BOT_MEMORY_RE, "").trim();
         if (!cleaned || /^NO_ACTION\b/i.test(cleaned)) {
           const summary = "定时巡检正常，无需打扰";
@@ -443,6 +469,7 @@ export class BotManager {
 
       if (extractedMemory) {
         this.appendMemory(bot.id, extractedMemory);
+        this.projectMemory?.append(workDir, `${bot.emoji}${bot.name}`, extractedMemory);
       }
 
       const summary = trimmedRaw.replace(/\s+/g, " ").slice(0, 140) || "执行完成";
@@ -481,6 +508,38 @@ export class BotManager {
       clearInterval(this.timer);
       this.timer = null;
     }
+  }
+
+  async handleHubEvent(ev: HubEvent): Promise<number> {
+    let triggered = 0;
+    let triggerKind: BotTriggerEvent | null = null;
+    let convId: string | null = null;
+    let context = "";
+
+    if (ev.type === "worktree.upsert" && ev.worktree.status === "active") {
+      triggerKind = "worktree_ready";
+      convId = ev.worktree.conversationId;
+      context = `干将 ${ev.worktree.agentId} 刚拉起/更新了沙箱分支 ${ev.worktree.branch}（任务：${ev.worktree.title}）`;
+    } else if (ev.type === "orchestration.upsert" && ev.orchestration.phase === "concluded") {
+      triggerKind = "orchestration_concluded";
+      convId = ev.orchestration.conversationId;
+      context = `主理人刚完成一轮分工协作（目标：${ev.orchestration.goal.slice(0, 80)}；结论：${ev.orchestration.verdict?.summary ?? "已收口"}）`;
+    }
+
+    if (!triggerKind || !convId) return 0;
+
+    const now = Date.now();
+    for (const bot of this.listBots()) {
+      if (!bot.enabled) continue;
+      if (!bot.triggerEvents?.includes(triggerKind)) continue;
+      if (bot.conversationId !== convId) continue;
+      const lastTrig = this.lastEventTriggerAt.get(bot.id) ?? 0;
+      if (now - lastTrig < 30_000) continue;
+      this.lastEventTriggerAt.set(bot.id, now);
+      triggered += 1;
+      await this.runBot(bot.id, "event", context).catch(() => {});
+    }
+    return triggered;
   }
 
   async tickDueBots(): Promise<void> {

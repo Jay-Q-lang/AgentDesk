@@ -118,6 +118,8 @@ export interface Project {
   updatedAt: string;
 }
 
+export type BotTriggerEvent = "worktree_ready" | "orchestration_concluded";
+
 export interface StandingBot {
   id: string;
   name: string;
@@ -128,6 +130,7 @@ export interface StandingBot {
   conversationId: string;
   workDir: string;
   scheduleMinutes: number;
+  triggerEvents?: BotTriggerEvent[];
   enabled: boolean;
   lastRunAt?: string | null;
   lastRunStatus?: "ok" | "error" | "skipped" | null;

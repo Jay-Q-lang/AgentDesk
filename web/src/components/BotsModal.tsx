@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type {
   AgentCapability,
+  BotTriggerEvent,
   Conversation,
   DomesticAgentId,
   Project,
@@ -54,7 +55,9 @@ export function BotsModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
-  const [docTab, setDocTab] = useState<"soul" | "memory">("soul");
+  const [docTab, setDocTab] = useState<"soul" | "memory" | "project">("soul");
+  const [projectMem, setProjectMem] = useState("");
+  const [triggerEvents, setTriggerEvents] = useState<BotTriggerEvent[]>([]);
 
   // Draft fields for selected bot
   const [name, setName] = useState("");
@@ -78,9 +81,14 @@ export function BotsModal({
     setConversationId(b.conversationId);
     setWorkDir(b.workDir);
     setScheduleMinutes(b.scheduleMinutes);
+    setTriggerEvents(b.triggerEvents ?? []);
     setEnabled(b.enabled);
     setSoul(b.soul);
     setMemory(b.memory);
+    void api
+      .getProjectMemory(b.workDir)
+      .then((r) => setProjectMem(r.content))
+      .catch(() => setProjectMem(""));
   };
 
   const loadAll = async (keepId?: string | null) => {
@@ -130,6 +138,7 @@ export function BotsModal({
         conversationId: activeConversationId || "hall",
         workDir: baseDir,
         scheduleMinutes: tpl?.scheduleMinutes ?? 60,
+        triggerEvents: tpl?.triggerEvents ?? [],
         enabled: true,
         soul: tpl?.soul,
       });
@@ -153,13 +162,15 @@ export function BotsModal({
         conversationId,
         workDir,
         scheduleMinutes,
+        triggerEvents,
         enabled,
         soul,
         memory,
       });
+      await api.saveProjectMemory(workDir, projectMem);
       syncDraftFromBot(res.bot);
       await loadAll(res.bot.id);
-      onToast(`已保存 Bot「${res.bot.name}」（SOUL.md 与 MEMORY.md 已更新）`);
+      onToast(`已保存 Bot「${res.bot.name}」（SOUL / MEMORY / 项目共享记忆已同步）`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "保存 Bot 失败");
     } finally {
@@ -495,6 +506,41 @@ export function BotsModal({
                   </div>
                 </div>
 
+                {/* Event triggers */}
+                <div className="space-y-1.5 text-xs">
+                  <span style={{ color: "var(--hub-text-muted)" }}>事件自动触发（免等定时器）</span>
+                  <div className="flex flex-wrap gap-3">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={triggerEvents.includes("worktree_ready")}
+                        onChange={(e) =>
+                          setTriggerEvents((prev) =>
+                            e.target.checked
+                              ? Array.from(new Set([...prev, "worktree_ready"]))
+                              : prev.filter((x) => x !== "worktree_ready")
+                          )
+                        }
+                      />
+                      <span>🌿 干将拉起/更新 Git 沙箱时自动触发</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={triggerEvents.includes("orchestration_concluded")}
+                        onChange={(e) =>
+                          setTriggerEvents((prev) =>
+                            e.target.checked
+                              ? Array.from(new Set([...prev, "orchestration_concluded"]))
+                              : prev.filter((x) => x !== "orchestration_concluded")
+                          )
+                        }
+                      />
+                      <span>🏁 主理人本轮协作收口时自动触发</span>
+                    </label>
+                  </div>
+                </div>
+
                 {/* Last run status */}
                 {selectedBot.lastRunAt && (
                   <div
@@ -533,13 +579,34 @@ export function BotsModal({
                           : { color: "var(--hub-text-muted)" }
                       }
                     >
-                      MEMORY.md（长期记忆）
+                      MEMORY.md（Bot 记忆）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDocTab("project")}
+                      className="rounded-lg px-2.5 py-1 text-xs font-medium"
+                      style={
+                        docTab === "project"
+                          ? { background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
+                          : { color: "var(--hub-text-muted)" }
+                      }
+                    >
+                      项目共享记忆（全员共用）
                     </button>
                   </div>
                   <textarea
                     rows={10}
-                    value={docTab === "soul" ? soul : memory}
-                    onChange={(e) => (docTab === "soul" ? setSoul(e.target.value) : setMemory(e.target.value))}
+                    value={docTab === "soul" ? soul : docTab === "memory" ? memory : projectMem}
+                    onChange={(e) => {
+                      if (docTab === "soul") setSoul(e.target.value);
+                      else if (docTab === "memory") setMemory(e.target.value);
+                      else setProjectMem(e.target.value);
+                    }}
+                    placeholder={
+                      docTab === "project"
+                        ? "记录本项目的代码规范、架构约定与历史踩坑，所有 Bot 与主理人会自动共享读取…"
+                        : undefined
+                    }
                     className="w-full rounded-xl border p-3 font-mono text-xs leading-relaxed outline-none"
                     style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
                   />
