@@ -293,7 +293,7 @@ export class LeadOrchestrator {
         sharedMem ? `【项目共享记忆（来自历史 Bot 与团队经验）】\n${sharedMem.slice(-2000)}` : "",
         `用户输入：${effectiveGoal}`,
         `智能意图判断规则：`,
-        `A. 如果用户在探讨方案、辩论、头脑风暴、对比利弊、聊观点，不需要写代码改文件 → 必须判定 intent="discuss"（自动进入纯 Chat 多轮来回交锋）。把参与发言的成员 ID 放进 speakers，如果用户指定了立场（如正方/反方），填进 stances！`,
+        `A. 如果用户在探讨方案、辩论、头脑风暴、对比利弊、聊观点，不需要写代码改文件 → 必须判定 intent="discuss"（自动进入纯 Chat 多轮来回交锋）。默认把所有未禁言的在线成员（包括你自己同名成员）都放进 speakers 一起参与发言，如果用户指定了立场（如正方/反方），填进 stances！`,
         `B. 如果用户明确要求写代码、改文件、生成脚本/文档、代码审计等干活任务 → 判定 intent="work"（拆解互不重叠的并发子任务，在 ownedPaths 划清文件边界）。`,
         `回复末尾必须附带严格 JSON 代码块（二选一）：`,
         `讨论/辩论型：\n\`\`\`plan-json\n{"intent":"discuss","reason":"一句话原因","focus":"首轮交锋焦点","speakers":["doubao","workbuddy"],"stances":{"doubao":"正方（如适用）","workbuddy":"反方（如适用）"}}\n\`\`\``,

@@ -888,10 +888,24 @@ export function App() {
 
       {hub.toast && (
         <div
-          className="fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-white shadow-lg"
-          style={{ background: "rgba(24, 28, 36, 0.92)" }}
+          className="fixed top-4 left-1/2 z-50 flex max-w-[min(92vw,520px)] -translate-x-1/2 items-center gap-3 rounded-2xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur-md"
+          style={{
+            background: "var(--hub-surface)",
+            borderColor: "var(--hub-accent)",
+            borderLeftWidth: "4px",
+            color: "var(--hub-text)",
+          }}
         >
-          {hub.toast}
+          <span className="min-w-0 flex-1 leading-relaxed">{hub.toast}</span>
+          <button
+            type="button"
+            onClick={hub.dismissToast}
+            className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={{ color: "var(--hub-text-muted)" }}
+            title="关闭公告"
+          >
+            ✕
+          </button>
         </div>
       )}
     </div>

@@ -68,11 +68,11 @@ export function useHub() {
   });
 
   const [toast, setToast] = useState<string | null>(null);
-  const toastTimer = useRef<number | null>(null);
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+  const dismissToast = useCallback(() => {
+    setToast(null);
   }, []);
 
   const loadConversation = useCallback(async (id: string) => {
@@ -423,5 +423,6 @@ export function useHub() {
     moderatorStatus,
     toast,
     showToast,
+    dismissToast,
   };
 }

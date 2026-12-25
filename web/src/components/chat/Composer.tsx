@@ -616,11 +616,12 @@ export function Composer({
               type="button"
               disabled={sending}
               onClick={() => void submit(true)}
-              className="inline-flex h-8 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-white disabled:opacity-45"
+              title="立即打断当前发言并插话"
+              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-xl px-2 text-xs font-medium text-white disabled:opacity-45"
               style={{ background: "var(--hub-warn)" }}
             >
               <Zap size={12} />
-              打断插话
+              打断
             </button>
           )}
 
@@ -801,9 +802,9 @@ export function Composer({
             <SendHorizontal size={13} />
             <span className="hidden sm:inline">
               {moderatorStatus.running
-                ? "温和插话"
+                ? "插话"
                 : mode === "captain"
-                  ? "交给主理人"
+                  ? "交主理人"
                   : "发送"}
             </span>
           </button>
