@@ -19,6 +19,7 @@ import type {
   OrchestrationDefaults,
   OrchestrationRun,
   PolishMode,
+  Project,
   TaskRun,
   WorktreeRecord,
 } from "../../../server/types";
@@ -326,8 +327,27 @@ export const api = {
   listAgentModels: (id: AgentId, refresh = false) =>
     req<ModelListResult>(`/api/agents/${id}/models${refresh ? "?refresh=1" : ""}`),
 
+  pickFolder: (initialPath?: string) =>
+    req<{ ok: boolean; canceled?: boolean; path: string | null }>("/api/system/pick-folder", {
+      method: "POST",
+      body: JSON.stringify(initialPath ? { initialPath } : {}),
+    }),
+  listProjects: () => req<{ projects: Project[] }>("/api/projects"),
+  createProject: (input: { name?: string; workDir: string; openConversation?: boolean }) =>
+    req<{ project: Project; conversation: Conversation | null }>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateProject: (id: string, patch: { name?: string; workDir?: string }) =>
+    req<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteProject: (id: string) =>
+    req<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   listConversations: () => req<{ conversations: Conversation[] }>("/api/conversations"),
-  createConversation: (input: { title?: string; workDir?: string; isPinned?: boolean } = {}) =>
+  createConversation: (input: { title?: string; workDir?: string; isPinned?: boolean; projectId?: string } = {}) =>
     req<{ conversation: Conversation }>("/api/conversations", { method: "POST", body: JSON.stringify(input) }),
   getConversation: (id: string) => req<ConversationDetail>(`/api/conversations/${encodeURIComponent(id)}`),
   patchConversation: (

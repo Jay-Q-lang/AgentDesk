@@ -24,6 +24,7 @@ import type {
   OrchestrationRun,
   OrchestrationSubtask,
   OrchestrationVerdict,
+  Project,
   SourceChannel,
   TaskRun,
   WorktreeRecord,
@@ -49,6 +50,7 @@ export interface CreateConversationInput {
   title: string;
   kind?: "hall" | "topic" | "dm";
   dmAgentId?: AgentId | null;
+  projectId?: string | null;
   workDir?: string;
   isPinned?: boolean;
   activeAgents?: AgentId[];
@@ -280,6 +282,14 @@ export class HubDb {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        work_dir TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS worktrees (
         id TEXT PRIMARY KEY,
         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -312,6 +322,9 @@ export class HubDb {
     }
     if (!convCols.includes("dm_agent_id")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN dm_agent_id TEXT;");
+    }
+    if (!convCols.includes("project_id")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN project_id TEXT;");
     }
     if (!convCols.includes("board")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN board TEXT;");
@@ -364,6 +377,7 @@ export class HubDb {
       title: String(row.title),
       kind,
       dmAgentId: row.dm_agent_id ? (String(row.dm_agent_id) as AgentId) : null,
+      projectId: row.project_id ? String(row.project_id) : null,
       isHall,
       isPinned: Boolean(row.is_pinned),
       workDir: String(row.work_dir),
@@ -411,6 +425,7 @@ export class HubDb {
     const title = input.title.trim() || "新话题";
     const kind = input.kind ?? "topic";
     const dmAgentId = input.dmAgentId ?? null;
+    const projectId = input.projectId ?? null;
     const workDir = input.workDir || DEFAULT_WORK_DIR;
     const isPinned = input.isPinned ? 1 : 0;
     const activeAgents = JSON.stringify(input.activeAgents ?? ["doubao", "workbuddy"]);
@@ -422,14 +437,15 @@ export class HubDb {
     this.db
       .prepare(
         `INSERT INTO conversations
-         (id, title, kind, dm_agent_id, is_hall, is_pinned, work_dir, active_agents_json, parent_conversation_id, branch_summary, board, heartbeat_enabled, moderator_config_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, title, kind, dm_agent_id, project_id, is_hall, is_pinned, work_dir, active_agents_json, parent_conversation_id, branch_summary, board, heartbeat_enabled, moderator_config_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         title,
         kind,
         dmAgentId,
+        projectId,
         isPinned,
         workDir,
         activeAgents,
@@ -463,6 +479,7 @@ export class HubDb {
     patch: Partial<{
       title: string;
       isPinned: boolean;
+      projectId: string | null;
       workDir: string;
       activeAgents: AgentId[];
       board: string | null;
@@ -476,6 +493,7 @@ export class HubDb {
     if (!existing) return null;
     const nextTitle = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
     const nextPinned = existing.isHall ? 1 : patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : existing.isPinned ? 1 : 0;
+    const nextProjectId = patch.projectId !== undefined ? patch.projectId : existing.projectId ?? null;
     const nextWorkDir = patch.workDir !== undefined ? patch.workDir : existing.workDir;
     const nextAgents = patch.activeAgents !== undefined ? JSON.stringify(patch.activeAgents) : JSON.stringify(existing.activeAgents);
     const nextBoard = patch.board !== undefined ? patch.board : existing.board ?? null;
@@ -489,10 +507,10 @@ export class HubDb {
     this.db
       .prepare(
         `UPDATE conversations
-         SET title = ?, is_pinned = ?, work_dir = ?, active_agents_json = ?, board = ?, heartbeat_enabled = ?, last_heartbeat_at = ?, moderator_config_json = ?, updated_at = ?
+         SET title = ?, is_pinned = ?, project_id = ?, work_dir = ?, active_agents_json = ?, board = ?, heartbeat_enabled = ?, last_heartbeat_at = ?, moderator_config_json = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(nextTitle, nextPinned, nextWorkDir, nextAgents, nextBoard, nextHb, nextLastHb, nextMod, nextUpdated, id);
+      .run(nextTitle, nextPinned, nextProjectId, nextWorkDir, nextAgents, nextBoard, nextHb, nextLastHb, nextMod, nextUpdated, id);
     return this.getConversation(id);
   }
 
@@ -1046,6 +1064,61 @@ export class HubDb {
 
   deleteLedgerTask(id: string): void {
     this.db.prepare("DELETE FROM ledger_tasks WHERE id = ?").run(id);
+  }
+
+  private mapProject(row: Record<string, unknown>): Project {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      workDir: String(row.work_dir),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listProjects(): Project[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM projects ORDER BY updated_at DESC, created_at DESC`)
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapProject(r));
+  }
+
+  getProject(id: string): Project | null {
+    const row = this.db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapProject(row) : null;
+  }
+
+  createProject(input: { id?: string; name?: string; workDir: string }): Project {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    const cleanDir = input.workDir.trim();
+    const name = input.name?.trim() || path.basename(cleanDir) || cleanDir;
+    this.db
+      .prepare(`INSERT INTO projects (id, name, work_dir, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(id, name, cleanDir, ts, ts);
+    return this.getProject(id)!;
+  }
+
+  updateProject(id: string, patch: { name?: string; workDir?: string }): Project | null {
+    const existing = this.getProject(id);
+    if (!existing) return null;
+    const nextName = patch.name !== undefined ? patch.name.trim() || existing.name : existing.name;
+    const nextWorkDir = patch.workDir !== undefined ? patch.workDir.trim() || existing.workDir : existing.workDir;
+    const ts = nowIso();
+    this.db
+      .prepare(`UPDATE projects SET name = ?, work_dir = ?, updated_at = ? WHERE id = ?`)
+      .run(nextName, nextWorkDir, ts, id);
+    if (nextWorkDir !== existing.workDir) {
+      this.db
+        .prepare(`UPDATE conversations SET work_dir = ?, updated_at = ? WHERE project_id = ?`)
+        .run(nextWorkDir, ts, id);
+    }
+    return this.getProject(id);
+  }
+
+  deleteProject(id: string): void {
+    this.db.prepare(`UPDATE conversations SET project_id = NULL WHERE project_id = ?`).run(id);
+    this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
   }
 
   private mapWorktree(row: Record<string, unknown>): WorktreeRecord {

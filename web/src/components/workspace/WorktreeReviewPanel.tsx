@@ -49,11 +49,13 @@ function renderUnifiedDiffLines(rawDiff: string) {
 
 export function WorktreeReviewPanel({
   conversationId,
+  workDir,
   agents,
   onToast,
   onActiveCountChange,
 }: {
   conversationId: string;
+  workDir?: string;
   agents: AgentConfig[];
   onToast: (msg: string) => void;
   onActiveCountChange?: (count: number) => void;
@@ -90,7 +92,7 @@ export function WorktreeReviewPanel({
     } finally {
       setLoading(false);
     }
-  }, [conversationId, onToast, onActiveCountChange]);
+  }, [conversationId, workDir, onToast, onActiveCountChange]);
 
   useEffect(() => {
     setSelectedId(null);

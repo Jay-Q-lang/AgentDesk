@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -637,29 +637,171 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
+      // Native Windows folder picker (localhost only)
+      if (pathname === "/api/system/pick-folder" && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "选择本地文件夹仅支持在本机电脑浏览器中使用" });
+          return;
+        }
+        const body = await readJson<{ initialPath?: string }>(req);
+        const initDir = body.initialPath?.trim() && fs.existsSync(body.initialPath.trim()) ? body.initialPath.trim() : "";
+        const psScript = [
+          "Add-Type -AssemblyName System.Windows.Forms",
+          "$f = New-Object System.Windows.Forms.Form",
+          "$f.TopMost = $true",
+          "$f.StartPosition = 'CenterScreen'",
+          "$f.Opacity = 0",
+          "$f.ShowInTaskbar = $false",
+          "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
+          "$d.Description = '选择项目本地文件夹（AI 工作区与 Git 审查目录）'",
+          "$d.ShowNewFolderButton = $true",
+          initDir ? `$d.SelectedPath = '${initDir.replace(/'/g, "''")}'` : "",
+          "$res = $d.ShowDialog($f)",
+          "$f.Dispose()",
+          "if ($res -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }",
+        ]
+          .filter(Boolean)
+          .join("; ");
+        const picked = await new Promise<{ path: string | null; error?: string }>((resolve) => {
+          execFile(
+            "powershell.exe",
+            ["-NoProfile", "-STA", "-Command", `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${psScript}`],
+            { timeout: 120_000, windowsHide: true },
+            (err, stdout) => {
+              if (err) {
+                resolve({ path: null, error: err.message });
+                return;
+              }
+              const trimmed = String(stdout ?? "").trim();
+              resolve({ path: trimmed || null });
+            }
+          );
+        });
+        if (picked.error) {
+          sendJson(res, 500, { error: `打开文件夹选择器失败：${picked.error}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, canceled: !picked.path, path: picked.path });
+        return;
+      }
+
+      // Projects (local folder workspaces)
+      const ensureProjectWorkDir = (rawDir: string): string => {
+        const resolved = path.resolve(rawDir.trim());
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          throw new Error(`文件夹不存在或不是有效目录：${resolved}`);
+        }
+        const safe = validateWorkDir(resolved, [resolved], internalForbiddenRoots);
+        const cfg = powerGate.getConfig();
+        if (!cfg.workDirWhitelist.some((w) => path.resolve(w).toLowerCase() === safe.toLowerCase())) {
+          powerGate.replaceConfig({ ...cfg, workDirWhitelist: [...cfg.workDirWhitelist, safe] });
+        }
+        return safe;
+      };
+
+      if (pathname === "/api/projects" && method === "GET") {
+        sendJson(res, 200, { projects: db.listProjects() });
+        return;
+      }
+      if (pathname === "/api/projects" && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "添加本地项目仅允许本机操作" });
+          return;
+        }
+        const body = await readJson<{ name?: string; workDir?: string; openConversation?: boolean }>(req);
+        if (!body.workDir?.trim()) {
+          sendJson(res, 400, { error: "请先选择本地文件夹路径" });
+          return;
+        }
+        let safeDir: string;
+        try {
+          safeDir = ensureProjectWorkDir(body.workDir);
+        } catch (e) {
+          sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录无效或被禁止" });
+          return;
+        }
+        const project = db.createProject({ name: body.name, workDir: safeDir });
+        let conversation = null;
+        if (body.openConversation !== false) {
+          conversation = db.createConversation({
+            title: `${project.name} · 协作`,
+            projectId: project.id,
+            workDir: project.workDir,
+          });
+          events.publish({ type: "conversation.upsert", conversation });
+        }
+        sendJson(res, 201, { project, conversation });
+        return;
+      }
+
+      const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
+      if (projectMatch) {
+        const projectId = decodeURIComponent(projectMatch[1]);
+        if (method === "PATCH") {
+          if (!isDirectLoopback(req)) {
+            sendJson(res, 403, { error: "修改项目仅允许本机操作" });
+            return;
+          }
+          const body = await readJson<{ name?: string; workDir?: string }>(req);
+          let nextDir: string | undefined;
+          if (body.workDir !== undefined) {
+            try {
+              nextDir = ensureProjectWorkDir(body.workDir);
+            } catch (e) {
+              sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录无效或被禁止" });
+              return;
+            }
+          }
+          const updated = db.updateProject(projectId, { name: body.name, workDir: nextDir });
+          if (!updated) {
+            sendJson(res, 404, { error: "项目不存在" });
+            return;
+          }
+          if (nextDir) {
+            for (const c of db.listConversations()) {
+              if (c.projectId === projectId) {
+                events.publish({ type: "conversation.upsert", conversation: c });
+              }
+            }
+          }
+          sendJson(res, 200, { project: updated });
+          return;
+        }
+        if (method === "DELETE") {
+          db.deleteProject(projectId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
       // Conversations
       if (pathname === "/api/conversations" && method === "GET") {
         sendJson(res, 200, { conversations: db.listConversations() });
         return;
       }
       if (pathname === "/api/conversations" && method === "POST") {
-        const body = await readJson<{ title?: string; workDir?: string; isPinned?: boolean }>(req);
+        const body = await readJson<{ title?: string; workDir?: string; isPinned?: boolean; projectId?: string }>(req);
         const cfg = powerGate.getConfig();
         let chosenWorkDir = cfg.defaultWorkDir;
+        const linkedProject = body.projectId ? db.getProject(body.projectId) : null;
+        if (linkedProject) {
+          chosenWorkDir = linkedProject.workDir;
+        }
         if (body.workDir?.trim()) {
           if (!isDirectLoopback(req)) {
             sendJson(res, 403, { error: "指定自定义工作目录仅允许本机操作" });
             return;
           }
           try {
-            chosenWorkDir = validateWorkDir(body.workDir.trim(), cfg.workDirWhitelist, internalForbiddenRoots);
+            chosenWorkDir = ensureProjectWorkDir(body.workDir);
           } catch (e) {
             sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在白名单或被禁止" });
             return;
           }
         }
         const conv = db.createConversation({
-          title: body.title?.trim() || "新话题",
+          title: body.title?.trim() || (linkedProject ? `${linkedProject.name} · 新话题` : "新话题"),
+          projectId: linkedProject?.id ?? null,
           workDir: chosenWorkDir,
           isPinned: Boolean(body.isPinned),
         });
@@ -702,9 +844,8 @@ export function createHubServer(options: HubServerOptions = {}) {
               sendJson(res, 403, { error: "修改工作目录仅允许本机操作" });
               return;
             }
-            const cfg = powerGate.getConfig();
             try {
-              body.workDir = validateWorkDir(body.workDir.trim(), cfg.workDirWhitelist, internalForbiddenRoots);
+              body.workDir = ensureProjectWorkDir(body.workDir);
             } catch (e) {
               sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在白名单或被禁止" });
               return;

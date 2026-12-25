@@ -453,11 +453,61 @@ export function App() {
     <div className="flex h-full w-full overflow-hidden" style={{ background: "var(--hub-bg)", color: "var(--hub-text)" }}>
       <Sidebar
         conversations={hub.conversations}
+        projects={hub.projects}
         activeId={hub.activeId}
         agents={hub.agents}
         hasTailscale={Boolean(hub.networkInfo?.tailscaleUrls.length)}
+        directLoopback={hub.directLoopback}
         onSelect={(id) => void hub.selectConversation(id)}
         onCreate={() => void handleCreateTopic()}
+        onCreateInProject={(projectId) => {
+          void api
+            .createConversation({ projectId })
+            .then((res) => hub.selectConversation(res.conversation.id))
+            .catch((e) => hub.showToast(e instanceof Error ? e.message : "在项目中新建话题失败"));
+        }}
+        onAddProject={async (input) => {
+          try {
+            const res = await api.createProject({ ...input, openConversation: true });
+            await hub.refreshProjects();
+            if (res.conversation) {
+              await hub.selectConversation(res.conversation.id);
+            }
+            hub.showToast(`已添加项目「${res.project.name}」，工作区与审查已同步`);
+          } catch (e) {
+            hub.showToast(e instanceof Error ? e.message : "添加项目失败");
+            throw e;
+          }
+        }}
+        onChangeProjectFolder={(proj) => {
+          void api
+            .pickFolder(proj.workDir)
+            .then(async (r) => {
+              if (!r.path) return;
+              await api.updateProject(proj.id, { workDir: r.path });
+              await hub.refreshProjects();
+              hub.showToast(`项目「${proj.name}」已切换到：${r.path}`);
+            })
+            .catch((e) => hub.showToast(e instanceof Error ? e.message : "更换项目文件夹失败"));
+        }}
+        onDeleteProject={(projectId) => {
+          void api
+            .deleteProject(projectId)
+            .then(async () => {
+              await hub.refreshProjects();
+              hub.showToast("已移除项目（原聊天记录保留在阶段话题中）");
+            })
+            .catch((e) => hub.showToast(e instanceof Error ? e.message : "移除项目失败"));
+        }}
+        onPickFolder={async (initialPath) => {
+          try {
+            const r = await api.pickFolder(initialPath);
+            return r.path;
+          } catch (e) {
+            hub.showToast(e instanceof Error ? e.message : "打开文件夹选择器失败");
+            return null;
+          }
+        }}
         onPin={(id, pinned) => void api.patchConversation(id, { isPinned: pinned })}
         onBranch={(id) => void handleBranch(id)}
         onDelete={(id) => void api.deleteConversation(id)}
@@ -493,7 +543,26 @@ export function App() {
           onTogglePower={() => setPowerOpen((v) => !v)}
           onToggleRight={() => setRightOpen((v) => !v)}
           onRename={(title) => void api.patchConversation(hub.activeId, { title })}
-          onChangeWorkDir={(workDir) => void api.patchConversation(hub.activeId, { workDir })}
+          onChangeWorkDir={(workDir) =>
+            void api
+              .patchConversation(hub.activeId, { workDir })
+              .then(() => hub.showToast(`已切换工作目录：${workDir}`))
+              .catch((e) => hub.showToast(e instanceof Error ? e.message : "切换目录失败"))
+          }
+          onPickWorkDir={
+            hub.directLoopback
+              ? () => {
+                  void api
+                    .pickFolder(hub.activeConversation?.workDir)
+                    .then(async (r) => {
+                      if (!r.path) return;
+                      await api.patchConversation(hub.activeId, { workDir: r.path });
+                      hub.showToast(`已切换工作目录：${r.path}`);
+                    })
+                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "选择文件夹失败"));
+                }
+              : undefined
+          }
           onBranch={() => void handleBranch(hub.activeId)}
           onChangeCaptain={(id, m, ef) => void handleChangeCaptain(id, m, ef)}
           onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}

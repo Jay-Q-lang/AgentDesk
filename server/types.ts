@@ -110,11 +110,20 @@ export interface ModeratorConfig {
   attachmentPaths?: string[];
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  workDir: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Conversation {
   id: string;
   title: string;
   kind?: "hall" | "topic" | "dm";
   dmAgentId?: AgentId | null;
+  projectId?: string | null;
   isHall: boolean;
   isPinned: boolean;
   workDir: string;

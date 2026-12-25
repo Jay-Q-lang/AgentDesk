@@ -41,6 +41,7 @@ export function TopBar({
   onToggleRight,
   onRename,
   onChangeWorkDir,
+  onPickWorkDir,
   onBranch,
   onChangeCaptain,
   onLoadModels,
@@ -65,6 +66,7 @@ export function TopBar({
   onToggleRight: () => void;
   onRename: (title: string) => void;
   onChangeWorkDir: (workDir: string) => void;
+  onPickWorkDir?: () => void;
   onBranch: () => void;
   onChangeCaptain: (agentId: AgentId, model?: string, effort?: string) => void;
   onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
@@ -181,10 +183,19 @@ export function TopBar({
                 <button
                   type="button"
                   onClick={() => {
+                    if (onPickWorkDir) {
+                      onPickWorkDir();
+                    } else {
+                      setDirDraft(conversation.workDir);
+                      setEditingDir(true);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
                     setDirDraft(conversation.workDir);
                     setEditingDir(true);
                   }}
-                  title="点击切换工作目录"
+                  title="点击选择本地工作目录（右键手动输入路径）"
                   className="hidden max-w-[200px] items-center gap-1 truncate rounded-lg border px-2 py-0.5 font-mono text-[11px] transition-colors hover:bg-[var(--hub-surface-hover)] lg:inline-flex"
                   style={{
                     borderColor: "var(--hub-border)",
@@ -192,7 +203,7 @@ export function TopBar({
                     background: "var(--hub-surface-soft)",
                   }}
                 >
-                  <FolderOpen size={11} className="shrink-0" />
+                  <FolderOpen size={11} className="shrink-0" style={{ color: "var(--hub-accent)" }} />
                   <span className="truncate">{conversation.workDir}</span>
                 </button>
               )}

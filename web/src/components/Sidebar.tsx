@@ -1,5 +1,9 @@
 import { useMemo, useState } from "react";
 import {
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
   GitBranch,
   MoreHorizontal,
   Pin,
@@ -10,7 +14,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AgentConfig, AgentId, Conversation } from "../../../server/types";
+import type { AgentConfig, AgentId, Conversation, Project } from "../../../server/types";
 import { AgentBrandIcon } from "./PowerPopover";
 
 function relativeTime(iso: string): string {
@@ -26,11 +30,18 @@ function relativeTime(iso: string): string {
 
 export function Sidebar({
   conversations,
+  projects,
   activeId,
   agents,
   hasTailscale,
+  directLoopback,
   onSelect,
   onCreate,
+  onCreateInProject,
+  onAddProject,
+  onChangeProjectFolder,
+  onDeleteProject,
+  onPickFolder,
   onPin,
   onBranch,
   onDelete,
@@ -41,11 +52,18 @@ export function Sidebar({
   onCloseMobile,
 }: {
   conversations: Conversation[];
+  projects: Project[];
   activeId: string;
   agents: AgentConfig[];
   hasTailscale: boolean;
+  directLoopback: boolean;
   onSelect: (id: string) => void;
   onCreate: () => void;
+  onCreateInProject: (projectId: string) => void;
+  onAddProject: (input: { name?: string; workDir: string }) => Promise<void>;
+  onChangeProjectFolder: (project: Project) => void;
+  onDeleteProject: (projectId: string) => void;
+  onPickFolder: (initialPath?: string) => Promise<string | null>;
   onPin: (id: string, pinned: boolean) => void;
   onBranch: (id: string) => void;
   onDelete: (id: string) => void;
@@ -57,22 +75,69 @@ export function Sidebar({
 }) {
   const [query, setQuery] = useState("");
   const [menuId, setMenuId] = useState<string | null>(null);
+  const [projMenuId, setProjMenuId] = useState<string | null>(null);
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [addingProject, setAddingProject] = useState(false);
+  const [projDirDraft, setProjDirDraft] = useState("");
+  const [projNameDraft, setProjNameDraft] = useState("");
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [savingProject, setSavingProject] = useState(false);
 
   const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
 
-  const { pinnedList, dmList, topicList } = useMemo(() => {
+  const projectIdSet = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
+
+  const { pinnedList, dmList, topicList, convsByProject } = useMemo(() => {
     const q = query.trim().toLowerCase();
     const filtered = q
       ? conversations.filter(
           (c) => c.title.toLowerCase().includes(q) || (c.lastMessagePreview ?? "").toLowerCase().includes(q)
         )
       : conversations;
+    const byProj = new Map<string, Conversation[]>();
+    for (const c of filtered) {
+      if (c.projectId && projectIdSet.has(c.projectId) && !c.isHall && c.kind !== "dm") {
+        const arr = byProj.get(c.projectId) ?? [];
+        arr.push(c);
+        byProj.set(c.projectId, arr);
+      }
+    }
     return {
-      pinnedList: filtered.filter((c) => c.isHall || (c.isPinned && c.kind !== "dm")),
+      pinnedList: filtered.filter((c) => c.isHall || (c.isPinned && c.kind !== "dm" && !(c.projectId && projectIdSet.has(c.projectId)))),
       dmList: filtered.filter((c) => c.kind === "dm"),
-      topicList: filtered.filter((c) => !c.isHall && !c.isPinned && c.kind !== "dm"),
+      topicList: filtered.filter((c) => !c.isHall && !c.isPinned && c.kind !== "dm" && !(c.projectId && projectIdSet.has(c.projectId))),
+      convsByProject: byProj,
     };
-  }, [conversations, query]);
+  }, [conversations, query, projectIdSet]);
+
+  const handleBrowseFolder = async () => {
+    setPickingFolder(true);
+    try {
+      const picked = await onPickFolder(projDirDraft.trim() || undefined);
+      if (picked) {
+        setProjDirDraft(picked);
+        if (!projNameDraft.trim()) {
+          const parts = picked.replace(/[\\/]+$/, "").split(/[\\/]/);
+          setProjNameDraft(parts[parts.length - 1] || "");
+        }
+      }
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleSubmitProject = async () => {
+    if (!projDirDraft.trim() || savingProject) return;
+    setSavingProject(true);
+    try {
+      await onAddProject({ name: projNameDraft.trim() || undefined, workDir: projDirDraft.trim() });
+      setAddingProject(false);
+      setProjDirDraft("");
+      setProjNameDraft("");
+    } finally {
+      setSavingProject(false);
+    }
+  };
 
   const renderItem = (conv: Conversation) => {
     const active = conv.id === activeId;
@@ -282,6 +347,212 @@ export function Sidebar({
             <div className="space-y-0.5">{pinnedList.map(renderItem)}</div>
           </div>
         )}
+
+        {/* Doubao-style Local Folder Projects */}
+        <div className="mb-3">
+          <div className="flex items-center justify-between px-2 pb-1">
+            <span className="text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
+              项目
+            </span>
+            <button
+              type="button"
+              onClick={() => setAddingProject((v) => !v)}
+              title="添加本地文件夹项目"
+              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+              style={{ color: "var(--hub-accent)" }}
+            >
+              <Plus size={12} />
+              <span>添加</span>
+            </button>
+          </div>
+
+          {addingProject && (
+            <div
+              className="mx-1 mb-2 space-y-1.5 rounded-xl border p-2 text-xs"
+              style={{ borderColor: "var(--hub-accent)", background: "var(--hub-surface)" }}
+            >
+              {directLoopback && (
+                <button
+                  type="button"
+                  disabled={pickingFolder}
+                  onClick={() => void handleBrowseFolder()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-50"
+                  style={{ borderColor: "var(--hub-border)", color: "var(--hub-accent)" }}
+                >
+                  <FolderOpen size={13} />
+                  {pickingFolder ? "正在打开文件夹窗口…" : "选择本地文件夹"}
+                </button>
+              )}
+              <input
+                value={projDirDraft}
+                onChange={(e) => setProjDirDraft(e.target.value)}
+                placeholder="本地路径，如 D:\work\my-app"
+                className="w-full rounded-lg border px-2 py-1 font-mono text-[11px] outline-none"
+                style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+              />
+              <input
+                value={projNameDraft}
+                onChange={(e) => setProjNameDraft(e.target.value)}
+                placeholder="项目名称（默认取文件夹名）"
+                className="w-full rounded-lg border px-2 py-1 text-[11px] outline-none"
+                style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+              />
+              <div className="flex justify-end gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingProject(false);
+                    setProjDirDraft("");
+                    setProjNameDraft("");
+                  }}
+                  className="rounded-lg px-2 py-1 text-[11px]"
+                  style={{ color: "var(--hub-text-muted)" }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={!projDirDraft.trim() || savingProject}
+                  onClick={() => void handleSubmitProject()}
+                  className="rounded-lg px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-40"
+                  style={{ background: "var(--hub-accent)" }}
+                >
+                  {savingProject ? "创建中…" : "确定"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {projects.length === 0 ? (
+            <button
+              type="button"
+              onClick={() => setAddingProject(true)}
+              className="mx-1 flex w-[calc(100%-8px)] items-center gap-1.5 rounded-xl border border-dashed px-2.5 py-2 text-[11px] transition-colors hover:bg-[var(--hub-surface-hover)]"
+              style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }}
+            >
+              <Folder size={13} />
+              <span>添加本地文件夹，聊天与审查自动同步</span>
+            </button>
+          ) : (
+            <div className="space-y-0.5">
+              {projects.map((proj) => {
+                const pConvs = convsByProject.get(proj.id) ?? [];
+                const collapsed = Boolean(collapsedProjects[proj.id]);
+                const hasActive = pConvs.some((c) => c.id === activeId);
+                const pMenuOpen = projMenuId === proj.id;
+                return (
+                  <div
+                    key={proj.id}
+                    className="group/proj relative"
+                    onMouseLeave={() => {
+                      if (pMenuOpen) setProjMenuId(null);
+                    }}
+                  >
+                    <div
+                      className="flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors hover:bg-[var(--hub-surface-hover)]"
+                      style={hasActive ? { background: "var(--hub-surface-soft)" } : undefined}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (pConvs.length === 0) {
+                            onCreateInProject(proj.id);
+                            onCloseMobile();
+                          } else {
+                            setCollapsedProjects((prev) => ({ ...prev, [proj.id]: !prev[proj.id] }));
+                          }
+                        }}
+                        title={proj.workDir}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <span style={{ color: "var(--hub-text-muted)" }}>
+                          {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                        </span>
+                        {collapsed ? (
+                          <Folder size={14} className="shrink-0" style={{ color: "var(--hub-accent)" }} />
+                        ) : (
+                          <FolderOpen size={14} className="shrink-0" style={{ color: "var(--hub-accent)" }} />
+                        )}
+                        <span
+                          className="truncate text-[12.5px] font-medium"
+                          style={{ color: hasActive ? "var(--hub-text)" : "var(--hub-text-secondary)" }}
+                        >
+                          {proj.name}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
+                          onCreateInProject(proj.id);
+                          onCloseMobile();
+                        }}
+                        title={`在「${proj.name}」新建聊天`}
+                        className="rounded-md p-1 opacity-0 transition-opacity group-hover/proj:opacity-100 hover:bg-[var(--hub-surface)]"
+                        style={{ color: "var(--hub-text-muted)" }}
+                      >
+                        <Plus size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setProjMenuId(pMenuOpen ? null : proj.id);
+                        }}
+                        title="项目操作"
+                        className="rounded-md p-1 opacity-0 transition-opacity group-hover/proj:opacity-100 hover:bg-[var(--hub-surface)]"
+                        style={{ color: "var(--hub-text-muted)", opacity: pMenuOpen ? 1 : undefined }}
+                      >
+                        <MoreHorizontal size={12} />
+                      </button>
+                    </div>
+
+                    {pMenuOpen && (
+                      <div
+                        className="absolute right-1 top-8 z-30 w-40 rounded-xl p-1 text-xs"
+                        style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+                      >
+                        {directLoopback && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProjMenuId(null);
+                              onChangeProjectFolder(proj);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-[var(--hub-surface-hover)]"
+                          >
+                            <FolderOpen size={13} />
+                            更换本地文件夹
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProjMenuId(null);
+                            onDeleteProject(proj.id);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-[var(--hub-danger-soft)]"
+                          style={{ color: "var(--hub-danger)" }}
+                        >
+                          <Trash2 size={13} />
+                          移除项目
+                        </button>
+                      </div>
+                    )}
+
+                    {!collapsed && pConvs.length > 0 && (
+                      <div className="ml-3 mt-0.5 space-y-0.5 border-l pl-1.5" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                        {pConvs.map(renderItem)}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         {/* QQ-style quick 1v1 DM strip */}
         <div className="mb-3">

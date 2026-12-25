@@ -138,7 +138,7 @@ export function RightWorkspace({
     if (subTab !== "files" || !conversationId) return;
     loadRecentFiles();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subTab, conversationId]);
+  }, [subTab, conversationId, conversation?.workDir]);
 
   if (!open) return null;
 
@@ -795,6 +795,7 @@ export function RightWorkspace({
           {subTab === "review" && (
             <WorktreeReviewPanel
               conversationId={conversationId}
+              workDir={conversation?.workDir}
               agents={agents}
               onToast={onToast}
               onActiveCountChange={setActiveWorktreeCount}

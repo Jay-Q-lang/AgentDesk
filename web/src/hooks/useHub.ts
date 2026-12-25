@@ -13,6 +13,7 @@ import type {
   ModelListResult,
   ModeratorStatus,
   OrchestrationRun,
+  Project,
   TaskRun,
 } from "../../../server/types";
 import {
@@ -46,6 +47,7 @@ export function useHub() {
   const [skills, setSkills] = useState<LocalSkill[]>([]);
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
   const [activeId, setActiveId] = useState<string>("hall");
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
@@ -88,10 +90,20 @@ export function useHub() {
     }
   }, [showToast]);
 
+  const refreshProjects = useCallback(async () => {
+    try {
+      const res = await api.listProjects();
+      setProjects(res.projects);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const bootstrap = useCallback(async () => {
-    const [aRes, cRes, sRes, nRes, skRes, bRes, lRes, brRes] = await Promise.all([
+    const [aRes, cRes, pRes, sRes, nRes, skRes, bRes, lRes, brRes] = await Promise.all([
       api.listAgents(),
       api.listConversations(),
+      api.listProjects(),
       api.getSettings(),
       api.networkInfo(),
       api.listSkills(),
@@ -102,6 +114,7 @@ export function useHub() {
     setAgents(aRes.agents);
     const sorted = sortConversations(cRes.conversations);
     setConversations(sorted);
+    setProjects(pRes.projects);
     setSettings(sRes);
     document.documentElement.dataset.theme = sRes.theme;
     setNetworkInfo(nRes);
@@ -390,6 +403,9 @@ export function useHub() {
     loadModelsForAgent,
     skills,
     conversations,
+    projects,
+    setProjects,
+    refreshProjects,
     activeId,
     activeConversation,
     selectConversation,
