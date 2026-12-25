@@ -536,7 +536,7 @@ export class LeadOrchestrator {
       return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}`;
     });
 
-    const MAX_AUTO_REWORK_ROUNDS = 3;
+    const MAX_AUTO_REWORK_ROUNDS = 8;
     const verdictPrompt = this.chatEngine.buildContextPrompt(conv, run.facilitatorId, "chat_only", {
       extraInstruction: [
         `你是主理人，本轮（第 ${run.round} 轮）并发子任务已全部交卷，请你做严格验收并明确区分「哪些已通过锁定不动」与「哪些必须定向返工」：`,

@@ -320,7 +320,9 @@ export class ChatEngine {
         options.attachmentPaths && options.attachmentPaths.length > 0
           ? path.join(this.uploadsRoot, conv.id)
           : undefined;
-      const useRoomSession = !options.workDirOverride && !options.modelOverride && !options.effortOverride;
+      // Always bind 1 persistent session per (conversation, agent) unless running in an isolated worktree sandbox,
+      // so Captain / Moderator / normal chat in the same topic all share one conversation instead of spawning "新对话" spam.
+      const useRoomSession = !options.workDirOverride;
       const storedSession = useRoomSession ? this.db.getAgentSession(conv.id, options.agentId) : null;
       const sessionKey = useRoomSession ? `${conv.id}:${options.agentId}` : undefined;
       let capturedSessionId: string | null = null;
