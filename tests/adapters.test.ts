@@ -6,6 +6,7 @@ import { buildChildEnv, parseCmdShim } from "../server/adapters/windowsLaunch.ts
 import { buildDoubaoArgs, parseDoubaoLine, parseDoubaoModels, DoubaoAdapter } from "../server/adapters/doubao.ts";
 import { buildWorkbuddyArgs, parseWorkbuddyLine, parseWorkbuddyModels } from "../server/adapters/workbuddy.ts";
 import { getAdapter } from "../server/adapters/index.ts";
+import { buildTraeArgs, parseTraeLine } from "../server/adapters/trae.ts";
 import type { AdapterEvent } from "../server/adapters/types.ts";
 
 test("parseCmdShim resolves codebuddy.cmd to node.exe + bin/codebuddy without cmd shell", () => {
@@ -270,10 +271,37 @@ test("parseWorkbuddyModels extracts models and flags free models", () => {
   assert.equal(parsed.models.find((m) => m.id === "hy4flash-free")?.free, true);
 });
 
-test("getAdapter returns null for locked foreign agents", () => {
+test("getAdapter returns null for locked foreign agents and returns TraeAdapter for trae", () => {
   assert.equal(getAdapter("claude"), null);
   assert.equal(getAdapter("chatgpt"), null);
   assert.equal(getAdapter("gemini"), null);
   assert.ok(getAdapter("doubao"));
   assert.ok(getAdapter("workbuddy"));
+  assert.ok(getAdapter("trae"));
+});
+
+test("buildTraeArgs isolates chat_only with read-only sandbox and parseTraeLine extracts session, deltas, and usage", () => {
+  const chatArgs = buildTraeArgs({ cwd: "D:\\work\\openclaw-hub\\workspace", capability: "chat_only", model: "glm-4.7" });
+  assert.ok(chatArgs.includes("exec"));
+  assert.ok(chatArgs.includes("--json"));
+  assert.equal(chatArgs[chatArgs.indexOf("-s") + 1], "read-only");
+  assert.equal(chatArgs[chatArgs.indexOf("-m") + 1], "glm-4.7");
+  assert.equal(chatArgs.includes("--permission-mode"), false);
+
+  const workArgs = buildTraeArgs({ cwd: "D:\\work\\openclaw-hub\\workspace", capability: "work_chat" });
+  assert.equal(workArgs[workArgs.indexOf("-s") + 1], "workspace-write");
+  assert.equal(workArgs[workArgs.indexOf("--permission-mode") + 1], "bypass_permissions");
+
+  assert.deepEqual(parseTraeLine(JSON.stringify({ type: "thread.started", thread_id: "sess-1" })), [
+    { type: "session", sessionId: "sess-1" },
+  ]);
+  assert.deepEqual(
+    parseTraeLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "TRAE 完成" } })),
+    [{ type: "done", finalText: "TRAE 完成" }]
+  );
+  const doneUsage = parseTraeLine(
+    JSON.stringify({ type: "turn.completed", usage: { input_tokens: 50, output_tokens: 20 } })
+  );
+  assert.equal(doneUsage.some((e) => e.type === "usage" && e.usage.inputTokens === 50), true);
+  assert.equal(doneUsage.some((e) => e.type === "done"), true);
 });

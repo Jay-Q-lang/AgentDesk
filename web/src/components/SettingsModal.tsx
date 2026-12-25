@@ -1077,7 +1077,7 @@ export function SettingsModal({
                     )}
                   </div>
                   <p className="text-[11px] leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
-                    已开放受控 MCP 端点（只支持读群聊、查/管任务、替你发言、催主理人、看产物与一键领 WorkBuddy 积分，<strong>严格禁止开国外 AI 电源和删文件</strong>）。
+                    已开放受控 MCP 端点（含 7 席位状态、读群聊、查/管任务、替你发言、催主理人、看产物与 WorkBuddy/豆包/TRAE 三合一领积分，<strong>严格禁止开国外 AI 电源和删文件</strong>）。
                   </p>
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>

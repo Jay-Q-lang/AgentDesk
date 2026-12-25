@@ -15,6 +15,7 @@ import { ModelPickerPopover } from "./ModelPickerPopover";
 const AGENT_ICON_SRC: Record<AgentId, { src: string; alt: string }> = {
   doubao: { src: "/brands/doubao.png", alt: "豆包" },
   workbuddy: { src: "/brands/workbuddy.png", alt: "WorkBuddy" },
+  trae: { src: "/brands/trae.svg", alt: "TRAE" },
   claude: { src: "/brands/claude.svg", alt: "Claude" },
   chatgpt: { src: "/brands/chatgpt.svg", alt: "ChatGPT" },
   gemini: { src: "/brands/gemini.svg", alt: "Gemini" },
@@ -190,7 +191,7 @@ export function PowerPopover({
                             : { background: "var(--hub-surface-hover)", color: "var(--hub-text-muted)" }
                         }
                       >
-                        {isOn ? "已接入" : "已断电"}
+                        {isOn ? "已接入" : agent.id === "trae" ? "备用 · 需会员" : "已断电"}
                       </span>
                     </div>
                   </div>

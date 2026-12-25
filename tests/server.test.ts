@@ -298,7 +298,7 @@ test("Static assets and large JSON responses support gzip/br compression, Conten
     assert.equal(jsonRes.status, 200);
     assert.equal(jsonRes.headers["content-encoding"], "gzip");
     const parsed = JSON.parse(zlib.gunzipSync(jsonRes.body).toString("utf8")) as { agents: unknown[] };
-    assert.ok(Array.isArray(parsed.agents) && parsed.agents.length === 6);
+    assert.ok(Array.isArray(parsed.agents) && parsed.agents.length === 7);
   } finally {
     await hub.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -19,6 +19,7 @@ const MENTION_ALIASES: Record<string, AgentId | "ALL"> = {
   doubao: "doubao",
   workbuddy: "workbuddy",
   codebuddy: "workbuddy",
+  trae: "trae",
   claude: "claude",
   chatgpt: "chatgpt",
   gpt: "chatgpt",

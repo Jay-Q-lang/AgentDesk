@@ -4,8 +4,8 @@ import path from "node:path";
 import type { AgentConfig, AgentId, HubConfig } from "./types.ts";
 
 export const FOREIGN_LOCKED_AGENTS: readonly AgentId[] = ["claude", "chatgpt", "gemini", "grok"];
-export const DOMESTIC_AGENTS: readonly AgentId[] = ["doubao", "workbuddy"];
-export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "chatgpt", "claude", "gemini", "grok"];
+export const DOMESTIC_AGENTS: readonly AgentId[] = ["doubao", "workbuddy", "trae"];
+export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "trae", "chatgpt", "claude", "gemini", "grok"];
 
 export const DEFAULT_WORK_DIR = "D:\\work\\openclaw-hub\\workspace";
 export const DEFAULT_SAFE_SKILL_DIRS = [
@@ -52,6 +52,16 @@ export function defaultAgents(): Record<AgentId, AgentConfig> {
       power: "off",
       defaultRole: "critic",
       favoriteModels: ["hy4flash-free"],
+    },
+    trae: {
+      id: "trae",
+      name: "TRAE",
+      group: "worker",
+      capability: "work_chat",
+      locked: false,
+      power: "off",
+      defaultRole: "executor",
+      favoriteModels: [],
     },
     claude: {
       id: "claude",

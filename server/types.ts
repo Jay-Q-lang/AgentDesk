@@ -1,6 +1,6 @@
-export type AgentId = "doubao" | "workbuddy" | "claude" | "chatgpt" | "gemini" | "grok";
+export type AgentId = "doubao" | "workbuddy" | "trae" | "claude" | "chatgpt" | "gemini" | "grok";
 
-export type DomesticAgentId = "doubao" | "workbuddy";
+export type DomesticAgentId = "doubao" | "workbuddy" | "trae";
 
 export type AgentGroup = "worker" | "brain";
 
