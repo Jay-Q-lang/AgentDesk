@@ -1082,10 +1082,10 @@ export function SettingsModal({
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
                       <span className="truncate font-mono text-[11px]">
-                        <strong>[Muse 公网]</strong> https://msi.tail607ee4.ts.net/mcp
+                        <strong>[MCP 端点]</strong> http://127.0.0.1:3220/mcp（公网可配 Tailscale Funnel）
                       </span>
-                      <button type="button" onClick={() => void copyAddr("https://msi.tail607ee4.ts.net/mcp")} style={{ color: "var(--hub-accent)" }}>
-                        {copiedUrl === "https://msi.tail607ee4.ts.net/mcp" ? <Check size={13} /> : <Copy size={13} />}
+                      <button type="button" onClick={() => void copyAddr("http://127.0.0.1:3220/mcp")} style={{ color: "var(--hub-accent)" }}>
+                        {copiedUrl === "http://127.0.0.1:3220/mcp" ? <Check size={13} /> : <Copy size={13} />}
                       </button>
                     </div>
                     <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
