@@ -238,9 +238,14 @@ export function Sidebar({
               e.stopPropagation();
               setMenuId(menuOpen ? null : conv.id);
             }}
-            className="absolute right-1.5 top-2 rounded-lg p-1 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--hub-surface-hover)]"
-            style={{ color: "var(--hub-text-muted)", opacity: menuOpen ? 1 : undefined }}
+            className="absolute right-1.5 top-2 rounded-lg p-1 transition-opacity group-hover:opacity-100 hover:bg-[var(--hub-surface-hover)]"
+            style={{
+              background: active || menuOpen ? "var(--hub-surface)" : undefined,
+              color: "var(--hub-text-muted)",
+              opacity: active || menuOpen ? 1 : 0,
+            }}
             aria-label="话题操作"
+            title="置顶 / 开新枝 / 删除话题"
           >
             <MoreHorizontal size={14} />
           </button>

@@ -19,6 +19,8 @@ import {
   Terminal,
   Trash2,
   Users,
+  Volume2,
+  VolumeX,
   Wrench,
   X,
 } from "lucide-react";
@@ -73,6 +75,7 @@ export function RightWorkspace({
   onDeleteLedgerTask,
   onExtractLedgerTasks,
   onSaveBoard,
+  onToggleMute,
   onOpenDm,
   onSelectSkill,
   onToast,
@@ -105,6 +108,7 @@ export function RightWorkspace({
   onDeleteLedgerTask: (id: string) => Promise<void>;
   onExtractLedgerTasks: () => Promise<void>;
   onSaveBoard: (board: string) => Promise<void>;
+  onToggleMute: (agentId: AgentId, muted: boolean) => void;
   onOpenDm: (agentId: AgentId) => void;
   onSelectSkill: (skill: LocalSkill) => void;
   onToast: (msg: string) => void;
@@ -600,15 +604,18 @@ export function RightWorkspace({
             <div className="space-y-1">
               {agents.map((a) => {
                 const isOn = !a.locked && a.power === "on";
+                const isMuted = Boolean(conversation?.mutedAgents?.includes(a.id));
                 const isThinking = messages.some(
                   (m) => m.agentId === a.id && (m.status === "running" || m.status === "queued")
                 );
                 const isWeb = a.group === "brain";
                 const tabOpen = bridgeInfo?.openProviders.includes(a.id) ?? false;
-                const dotColor = isThinking ? "#2F6BFF" : isOn ? "#10B981" : isWeb && tabOpen ? "#F59E0B" : "#9CA3AF";
+                const dotColor = isThinking ? "#2F6BFF" : isMuted ? "#F59E0B" : isOn ? "#10B981" : isWeb && tabOpen ? "#F59E0B" : "#9CA3AF";
                 const statusLabel = isThinking
                   ? "思考中…"
-                  : isOn
+                  : isMuted
+                    ? "已禁言 · 旁听上下文"
+                    : isOn
                     ? isWeb
                       ? "网页热在线"
                       : "热在线"
@@ -650,9 +657,24 @@ export function RightWorkspace({
                         </div>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onOpenDm(a.id)}
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onToggleMute(a.id, !isMuted)}
+                        title={isMuted ? `解除 ${a.name} 禁言（恢复自动发言）` : `禁言 ${a.name}（不主动发言，但仍保留完整聊天记忆，@点名可随时唤醒）`}
+                        className="inline-flex items-center gap-1 rounded-lg border px-1.5 py-1 text-[10.5px] transition-colors hover:bg-[var(--hub-surface-hover)]"
+                        style={
+                          isMuted
+                            ? { borderColor: "#F59E0B", background: "rgba(245, 158, 11, 0.12)", color: "#B45309" }
+                            : { borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }
+                        }
+                      >
+                        {isMuted ? <VolumeX size={10} /> : <Volume2 size={10} />}
+                        <span>{isMuted ? "已禁言" : "禁言"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenDm(a.id)}
                       title={`与 ${a.name} 1v1 私聊`}
                       className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10px] transition-colors hover:border-[var(--hub-accent)] hover:text-[var(--hub-accent)]"
                       style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
@@ -660,6 +682,7 @@ export function RightWorkspace({
                       <MessageCircle size={10} />
                       私聊
                     </button>
+                    </div>
                   </div>
                 );
               })}

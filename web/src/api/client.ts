@@ -424,6 +424,7 @@ export const api = {
       isPinned?: boolean;
       workDir?: string;
       activeAgents?: AgentId[];
+      mutedAgents?: AgentId[];
       board?: string | null;
       heartbeatEnabled?: boolean;
     }

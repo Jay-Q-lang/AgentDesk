@@ -154,6 +154,7 @@ export interface Conversation {
   isPinned: boolean;
   workDir: string;
   activeAgents: AgentId[];
+  mutedAgents?: AgentId[];
   parentConversationId?: string | null;
   branchSummary?: string | null;
   board?: string | null;

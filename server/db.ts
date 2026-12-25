@@ -326,6 +326,9 @@ export class HubDb {
     if (!convCols.includes("project_id")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN project_id TEXT;");
     }
+    if (!convCols.includes("muted_agents_json")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN muted_agents_json TEXT NOT NULL DEFAULT '[]';");
+    }
     if (!convCols.includes("board")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN board TEXT;");
     }
@@ -382,6 +385,7 @@ export class HubDb {
       isPinned: Boolean(row.is_pinned),
       workDir: String(row.work_dir),
       activeAgents: parseJson<AgentId[]>(row.active_agents_json, ["doubao", "workbuddy"]),
+      mutedAgents: parseJson<AgentId[]>(row.muted_agents_json, []),
       parentConversationId: row.parent_conversation_id ? String(row.parent_conversation_id) : null,
       branchSummary: row.branch_summary ? String(row.branch_summary) : null,
       board: row.board ? String(row.board) : null,
@@ -482,6 +486,7 @@ export class HubDb {
       projectId: string | null;
       workDir: string;
       activeAgents: AgentId[];
+      mutedAgents: AgentId[];
       board: string | null;
       heartbeatEnabled: boolean;
       lastHeartbeatAt: string | null;
@@ -496,6 +501,7 @@ export class HubDb {
     const nextProjectId = patch.projectId !== undefined ? patch.projectId : existing.projectId ?? null;
     const nextWorkDir = patch.workDir !== undefined ? patch.workDir : existing.workDir;
     const nextAgents = patch.activeAgents !== undefined ? JSON.stringify(patch.activeAgents) : JSON.stringify(existing.activeAgents);
+    const nextMuted = patch.mutedAgents !== undefined ? JSON.stringify(patch.mutedAgents) : JSON.stringify(existing.mutedAgents ?? []);
     const nextBoard = patch.board !== undefined ? patch.board : existing.board ?? null;
     const nextHb = patch.heartbeatEnabled !== undefined ? (patch.heartbeatEnabled ? 1 : 0) : existing.heartbeatEnabled ? 1 : 0;
     const nextLastHb = patch.lastHeartbeatAt !== undefined ? patch.lastHeartbeatAt : existing.lastHeartbeatAt ?? null;
@@ -507,10 +513,10 @@ export class HubDb {
     this.db
       .prepare(
         `UPDATE conversations
-         SET title = ?, is_pinned = ?, project_id = ?, work_dir = ?, active_agents_json = ?, board = ?, heartbeat_enabled = ?, last_heartbeat_at = ?, moderator_config_json = ?, updated_at = ?
+         SET title = ?, is_pinned = ?, project_id = ?, work_dir = ?, active_agents_json = ?, muted_agents_json = ?, board = ?, heartbeat_enabled = ?, last_heartbeat_at = ?, moderator_config_json = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(nextTitle, nextPinned, nextProjectId, nextWorkDir, nextAgents, nextBoard, nextHb, nextLastHb, nextMod, nextUpdated, id);
+      .run(nextTitle, nextPinned, nextProjectId, nextWorkDir, nextAgents, nextMuted, nextBoard, nextHb, nextLastHb, nextMod, nextUpdated, id);
     return this.getConversation(id);
   }
 

@@ -574,8 +574,13 @@ export class ChatEngine {
       }
       targets = [conv.dmAgentId];
     } else {
-      // Every AI switched ON in the top-right Power panel participates in group chat by default
-      targets = online;
+      // Every AI switched ON in the top-right Power panel participates in group chat by default,
+      // except members explicitly muted in this conversation (they silently listen and see full history once unmuted or @mentioned).
+      const mutedSet = new Set(conv.mutedAgents ?? []);
+      targets = online.filter((id) => !mutedSet.has(id));
+      if (targets.length === 0 && online.length > 0) {
+        throw new Error("当前在线成员均已在本话题禁言，可先在右侧「群成员」解除禁言，或直接 @点名 让指定成员发言");
+      }
     }
 
     if (targets.length === 0) {

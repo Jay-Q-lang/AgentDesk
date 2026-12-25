@@ -993,6 +993,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             isPinned?: boolean;
             workDir?: string;
             activeAgents?: AgentId[];
+            mutedAgents?: AgentId[];
             board?: string | null;
             heartbeatEnabled?: boolean;
           }>(req);

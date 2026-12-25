@@ -800,6 +800,23 @@ export function App() {
               await api.patchConversation(hub.activeId, { board });
               hub.showToast("已更新群公告白板，所有 AI 下一轮自动同步");
             }}
+            onToggleMute={(agentId, muted) => {
+              const cur = hub.activeConversation?.mutedAgents ?? [];
+              const next = muted
+                ? Array.from(new Set([...cur, agentId]))
+                : cur.filter((id) => id !== agentId);
+              const name = hub.agents.find((a) => a.id === agentId)?.name ?? agentId;
+              void api
+                .patchConversation(hub.activeId, { mutedAgents: next })
+                .then(() =>
+                  hub.showToast(
+                    muted
+                      ? `已禁言 ${name}（旁听不发言，随时可解除或 @点名）`
+                      : `已解除 ${name} 禁言`
+                  )
+                )
+                .catch((e) => hub.showToast(e instanceof Error ? e.message : "操作失败"));
+            }}
             onOpenDm={(agentId) => {
               void api
                 .ensureDm(agentId)
