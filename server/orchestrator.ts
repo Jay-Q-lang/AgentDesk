@@ -228,9 +228,12 @@ export class LeadOrchestrator {
 
     this.powerGate.assertCallable(input.facilitatorId);
     const online = this.powerGate.onlineAgentIds();
-    const participants = (input.participants?.length ? input.participants : online).filter((id) => online.includes(id));
+    const mutedSet = new Set(conv.mutedAgents ?? []);
+    const participants = (input.participants?.length ? input.participants : online).filter(
+      (id) => online.includes(id) && !mutedSet.has(id)
+    );
     if (participants.length === 0) {
-      throw new Error("当前没有已启动的在线 AI，请先在电源总闸启动成员");
+      throw new Error("当前没有未禁言的在线 AI，请先解除禁言或在电源总闸启动成员");
     }
 
     // Record user's macro request in chat stream

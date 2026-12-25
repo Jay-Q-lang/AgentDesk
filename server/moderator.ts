@@ -176,9 +176,10 @@ export class ModeratorEngine {
 
     const online = this.powerGate.onlineAgentIds();
     this.powerGate.assertCallable(config.facilitator);
-    const participants = config.participants.filter((id) => online.includes(id));
+    const initMuted = new Set(conv.mutedAgents ?? []);
+    const participants = config.participants.filter((id) => online.includes(id) && !initMuted.has(id));
     if (participants.length === 0) {
-      throw new Error("请至少选择一位当前在线的 AI 参与讨论");
+      throw new Error("请至少选择一位当前在线且未禁言的 AI 参与讨论");
     }
 
     const normalized: ModeratorConfig = {
@@ -251,16 +252,20 @@ export class ModeratorEngine {
       if (session.stopped || session.concludeRequested || session.forceRedirected || session.generation !== roundGen || session.pendingInterjectText) {
         return;
       }
+      const speakerConv = this.db.getConversation(conversationId)!;
+      const liveMuted = new Set(speakerConv.mutedAgents ?? []);
+      const activeSpeakers = speakers.filter((id) => !liveMuted.has(id));
+      if (activeSpeakers.length === 0) return;
+
       session.phase = "speaking";
-      session.currentSpeaker = speakers[0] ?? null;
+      session.currentSpeaker = activeSpeakers[0] ?? null;
       this.emitStatus(session);
 
-      const speakerConv = this.db.getConversation(conversationId)!;
       const focusLine = focus ? `本轮聚焦：${focus}。` : "";
       const speakerGen = session.generation;
 
       await Promise.allSettled(
-        speakers.map(async (speakerId) => {
+        activeSpeakers.map(async (speakerId) => {
           if (session.stopped || session.generation !== speakerGen || session.forceRedirected) return;
           const myStance = normalized.stances?.[speakerId];
           const stanceLine = myStance ? `【你的固定立场/角色】${myStance}（请牢记并坚决站在你的立场发言，不要替对方说话）。` : "";
