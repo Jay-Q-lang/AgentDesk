@@ -17,11 +17,13 @@ import {
 import { AuthManager, checkCsrf, clientRateKey, isDirectLoopback, isHttpsRequest } from "./auth.ts";
 import { BROWSER_BRIDGE_AGENTS, BrowserBridgeHub } from "./browserBridge.ts";
 import { ChatEngine } from "./chatEngine.ts";
+import { claimWorkbuddyCheckin, detectTraeBinary, getWorkbuddyCheckinStatus, openDirInTrae } from "./checkin.ts";
 import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
 import { HubDb } from "./db.ts";
 import { getAutostartStatus, sendDesktopNotification, setAutostartEnabled } from "./desktopNotify.ts";
 import { EventBus } from "./events.ts";
 import { HeartbeatService } from "./heartbeat.ts";
+import { HubMcpServer } from "./mcp.ts";
 import { ModeratorEngine } from "./moderator.ts";
 import { discoverNetworkUrls } from "./network.ts";
 import { LeadOrchestrator } from "./orchestrator.ts";
@@ -254,6 +256,15 @@ export function createHubServer(options: HubServerOptions = {}) {
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
   const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator });
   const heartbeat = new HeartbeatService({ db, powerGate, events, chatEngine });
+  const mcpServer = new HubMcpServer({
+    db,
+    powerGate,
+    events,
+    chatEngine,
+    orchestrator,
+    heartbeat,
+    browserBridge,
+  });
   heartbeat.start();
 
   const prewarmEnabled = !options.adapterResolver && process.env.HUB_DISABLE_PREWARM !== "1";
@@ -305,6 +316,12 @@ export function createHubServer(options: HubServerOptions = {}) {
     try {
       const url = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
       const pathname = url.pathname;
+
+      // Streamable HTTP Remote MCP Server (strictly Bearer-token authenticated, e.g. for Meta Muse)
+      if (pathname === "/mcp") {
+        await mcpServer.handleRequest(req, res);
+        return;
+      }
 
       if (!pathname.startsWith("/api/")) {
         if (method !== "GET" && method !== "HEAD") {
@@ -433,6 +450,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           powerOffAllOnBoot: cfg.powerOffAllOnBoot,
           browserBridgeEnabled: cfg.browserBridgeEnabled,
           bridgeToken: direct ? cfg.bridgeToken : undefined,
+          mcpToken: direct ? cfg.mcpToken : undefined,
           desktopNotifications: cfg.desktopNotifications,
           polishEngine: cfg.polishEngine,
           polishMode: cfg.polishMode,
@@ -1261,6 +1279,40 @@ export function createHubServer(options: HubServerOptions = {}) {
         const body = await readJson<{ conversationId?: string }>(req).catch(() => ({} as { conversationId?: string }));
         const resClarify = await heartbeat.clarifyTodayFocus(body.conversationId || "hall");
         sendJson(res, 200, resClarify);
+        return;
+      }
+
+      // Domestic daily points 1-click check-in (WorkBuddy local auth in RAM, zero desktop app launch)
+      if (pathname === "/api/checkin/status" && method === "GET") {
+        const workbuddy = await getWorkbuddyCheckinStatus();
+        sendJson(res, 200, {
+          workbuddy,
+          doubao: {
+            mode: "manual_web",
+            url: "https://www.doubao.com/",
+            note: "豆包桌面端采用系统加密 Cookie，建议点快捷按钮在客户端领取（不触碰加密隐私库）",
+          },
+          traeInstalled: Boolean(detectTraeBinary()),
+        });
+        return;
+      }
+      if (pathname === "/api/checkin/claim" && method === "POST") {
+        const result = await claimWorkbuddyCheckin();
+        sendJson(res, result.ok ? 200 : 502, result);
+        return;
+      }
+
+      // Open active conversation workspace directly in TRAE CN (direct loopback only)
+      if (pathname === "/api/workspace/open-trae" && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "仅允许在电脑本机打开 TRAE CN" });
+          return;
+        }
+        const body = await readJson<{ conversationId?: string }>(req);
+        const conv = db.getConversation(body.conversationId || "hall");
+        const targetDir = conv?.workDir || powerGate.getConfig().defaultWorkDir;
+        const launched = openDirInTrae(targetDir);
+        sendJson(res, launched.ok ? 200 : 500, { ...launched, workDir: targetDir });
         return;
       }
 

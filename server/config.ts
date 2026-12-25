@@ -102,6 +102,7 @@ export function defaultConfig(): HubConfig {
     powerOffAllOnBoot: false,
     browserBridgeEnabled: false,
     bridgeToken: crypto.randomBytes(18).toString("hex"),
+    mcpToken: crypto.randomBytes(24).toString("hex"),
     desktopNotifications: true,
     polishEngine: "doubao",
     polishMode: "clean",
@@ -181,6 +182,9 @@ export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined):
   }
   if (!merged.bridgeToken || merged.bridgeToken.length < 16) {
     merged.bridgeToken = crypto.randomBytes(18).toString("hex");
+  }
+  if (!merged.mcpToken || merged.mcpToken.length < 24) {
+    merged.mcpToken = crypto.randomBytes(24).toString("hex");
   }
   if (!Array.isArray(merged.workDirWhitelist) || merged.workDirWhitelist.length === 0) {
     merged.workDirWhitelist = [...base.workDirWhitelist];

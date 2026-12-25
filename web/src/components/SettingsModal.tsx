@@ -1053,6 +1053,61 @@ export function SettingsModal({
                     </div>
                   )}
                 </div>
+
+                {/* Muse & Trae CN Streamable HTTP MCP Integration Card */}
+                <div className="rounded-2xl border p-4 space-y-2.5" style={{ borderColor: "var(--hub-border)" }}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold">🤖 Muse / Trae CN 外部接管（Streamable HTTP MCP）</div>
+                    {settings.directLoopback && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const r = await api.openInTrae(activeConversationId);
+                            onToast(`已在 TRAE CN 打开工作区：${r.workDir}`);
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : "打开 TRAE CN 失败");
+                          }
+                        }}
+                        className="rounded-xl border px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
+                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-accent)" }}
+                      >
+                        在 TRAE CN 打开当前工作区
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
+                    已开放受控 MCP 端点（只支持读群聊、查/管任务、替你发言、催主理人、看产物与一键领 WorkBuddy 积分，<strong>严格禁止开国外 AI 电源和删文件</strong>）。
+                  </p>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                      <span className="truncate font-mono text-[11px]">
+                        <strong>[Muse 公网]</strong> https://msi.tail607ee4.ts.net/mcp
+                      </span>
+                      <button type="button" onClick={() => void copyAddr("https://msi.tail607ee4.ts.net/mcp")} style={{ color: "var(--hub-accent)" }}>
+                        {copiedUrl === "https://msi.tail607ee4.ts.net/mcp" ? <Check size={13} /> : <Copy size={13} />}
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                      <span className="truncate font-mono text-[11px]">
+                        <strong>[Trae 本机]</strong> http://127.0.0.1:3220/mcp
+                      </span>
+                      <button type="button" onClick={() => void copyAddr("http://127.0.0.1:3220/mcp")} style={{ color: "var(--hub-accent)" }}>
+                        {copiedUrl === "http://127.0.0.1:3220/mcp" ? <Check size={13} /> : <Copy size={13} />}
+                      </button>
+                    </div>
+                    {settings.directLoopback && settings.mcpToken && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                        <span className="truncate font-mono text-[11px]">
+                          <strong>[Bearer Token]</strong> {settings.mcpToken}
+                        </span>
+                        <button type="button" onClick={() => void copyAddr(settings.mcpToken!)} style={{ color: "var(--hub-accent)" }}>
+                          {copiedUrl === settings.mcpToken ? <Check size={13} /> : <Copy size={13} />}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 

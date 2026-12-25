@@ -81,6 +81,7 @@ export interface HubConfig {
   powerOffAllOnBoot: boolean;
   browserBridgeEnabled: boolean;
   bridgeToken: string;
+  mcpToken: string;
   desktopNotifications: boolean;
   polishEngine: AgentId;
   polishMode: PolishMode;

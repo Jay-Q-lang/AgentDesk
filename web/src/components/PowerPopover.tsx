@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, Globe, Lock, RefreshCw, ShieldAlert, X, Zap } from "lucide-react";
+import { ChevronDown, Gift, Globe, Lock, RefreshCw, ShieldAlert, X, Zap } from "lucide-react";
 import type {
   AgentCapability,
   AgentConfig,
@@ -9,7 +9,7 @@ import type {
   EgressIpInfo,
   ModelListResult,
 } from "../../../server/types";
-import type { BridgeInfo } from "../api/client";
+import { api, type BridgeInfo } from "../api/client";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 
 const AGENT_ICON_SRC: Record<AgentId, { src: string; alt: string }> = {
@@ -99,6 +99,8 @@ export function PowerPopover({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [modelPickerFor, setModelPickerFor] = useState<AgentId | null>(null);
+  const [claimingCheckin, setClaimingCheckin] = useState(false);
+  const [checkinMsg, setCheckinMsg] = useState<string | null>(null);
   const [isDesktop, setIsDesktop] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true
   );
@@ -416,6 +418,36 @@ export function PowerPopover({
       </div>
 
       <div className="border-t pt-2.5 space-y-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
+        <button
+          type="button"
+          disabled={claimingCheckin}
+          onClick={async () => {
+            setClaimingCheckin(true);
+            setCheckinMsg(null);
+            try {
+              const res = await api.claimCheckin();
+              setCheckinMsg(res.message);
+            } catch (err) {
+              setCheckinMsg(err instanceof Error ? err.message : "领取失败");
+            } finally {
+              setClaimingCheckin(false);
+            }
+          }}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-medium transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-50"
+          style={{ borderColor: "rgba(217,119,6,0.35)", background: "rgba(245,158,11,0.08)", color: "#B45309" }}
+        >
+          <Gift size={13} className={claimingCheckin ? "animate-bounce" : ""} />
+          {claimingCheckin ? "正在一键领取 WorkBuddy 今日积分..." : "🎁 一键领今日积分（WorkBuddy 免开客户端）"}
+        </button>
+        {checkinMsg && (
+          <div
+            className="rounded-xl px-2.5 py-1.5 text-[11px]"
+            style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
+          >
+            {checkinMsg}
+          </div>
+        )}
+
         <button
           type="button"
           disabled={checkingIp}

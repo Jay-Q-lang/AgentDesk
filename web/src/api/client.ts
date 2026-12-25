@@ -47,6 +47,7 @@ export interface HubSettings {
   powerOffAllOnBoot: boolean;
   browserBridgeEnabled: boolean;
   bridgeToken?: string;
+  mcpToken?: string;
   desktopNotifications: boolean;
   polishEngine: AgentId;
   polishMode: PolishMode;
@@ -190,6 +191,35 @@ export const api = {
       `/api/bridge/wake/${encodeURIComponent(provider)}`,
       { method: "POST", body: "{}" }
     ),
+  checkinStatus: () =>
+    req<{
+      workbuddy: {
+        available: boolean;
+        checkedInToday: boolean;
+        dailyCredit: number;
+        totalCredits: number;
+        streakDays: number;
+        cumulativeDays: number;
+        nickname?: string;
+        error?: string;
+      };
+      traeInstalled: boolean;
+    }>("/api/checkin/status"),
+  claimCheckin: () =>
+    req<{
+      ok: boolean;
+      claimedNow: boolean;
+      alreadyClaimed: boolean;
+      gainedCredits: number;
+      totalCredits: number;
+      streakDays: number;
+      message: string;
+    }>("/api/checkin/claim", { method: "POST", body: "{}" }),
+  openInTrae: (conversationId: string) =>
+    req<{ ok: boolean; workDir: string; error?: string }>("/api/workspace/open-trae", {
+      method: "POST",
+      body: JSON.stringify({ conversationId }),
+    }),
 
   networkInfo: () => req<NetworkInfo>("/api/network/info"),
   checkEgressIp: () => req<EgressIpInfo>("/api/network/egress-ip", { method: "POST" }),
