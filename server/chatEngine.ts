@@ -83,6 +83,7 @@ export interface ExecuteAgentTurnOptions {
   conversationId: string;
   agentId: AgentId;
   prompt: string | (() => string);
+  workDirOverride?: string;
   capabilityOverride?: AgentCapability;
   modelOverride?: string;
   effortOverride?: string;
@@ -302,8 +303,9 @@ export class ChatEngine {
       });
       this.events.publish({ type: "task.upsert", task });
 
+      const effectiveWorkDir = options.workDirOverride?.trim() || conv.workDir;
       const resolvedPrompt = typeof options.prompt === "function" ? options.prompt() : options.prompt;
-      const beforeSnap = capability === "work_chat" ? snapshotWorkDir(conv.workDir) : null;
+      const beforeSnap = capability === "work_chat" ? snapshotWorkDir(effectiveWorkDir) : null;
       let accContent = "";
       let accThinking = "";
       let steps = [...runningMsg.steps];
@@ -318,16 +320,15 @@ export class ChatEngine {
         options.attachmentPaths && options.attachmentPaths.length > 0
           ? path.join(this.uploadsRoot, conv.id)
           : undefined;
-      const storedSession = !options.modelOverride && !options.effortOverride
-        ? this.db.getAgentSession(conv.id, options.agentId)
-        : null;
-      const sessionKey = !options.modelOverride && !options.effortOverride ? `${conv.id}:${options.agentId}` : undefined;
+      const useRoomSession = !options.workDirOverride && !options.modelOverride && !options.effortOverride;
+      const storedSession = useRoomSession ? this.db.getAgentSession(conv.id, options.agentId) : null;
+      const sessionKey = useRoomSession ? `${conv.id}:${options.agentId}` : undefined;
       let capturedSessionId: string | null = null;
 
       try {
         await adapter.run({
           prompt: resolvedPrompt,
-          cwd: conv.workDir,
+          cwd: effectiveWorkDir,
           capability,
           model: effectiveModel,
           effort: effectiveEffort,
@@ -421,7 +422,7 @@ export class ChatEngine {
 
       // Diff workDir for work_chat runs, deduplicating files already claimed by sibling concurrent runs
       if (beforeSnap && capability === "work_chat") {
-        const afterSnap = snapshotWorkDir(conv.workDir);
+        const afterSnap = snapshotWorkDir(effectiveWorkDir);
         const changed = diffWorkDir(beforeSnap, afterSnap);
         for (const f of changed) {
           const dedupKey = `${f.path.toLowerCase()}|${f.size}`;

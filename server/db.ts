@@ -26,6 +26,7 @@ import type {
   OrchestrationVerdict,
   SourceChannel,
   TaskRun,
+  WorktreeRecord,
 } from "./types.ts";
 
 export const HALL_ID = "hall";
@@ -278,6 +279,22 @@ export class HubDb {
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS worktrees (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        repo_dir TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        base_branch TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_worktrees_conv ON worktrees(conversation_id, created_at);
     `);
 
     const orchCols = (this.db.prepare("PRAGMA table_info(orchestrations)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -1029,5 +1046,62 @@ export class HubDb {
 
   deleteLedgerTask(id: string): void {
     this.db.prepare("DELETE FROM ledger_tasks WHERE id = ?").run(id);
+  }
+
+  private mapWorktree(row: Record<string, unknown>): WorktreeRecord {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      agentId: String(row.agent_id) as AgentId,
+      title: String(row.title),
+      repoDir: String(row.repo_dir),
+      worktreePath: String(row.worktree_path),
+      branch: String(row.branch),
+      baseBranch: String(row.base_branch),
+      status: String(row.status) as WorktreeRecord["status"],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  insertWorktree(input: {
+    id?: string;
+    conversationId: string;
+    agentId: AgentId;
+    title: string;
+    repoDir: string;
+    worktreePath: string;
+    branch: string;
+    baseBranch: string;
+  }): WorktreeRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO worktrees (id, conversation_id, agent_id, title, repo_dir, worktree_path, branch, base_branch, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+      )
+      .run(id, input.conversationId, input.agentId, input.title, input.repoDir, input.worktreePath, input.branch, input.baseBranch, ts, ts);
+    return this.getWorktree(id)!;
+  }
+
+  getWorktree(id: string): WorktreeRecord | null {
+    const row = this.db.prepare("SELECT * FROM worktrees WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapWorktree(row) : null;
+  }
+
+  listWorktrees(conversationId: string): WorktreeRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM worktrees WHERE conversation_id = ? ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 30")
+      .all(conversationId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapWorktree(r));
+  }
+
+  updateWorktreeStatus(id: string, status: WorktreeRecord["status"]): WorktreeRecord | null {
+    const cur = this.getWorktree(id);
+    if (!cur) return null;
+    const ts = nowIso();
+    this.db.prepare("UPDATE worktrees SET status = ?, updated_at = ? WHERE id = ?").run(status, ts, id);
+    return this.getWorktree(id);
   }
 }

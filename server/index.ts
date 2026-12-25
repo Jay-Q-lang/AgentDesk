@@ -30,6 +30,14 @@ import { LeadOrchestrator } from "./orchestrator.ts";
 import { polishText } from "./polish.ts";
 import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
 import { scanLocalSkills } from "./skills.ts";
+import {
+  createWorktree,
+  discardWorktree,
+  getWorktreeDiff,
+  initGitRepo,
+  inspectGitRepo,
+  mergeWorktree,
+} from "./worktree.ts";
 import type {
   AgentCapability,
   AgentId,
@@ -1279,6 +1287,180 @@ export function createHubServer(options: HubServerOptions = {}) {
         const body = await readJson<{ conversationId?: string }>(req).catch(() => ({} as { conversationId?: string }));
         const resClarify = await heartbeat.clarifyTodayFocus(body.conversationId || "hall");
         sendJson(res, 200, resClarify);
+        return;
+      }
+
+      // Git Worktree Sandbox & Diff Review API (Orca-style isolated parallel execution)
+      const wtListMatch = /^\/api\/conversations\/([^/]+)\/worktrees$/.exec(pathname);
+      if (wtListMatch && method === "GET") {
+        const convId = decodeURIComponent(wtListMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const git = await inspectGitRepo(conv.workDir);
+        const worktrees = db.listWorktrees(convId);
+        sendJson(res, 200, { git, worktrees });
+        return;
+      }
+      if (wtListMatch && method === "POST") {
+        const convId = decodeURIComponent(wtListMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const body = await readJson<{ agentId?: string; title?: string; prompt?: string }>(req);
+        const agentId = body.agentId && isAgentId(body.agentId) ? body.agentId : "doubao";
+        const title = String(body.title ?? "").trim() || `${agentId} 沙箱任务`;
+        const created = await createWorktree({ repoDir: conv.workDir, agentId, title });
+        const record = db.insertWorktree({
+          id: created.id,
+          conversationId: convId,
+          agentId,
+          title: created.title,
+          repoDir: created.repoDir,
+          worktreePath: created.worktreePath,
+          branch: created.branch,
+          baseBranch: created.baseBranch,
+        });
+        events.publish({ type: "worktree.upsert", worktree: record });
+
+        const promptText = String(body.prompt ?? "").trim();
+        if (promptText) {
+          const userMsg = db.insertMessage({
+            conversationId: convId,
+            role: "user",
+            status: "done",
+            content: `[Git 沙箱 ${record.branch}] @${powerGate.getAgent(agentId).name} ${promptText}`,
+          });
+          events.publish({ type: "message.upsert", message: userMsg });
+          void chatEngine
+            .executeAgentTurn({
+              conversationId: convId,
+              agentId,
+              workDirOverride: record.worktreePath,
+              capabilityOverride: "work_chat",
+              prompt: () =>
+                chatEngine.buildContextPrompt(conv, agentId, "work_chat", {
+                  extraInstruction: `你正在独立的 Git Worktree 沙箱目录（${record.worktreePath}，分支 ${record.branch}）中干活，不会影响主干或其他并发 AI。请直接在此目录完成需求并说明修改摘要：\n${promptText}`,
+                  excludeMessageId: userMsg.id,
+                }),
+            })
+            .catch(() => {});
+        }
+        sendJson(res, 201, { worktree: record });
+        return;
+      }
+
+      const wtInitMatch = /^\/api\/conversations\/([^/]+)\/worktrees\/init-git$/.exec(pathname);
+      if (wtInitMatch && method === "POST") {
+        const convId = decodeURIComponent(wtInitMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const git = await initGitRepo(conv.workDir);
+        sendJson(res, 200, { git });
+        return;
+      }
+
+      const wtDiffMatch = /^\/api\/worktrees\/([^/]+)\/diff$/.exec(pathname);
+      if (wtDiffMatch && method === "GET") {
+        const wtId = decodeURIComponent(wtDiffMatch[1]);
+        const wt = db.getWorktree(wtId);
+        if (!wt) {
+          sendJson(res, 404, { error: "沙箱不存在" });
+          return;
+        }
+        const diff = await getWorktreeDiff(wt.worktreePath, wt.baseBranch);
+        sendJson(res, 200, { worktree: wt, diff });
+        return;
+      }
+
+      const wtReworkMatch = /^\/api\/worktrees\/([^/]+)\/rework$/.exec(pathname);
+      if (wtReworkMatch && method === "POST") {
+        const wtId = decodeURIComponent(wtReworkMatch[1]);
+        const wt = db.getWorktree(wtId);
+        if (!wt || wt.status !== "active") {
+          sendJson(res, 404, { error: "活跃沙箱不存在" });
+          return;
+        }
+        const body = await readJson<{ note?: string }>(req);
+        const note = String(body.note ?? "").trim();
+        if (!note) {
+          sendJson(res, 400, { error: "请填写修改批注" });
+          return;
+        }
+        const conv = db.getConversation(wt.conversationId);
+        if (!conv) {
+          sendJson(res, 404, { error: "所属会话不存在" });
+          return;
+        }
+        const userMsg = db.insertMessage({
+          conversationId: conv.id,
+          role: "user",
+          status: "done",
+          content: `[沙箱返工 ${wt.branch}] @${powerGate.getAgent(wt.agentId).name} ${note}`,
+        });
+        events.publish({ type: "message.upsert", message: userMsg });
+        void chatEngine
+          .executeAgentTurn({
+            conversationId: conv.id,
+            agentId: wt.agentId,
+            workDirOverride: wt.worktreePath,
+            capabilityOverride: "work_chat",
+            prompt: () =>
+              chatEngine.buildContextPrompt(conv, wt.agentId, "work_chat", {
+                extraInstruction: `你在独立 Git Worktree 沙箱（${wt.worktreePath}，分支 ${wt.branch}）中的代码审查收到以下返工批注，请直接在当前沙箱里定向修改并汇报改动：\n${note}`,
+                excludeMessageId: userMsg.id,
+              }),
+          })
+          .catch(() => {});
+        sendJson(res, 202, { ok: true, worktree: wt });
+        return;
+      }
+
+      const wtMergeMatch = /^\/api\/worktrees\/([^/]+)\/merge$/.exec(pathname);
+      if (wtMergeMatch && method === "POST") {
+        const wtId = decodeURIComponent(wtMergeMatch[1]);
+        const wt = db.getWorktree(wtId);
+        if (!wt || wt.status !== "active") {
+          sendJson(res, 404, { error: "活跃沙箱不存在" });
+          return;
+        }
+        const body = await readJson<{ commitMessage?: string }>(req);
+        const result = await mergeWorktree({
+          repoDir: wt.repoDir,
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          baseBranch: wt.baseBranch,
+          commitMessage: body.commitMessage || `feat(${wt.agentId}): ${wt.title}`,
+        });
+        if (!result.ok) {
+          sendJson(res, result.conflict ? 409 : 400, result);
+          return;
+        }
+        const updated = db.updateWorktreeStatus(wt.id, "merged")!;
+        events.publish({ type: "worktree.upsert", worktree: updated });
+        sendJson(res, 200, { ...result, worktree: updated });
+        return;
+      }
+
+      const wtDiscardMatch = /^\/api\/worktrees\/([^/]+)\/discard$/.exec(pathname);
+      if (wtDiscardMatch && method === "POST") {
+        const wtId = decodeURIComponent(wtDiscardMatch[1]);
+        const wt = db.getWorktree(wtId);
+        if (!wt) {
+          sendJson(res, 404, { error: "沙箱不存在" });
+          return;
+        }
+        await discardWorktree({ repoDir: wt.repoDir, worktreePath: wt.worktreePath, branch: wt.branch });
+        const updated = db.updateWorktreeStatus(wt.id, "discarded")!;
+        events.publish({ type: "worktree.upsert", worktree: updated });
+        sendJson(res, 200, { ok: true, worktree: updated });
         return;
       }
 

@@ -36,6 +36,7 @@ import { api, type BridgeInfo, type LocalSkill, type RecentFileEntry } from "../
 import { AgentBrandIcon } from "../PowerPopover";
 import { ArtifactFileIcon } from "../chat/MessageBubble";
 import { ArtifactCanvas } from "./ArtifactCanvas";
+import { WorktreeReviewPanel } from "./WorktreeReviewPanel";
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -107,7 +108,8 @@ export function RightWorkspace({
   onToast: (msg: string) => void;
 }) {
   const [fullscreen, setFullscreen] = useState(false);
-  const [subTab, setSubTab] = useState<"room" | "files" | "tasks" | "skills">("room");
+  const [subTab, setSubTab] = useState<"room" | "files" | "review" | "tasks" | "skills">("room");
+  const [activeWorktreeCount, setActiveWorktreeCount] = useState(0);
   const [addingMem, setAddingMem] = useState(false);
   const [memInput, setMemInput] = useState("");
   const [memScope, setMemScope] = useState<"conversation" | "global">("conversation");
@@ -272,14 +274,15 @@ export function RightWorkspace({
       ) : (
         /* Mode 1: Segmented Top Navigation Bar + Focused Panel */
         <div className="flex min-h-0 flex-1 flex-col">
-          {/* Segmented Top Navigation Bar so Background Tasks / Files / Skills never get buried */}
+          {/* Segmented Top Navigation Bar so Background Tasks / Files / Diff Review / Skills never get buried */}
           <div
-            className="grid shrink-0 grid-cols-4 gap-1 border-b px-2.5 py-2"
+            className="grid shrink-0 grid-cols-5 gap-1 border-b px-2 py-2"
             style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}
           >
             {(
               [
                 { id: "room", label: "群聊", badge: openLedgerCount > 0 ? openLedgerCount : null, pulse: false },
+                { id: "review", label: "审查", badge: activeWorktreeCount > 0 ? activeWorktreeCount : null, pulse: activeWorktreeCount > 0 },
                 { id: "files", label: "文件", badge: artifacts.length > 0 ? artifacts.length : null, pulse: false },
                 { id: "tasks", label: "任务", badge: tasks.length > 0 ? tasks.length : null, pulse: runningTaskCount > 0 },
                 { id: "skills", label: "技能", badge: memories.length + skills.length > 0 ? memories.length + skills.length : null, pulse: false },
@@ -788,7 +791,17 @@ export function RightWorkspace({
             </>
           )}
 
-          {/* TAB 2: Files (Output Artifacts + Uploaded Resources + Workspace Recent Files) */}
+          {/* TAB 2: Git Worktree Sandbox & Red/Green Diff Review (Orca-style) */}
+          {subTab === "review" && (
+            <WorktreeReviewPanel
+              conversationId={conversationId}
+              agents={agents}
+              onToast={onToast}
+              onActiveCountChange={setActiveWorktreeCount}
+            />
+          )}
+
+          {/* TAB 3: Files (Output Artifacts + Uploaded Resources + Workspace Recent Files) */}
           {subTab === "files" && (
             <>
           {/* 2. Conversation Artifacts */}

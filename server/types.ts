@@ -315,6 +315,20 @@ export interface OrchestrationRun {
   updatedAt: string;
 }
 
+export interface WorktreeRecord {
+  id: string;
+  conversationId: string;
+  agentId: AgentId;
+  title: string;
+  repoDir: string;
+  worktreePath: string;
+  branch: string;
+  baseBranch: string;
+  status: "active" | "merged" | "discarded";
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type HubEvent =
   | { type: "conversation.upsert"; conversation: Conversation }
   | { type: "conversation.delete"; conversationId: string }
@@ -332,4 +346,5 @@ export type HubEvent =
   | { type: "ledger.upsert"; item: LedgerTask }
   | { type: "ledger.delete"; id: string }
   | { type: "briefing.updated"; briefing: BriefingSnapshot }
+  | { type: "worktree.upsert"; worktree: WorktreeRecord }
   | { type: "notify"; title: string; body: string; conversationId?: string; kind: "heartbeat" | "briefing" | "stale" };

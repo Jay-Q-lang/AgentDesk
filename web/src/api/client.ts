@@ -20,6 +20,7 @@ import type {
   OrchestrationRun,
   PolishMode,
   TaskRun,
+  WorktreeRecord,
 } from "../../../server/types";
 
 export interface LocalSkill {
@@ -103,6 +104,30 @@ export interface RecentFileEntry {
   name: string;
   size: number;
   mtimeMs: number;
+}
+
+export interface GitRepoInfo {
+  isGitRepo: boolean;
+  repoRoot: string | null;
+  branch: string | null;
+  hasCommits: boolean;
+  dirty: boolean;
+}
+
+export interface DiffFileStat {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  additions: number;
+  deletions: number;
+}
+
+export interface WorktreeDiffResult {
+  clean: boolean;
+  files: DiffFileStat[];
+  totalAdditions: number;
+  totalDeletions: number;
+  rawDiff: string;
+  truncated: boolean;
 }
 
 export class ApiError extends Error {
@@ -239,6 +264,40 @@ export const api = {
     req<{ ok: boolean; workDir: string; error?: string }>("/api/workspace/open-trae", {
       method: "POST",
       body: JSON.stringify({ conversationId }),
+    }),
+
+  listWorktrees: (convId: string) =>
+    req<{ git: GitRepoInfo; worktrees: WorktreeRecord[] }>(
+      `/api/conversations/${encodeURIComponent(convId)}/worktrees`
+    ),
+  initWorktreeGit: (convId: string) =>
+    req<{ git: GitRepoInfo }>(`/api/conversations/${encodeURIComponent(convId)}/worktrees/init-git`, {
+      method: "POST",
+      body: "{}",
+    }),
+  createWorktree: (convId: string, input: { agentId: AgentId; title: string; prompt?: string }) =>
+    req<{ worktree: WorktreeRecord }>(`/api/conversations/${encodeURIComponent(convId)}/worktrees`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getWorktreeDiff: (wtId: string) =>
+    req<{ worktree: WorktreeRecord; diff: WorktreeDiffResult }>(
+      `/api/worktrees/${encodeURIComponent(wtId)}/diff`
+    ),
+  reworkWorktree: (wtId: string, note: string) =>
+    req<{ ok: boolean; worktree: WorktreeRecord }>(`/api/worktrees/${encodeURIComponent(wtId)}/rework`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
+  mergeWorktree: (wtId: string, commitMessage?: string) =>
+    req<{ ok: boolean; commitHash?: string; conflict?: boolean; error?: string; worktree?: WorktreeRecord }>(
+      `/api/worktrees/${encodeURIComponent(wtId)}/merge`,
+      { method: "POST", body: JSON.stringify({ commitMessage }) }
+    ),
+  discardWorktree: (wtId: string) =>
+    req<{ ok: boolean; worktree: WorktreeRecord }>(`/api/worktrees/${encodeURIComponent(wtId)}/discard`, {
+      method: "POST",
+      body: "{}",
     }),
 
   networkInfo: () => req<NetworkInfo>("/api/network/info"),
