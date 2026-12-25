@@ -27,11 +27,13 @@ const leases = new Map(); // jobId -> tabId
 chrome.runtime.onInstalled.addListener(async () => {
   const existing = await chrome.storage.local.get(DEFAULT_SETTINGS);
   await chrome.storage.local.set(existing);
+  void setupDoubaoUaRules();
   void protectProviderTabs();
   connect();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  void setupDoubaoUaRules();
   void protectProviderTabs();
   connect();
 });
@@ -111,7 +113,255 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+void setupDoubaoUaRules();
 connect();
+
+async function setupDoubaoUaRules() {
+  if (!chrome.declarativeNetRequest?.updateDynamicRules) return;
+  const ua =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SamanthaDoubao/2.33.5";
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: [1001, 1002],
+      addRules: [
+        {
+          id: 1001,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [{ header: "user-agent", operation: "set", value: ua }],
+          },
+          condition: {
+            urlFilter: "||www.doubao.com/pc/agent-explore",
+            resourceTypes: ["main_frame", "sub_frame", "xmlhttprequest"],
+          },
+        },
+        {
+          id: 1002,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [{ header: "user-agent", operation: "set", value: ua }],
+          },
+          condition: {
+            urlFilter: "||www.doubao.com/alice/",
+            resourceTypes: ["xmlhttprequest"],
+          },
+        },
+      ],
+    });
+  } catch {
+    /* ignore if permission not granted yet */
+  }
+}
+
+async function runWebCheckinInEdge(target) {
+  await setupDoubaoUaRules();
+  if (target === "doubao") {
+    const existing = await chrome.tabs.query({ url: ["https://www.doubao.com/pc/agent-explore*"] });
+    let tabId = existing[0]?.id;
+    let created = false;
+    if (!tabId) {
+      const tab = await chrome.tabs.create({ url: "https://www.doubao.com/pc/agent-explore", active: false });
+      tabId = tab?.id;
+      created = true;
+    }
+    if (!tabId) return { ok: false, target, claimedNow: false, alreadyClaimed: false, message: "无法打开豆包活动页标签" };
+    await waitForTabComplete(tabId, 15_000);
+    await new Promise((r) => setTimeout(r, 1200));
+    try {
+      const [{ result }] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: async () => {
+          const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ");
+          const hasLoginBtn = Array.from(document.querySelectorAll("button, a")).some((el) =>
+            /^(登录|立即登录|登录\/注册)$/.test((el.textContent || "").trim())
+          );
+          // 1. Try official in-page launch/checkin API using Edge's logged-in session + SamanthaDoubao UA rule
+          try {
+            const launchRes = await fetch("/alice/user/launch", {
+              method: "POST",
+              credentials: "include",
+              headers: { "Content-Type": "application/json" },
+              body: "{}",
+            });
+            if (launchRes.ok) {
+              const launchJson = await launchRes.json().catch(() => null);
+              const launchStr = JSON.stringify(launchJson || {});
+              const sceneMatch = /"campaign_group_code"\s*:\s*"([^"]+)"/.exec(launchStr) || /"scene"\s*:\s*"([^"]*checkin[^"]*)"/i.exec(launchStr);
+              if (sceneMatch && sceneMatch[1]) {
+                const chkRes = await fetch("/alice/ug/campaign/landing/checkin", {
+                  method: "POST",
+                  credentials: "include",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ scene: sceneMatch[1] }),
+                });
+                const chkJson = await chkRes.json().catch(() => null);
+                const chkStr = JSON.stringify(chkJson || {});
+                if (chkRes.ok && (chkJson?.code === 0 || /success|ok|已签/i.test(chkStr))) {
+                  const already = /already|已签|重复|completed/i.test(chkStr);
+                  return {
+                    ok: true,
+                    claimedNow: !already,
+                    alreadyClaimed: already,
+                    message: already ? "豆包今日已签到（免开客户端）" : "🎉 豆包每日签到领取成功（免开客户端）",
+                  };
+                }
+              }
+            }
+          } catch {
+            /* fall through to DOM interaction */
+          }
+
+          // 2. Fallback: inspect/click visible check-in button on /pc/agent-explore
+          if (/今日已签|已签到|明日再来|今天已领|已领取今日/.test(bodyText)) {
+            return { ok: true, claimedNow: false, alreadyClaimed: true, message: "豆包今日已签到（活动页已确认）" };
+          }
+          const buttons = Array.from(document.querySelectorAll("button, [role='button'], div, span")).filter((el) => {
+            const t = (el.textContent || "").trim();
+            return t.length >= 2 && t.length <= 12 && /^(立即签到|去签到|签到领|点击签到|立即领取|一键领取|领取额度|签到)$/.test(t);
+          });
+          if (buttons.length > 0) {
+            buttons[0].click();
+            await new Promise((r) => setTimeout(r, 1500));
+            const afterText = (document.body?.innerText || "").replace(/\s+/g, " ");
+            if (/已签|已领|成功|明日再来/.test(afterText)) {
+              return { ok: true, claimedNow: true, alreadyClaimed: false, message: "🎉 豆包活动页已自动点击签到成功！" };
+            }
+            return { ok: true, claimedNow: true, alreadyClaimed: false, message: "已点击豆包签到按钮，请留意额度到账" };
+          }
+          if (hasLoginBtn) {
+            return {
+              ok: false,
+              claimedNow: false,
+              alreadyClaimed: false,
+              needsLogin: true,
+              message: "请先在电脑 Edge 登录一次 www.doubao.com（登录后即可免手填自动领取）",
+            };
+          }
+          return {
+            ok: false,
+            claimedNow: false,
+            alreadyClaimed: false,
+            message: "豆包活动页未发现可点击签到按钮（可能今日已领或活动入口已变更）",
+          };
+        },
+      });
+      if (created && !result?.needsLogin) {
+        chrome.tabs.remove(tabId).catch(() => {});
+      }
+      return { target, ...(result || { ok: false, claimedNow: false, alreadyClaimed: false, message: "豆包签到脚本无返回" }) };
+    } catch (error) {
+      if (created) chrome.tabs.remove(tabId).catch(() => {});
+      return {
+        ok: false,
+        target,
+        claimedNow: false,
+        alreadyClaimed: false,
+        message: `豆包签到出错：${String(error?.message || error)}`,
+      };
+    }
+  }
+
+  // target === "trae"
+  const existing = await chrome.tabs.query({ url: ["https://www.trae.cn/*"] });
+  let tabId = existing[0]?.id;
+  let created = false;
+  if (!tabId) {
+    const tab = await chrome.tabs.create({ url: "https://www.trae.cn/", active: false });
+    tabId = tab?.id;
+    created = true;
+  }
+  if (!tabId) return { ok: false, target, claimedNow: false, alreadyClaimed: false, message: "无法打开 TRAE CN 网页标签" };
+  await waitForTabComplete(tabId, 15_000);
+  await new Promise((r) => setTimeout(r, 1000));
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: async () => {
+        const headers = { "Content-Type": "application/json" };
+        // Extract session token/deviceId from localStorage if web session stores them
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i) || "";
+            const v = localStorage.getItem(k) || "";
+            if (/device.?id/i.test(k) && v && v.length < 120) headers["x-device-id"] = v.replace(/^"|"$/g, "");
+            if (/token|jwt|auth/i.test(k) && v.includes("eyJ")) {
+              const m = /(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/.exec(v);
+              if (m) headers["Authorization"] = `Bearer ${m[1]}`;
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+
+        try {
+          const stRes = await fetch("https://api.trae.cn/trae/api/v2/ug/checkin_credits/status", {
+            method: "GET",
+            credentials: "include",
+            headers,
+          });
+          if (stRes.status === 401 || stRes.status === 403) {
+            return {
+              ok: false,
+              claimedNow: false,
+              alreadyClaimed: false,
+              needsLogin: true,
+              message: "请先在电脑 Edge 登录一次 www.trae.cn（登录后即可免开客户端领取）",
+            };
+          }
+          const stJson = await stRes.json().catch(() => null);
+          const stStr = JSON.stringify(stJson || {});
+          if (stRes.ok && (stJson?.data?.checked_in === true || stJson?.data?.today_checked_in === true || /"checked_in"\s*:\s*true/i.test(stStr))) {
+            return { ok: true, claimedNow: false, alreadyClaimed: true, message: "TRAE CN 今日已签到" };
+          }
+          if (stRes.ok && stJson) {
+            const clRes = await fetch("https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim", {
+              method: "POST",
+              credentials: "include",
+              headers,
+              body: "{}",
+            });
+            const clJson = await clRes.json().catch(() => null);
+            const clStr = JSON.stringify(clJson || {});
+            if (clRes.ok && (clJson?.code === 0 || /success|ok|credit/i.test(clStr))) {
+              const already = /already|已签|重复/i.test(clStr);
+              return {
+                ok: true,
+                claimedNow: !already,
+                alreadyClaimed: already,
+                message: already ? "TRAE CN 今日已签到" : "🎉 TRAE CN 每日签到成功 +100 积分！",
+              };
+            }
+          }
+        } catch {
+          /* fall through */
+        }
+
+        return {
+          ok: false,
+          claimedNow: false,
+          alreadyClaimed: false,
+          needsLogin: true,
+          message: "TRAE CN 网页会话暂未授权签到接口（请先在 Edge 登录 www.trae.cn 或在 TRAE 客户端点一下左下角签到）",
+        };
+      },
+    });
+    if (created && !result?.needsLogin) {
+      chrome.tabs.remove(tabId).catch(() => {});
+    }
+    return { target, ...(result || { ok: false, claimedNow: false, alreadyClaimed: false, message: "TRAE CN 签到脚本无返回" }) };
+  } catch (error) {
+    if (created) chrome.tabs.remove(tabId).catch(() => {});
+    return {
+      ok: false,
+      target,
+      claimedNow: false,
+      alreadyClaimed: false,
+      message: `TRAE CN 签到出错：${String(error?.message || error)}`,
+    };
+  }
+}
 
 async function connect(force = false) {
   clearTimeout(reconnectTimer);
@@ -315,6 +565,24 @@ async function sendMessageWithAutoInject(tabId, payload) {
 
 async function handleServerMessage(message) {
   if (message?.type === "bridge:pong") return;
+  if (message?.type === "bridge:checkin" && typeof message.id === "string") {
+    const target = message.target === "trae" ? "trae" : "doubao";
+    try {
+      const res = await runWebCheckinInEdge(target);
+      sendToServer({ type: "bridge:checkin-result", id: message.id, ...res });
+    } catch (error) {
+      sendToServer({
+        type: "bridge:checkin-result",
+        id: message.id,
+        target,
+        ok: false,
+        claimedNow: false,
+        alreadyClaimed: false,
+        message: String(error?.message || error),
+      });
+    }
+    return;
+  }
   if (message?.type === "bridge:wake" && typeof message.id === "string" && typeof message.provider === "string") {
     try {
       const res = await wakeProviderTab(message.provider);

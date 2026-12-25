@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { claimWorkbuddyCheckin, getWorkbuddyCheckinStatus } from "../server/checkin.ts";
+import { claimWorkbuddyCheckin, getWorkbuddyCheckinStatus, runAllCheckins } from "../server/checkin.ts";
 
 function makeTempAuthFile(dir: string) {
   const file = path.join(dir, "Tencent-Cloud.coding-copilot.info");
@@ -110,6 +110,25 @@ test("WorkBuddy check-in queries status and claims once idempotently without des
     assert.equal(claim2.claimedNow, false);
     assert.equal(claim2.alreadyClaimed, true);
     assert.equal(calls2.some((u) => u.endsWith("/v2/billing/meter/daily-checkin")), false);
+
+    // 3-in-1 orchestration aggregates WorkBuddy + Doubao + TRAE CN results cleanly
+    const all = await runAllCheckins({
+      workbuddyOpts: { authPaths: [authPath], fetchImpl: alreadyFetch },
+      webCheckin: async (target) => ({
+        ok: true,
+        target,
+        claimedNow: target === "doubao",
+        alreadyClaimed: target === "trae",
+        message: target === "doubao" ? "豆包签到成功 +200 额度" : "TRAE CN 今日已签到",
+      }),
+    });
+    assert.equal(all.ok, true);
+    assert.equal(all.items.workbuddy.alreadyClaimed, true);
+    assert.equal(all.items.doubao.claimedNow, true);
+    assert.equal(all.items.trae.alreadyClaimed, true);
+    assert.match(all.message, /WorkBuddy/);
+    assert.match(all.message, /豆包/);
+    assert.match(all.message, /TRAE/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

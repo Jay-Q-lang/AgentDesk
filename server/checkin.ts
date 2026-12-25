@@ -286,6 +286,96 @@ export async function claimWorkbuddyCheckin(opts: CheckinOptions = {}): Promise<
   }
 }
 
+export interface WebCheckinResult {
+  ok: boolean;
+  target: "doubao" | "trae";
+  claimedNow: boolean;
+  alreadyClaimed: boolean;
+  needsLogin?: boolean;
+  message: string;
+}
+
+export interface AllCheckinsResult {
+  ok: boolean;
+  message: string;
+  items: {
+    workbuddy: WorkbuddyCheckinClaimResult;
+    doubao: WebCheckinResult;
+    trae: WebCheckinResult;
+  };
+}
+
+export async function runAllCheckins(opts: {
+  targets?: Array<"workbuddy" | "doubao" | "trae">;
+  workbuddyOpts?: CheckinOptions;
+  webCheckin?: (target: "doubao" | "trae") => Promise<WebCheckinResult>;
+} = {}): Promise<AllCheckinsResult> {
+  const wanted = new Set(opts.targets && opts.targets.length > 0 ? opts.targets : ["workbuddy", "doubao", "trae"]);
+  const fallbackWeb = async (target: "doubao" | "trae"): Promise<WebCheckinResult> => ({
+    ok: false,
+    target,
+    claimedNow: false,
+    alreadyClaimed: false,
+    message:
+      target === "doubao"
+        ? "豆包需通过 Edge 扩展桥免密领取（请先在 Edge 开启并重新加载 Hub Bridge 至 1.1.4）"
+        : "TRAE CN 需通过 Edge 扩展桥免密领取（请先在 Edge 开启并重新加载 Hub Bridge 至 1.1.4）",
+  });
+  const callWeb = opts.webCheckin ?? fallbackWeb;
+
+  const [workbuddy, doubao, trae] = await Promise.all([
+    wanted.has("workbuddy")
+      ? claimWorkbuddyCheckin(opts.workbuddyOpts)
+      : Promise.resolve<WorkbuddyCheckinClaimResult>({
+          available: false,
+          checkedInToday: false,
+          dailyCredit: 0,
+          totalCredits: 0,
+          streakDays: 0,
+          cumulativeDays: 0,
+          ok: true,
+          claimedNow: false,
+          alreadyClaimed: false,
+          gainedCredits: 0,
+          message: "未选中",
+        }),
+    wanted.has("doubao")
+      ? callWeb("doubao")
+      : Promise.resolve<WebCheckinResult>({
+          ok: true,
+          target: "doubao",
+          claimedNow: false,
+          alreadyClaimed: false,
+          message: "未选中",
+        }),
+    wanted.has("trae")
+      ? callWeb("trae")
+      : Promise.resolve<WebCheckinResult>({
+          ok: true,
+          target: "trae",
+          claimedNow: false,
+          alreadyClaimed: false,
+          message: "未选中",
+        }),
+  ]);
+
+  const parts: string[] = [];
+  if (wanted.has("workbuddy")) parts.push(`WorkBuddy：${workbuddy.message}`);
+  if (wanted.has("doubao")) parts.push(`豆包：${doubao.message}`);
+  if (wanted.has("trae")) parts.push(`TRAE CN：${trae.message}`);
+
+  const anyOk =
+    (wanted.has("workbuddy") && workbuddy.ok) ||
+    (wanted.has("doubao") && doubao.ok) ||
+    (wanted.has("trae") && trae.ok);
+
+  return {
+    ok: anyOk,
+    message: parts.join(" | "),
+    items: { workbuddy, doubao, trae },
+  };
+}
+
 export function detectTraeBinary(): string | null {
   const candidates = [
     "E:\\Trae CN\\bin\\trae-cn.cmd",

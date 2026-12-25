@@ -17,7 +17,7 @@ import {
 import { AuthManager, checkCsrf, clientRateKey, isDirectLoopback, isHttpsRequest } from "./auth.ts";
 import { BROWSER_BRIDGE_AGENTS, BrowserBridgeHub } from "./browserBridge.ts";
 import { ChatEngine } from "./chatEngine.ts";
-import { claimWorkbuddyCheckin, detectTraeBinary, getWorkbuddyCheckinStatus, openDirInTrae } from "./checkin.ts";
+import { detectTraeBinary, getWorkbuddyCheckinStatus, openDirInTrae, runAllCheckins } from "./checkin.ts";
 import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
 import { HubDb } from "./db.ts";
 import { getAutostartStatus, sendDesktopNotification, setAutostartEnabled } from "./desktopNotify.ts";
@@ -1297,8 +1297,15 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       if (pathname === "/api/checkin/claim" && method === "POST") {
-        const result = await claimWorkbuddyCheckin();
-        sendJson(res, result.ok ? 200 : 502, result);
+        const body = await readJson<{ target?: "all" | "workbuddy" | "doubao" | "trae" }>(req);
+        const t = body.target;
+        const targets: Array<"workbuddy" | "doubao" | "trae"> =
+          t === "workbuddy" || t === "doubao" || t === "trae" ? [t] : ["workbuddy", "doubao", "trae"];
+        const result = await runAllCheckins({
+          targets,
+          webCheckin: (target) => browserBridge.runWebCheckin(target),
+        });
+        sendJson(res, 200, result);
         return;
       }
 

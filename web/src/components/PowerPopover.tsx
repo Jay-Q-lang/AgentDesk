@@ -100,7 +100,7 @@ export function PowerPopover({
   const ref = useRef<HTMLDivElement>(null);
   const [modelPickerFor, setModelPickerFor] = useState<AgentId | null>(null);
   const [claimingCheckin, setClaimingCheckin] = useState(false);
-  const [checkinMsg, setCheckinMsg] = useState<string | null>(null);
+  const [checkinItems, setCheckinItems] = useState<Array<{ label: string; ok: boolean; message: string }> | null>(null);
   const [isDesktop, setIsDesktop] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true
   );
@@ -423,12 +423,18 @@ export function PowerPopover({
           disabled={claimingCheckin}
           onClick={async () => {
             setClaimingCheckin(true);
-            setCheckinMsg(null);
+            setCheckinItems(null);
             try {
-              const res = await api.claimCheckin();
-              setCheckinMsg(res.message);
+              const res = await api.claimCheckin("all");
+              setCheckinItems([
+                { label: "WorkBuddy", ok: res.items.workbuddy.ok, message: res.items.workbuddy.message },
+                { label: "豆包", ok: res.items.doubao.ok, message: res.items.doubao.message },
+                { label: "TRAE CN", ok: res.items.trae.ok, message: res.items.trae.message },
+              ]);
             } catch (err) {
-              setCheckinMsg(err instanceof Error ? err.message : "领取失败");
+              setCheckinItems([
+                { label: "签到", ok: false, message: err instanceof Error ? err.message : "领取失败" },
+              ]);
             } finally {
               setClaimingCheckin(false);
             }
@@ -437,14 +443,21 @@ export function PowerPopover({
           style={{ borderColor: "rgba(217,119,6,0.35)", background: "rgba(245,158,11,0.08)", color: "#B45309" }}
         >
           <Gift size={13} className={claimingCheckin ? "animate-bounce" : ""} />
-          {claimingCheckin ? "正在一键领取 WorkBuddy 今日积分..." : "🎁 一键领今日积分（WorkBuddy 免开客户端）"}
+          {claimingCheckin ? "正在一键领取三家积分..." : "🎁 一键领今日积分（WorkBuddy · 豆包 · TRAE）"}
         </button>
-        {checkinMsg && (
+        {checkinItems && (
           <div
-            className="rounded-xl px-2.5 py-1.5 text-[11px]"
-            style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
+            className="space-y-1 rounded-xl border px-2.5 py-2 text-[10.5px]"
+            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
           >
-            {checkinMsg}
+            {checkinItems.map((it) => (
+              <div key={it.label} className="flex items-start gap-1.5 leading-snug">
+                <span className="shrink-0 font-semibold" style={{ color: it.ok ? "var(--hub-emerald)" : "var(--hub-warn)" }}>
+                  {it.ok ? "✓" : "!"} {it.label}:
+                </span>
+                <span style={{ color: "var(--hub-text-secondary)" }}>{it.message}</span>
+              </div>
+            ))}
           </div>
         )}
 

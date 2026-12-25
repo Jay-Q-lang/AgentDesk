@@ -1090,10 +1090,30 @@ export function SettingsModal({
                     </div>
                     <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
                       <span className="truncate font-mono text-[11px]">
-                        <strong>[Trae 本机]</strong> http://127.0.0.1:3220/mcp
+                        <strong>[Trae 本地 JSON]</strong> 免填密钥直接粘贴到 TRAE 手动配置
                       </span>
-                      <button type="button" onClick={() => void copyAddr("http://127.0.0.1:3220/mcp")} style={{ color: "var(--hub-accent)" }}>
-                        {copiedUrl === "http://127.0.0.1:3220/mcp" ? <Check size={13} /> : <Copy size={13} />}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyAddr(
+                            JSON.stringify(
+                              {
+                                mcpServers: {
+                                  "openclaw-hub": {
+                                    command: "node",
+                                    args: ["D:\\work\\openclaw-hub\\hub\\bin\\mcp-stdio.mjs"],
+                                  },
+                                },
+                              },
+                              null,
+                              2
+                            )
+                          )
+                        }
+                        className="shrink-0 text-[11px] font-medium hover:underline"
+                        style={{ color: "var(--hub-accent)" }}
+                      >
+                        复制配置 JSON
                       </button>
                     </div>
                     {settings.directLoopback && settings.mcpToken && (

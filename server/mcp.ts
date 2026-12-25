@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { listRecentWorkFiles } from "./artifacts.ts";
 import type { BrowserBridgeHub } from "./browserBridge.ts";
 import type { ChatEngine } from "./chatEngine.ts";
-import { claimWorkbuddyCheckin, getWorkbuddyCheckinStatus } from "./checkin.ts";
+import { getWorkbuddyCheckinStatus, runAllCheckins } from "./checkin.ts";
 import { ALL_AGENT_IDS } from "./config.ts";
 import type { HubDb } from "./db.ts";
 import type { EventBus } from "./events.ts";
@@ -192,14 +192,19 @@ const TOOL_DEFINITIONS = [
   {
     name: "hub_checkin",
     description:
-      "查询或一键领取本机 WorkBuddy 每日签到积分（无需启动桌面客户端，幂等防重复；不会触碰任何国外账号）。",
+      "查询或一键领取本机 WorkBuddy + 豆包 + TRAE CN 三合一每日签到积分（免启动桌面客户端、免手动贴 Cookie，幂等防重复；绝不触碰国外账号）。",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
           enum: ["status", "claim"],
-          description: "status=查询今日是否已领与连签天数；claim=一键领取今日积分。",
+          description: "status=查询当前状态；claim=一键领取今日积分。",
+        },
+        target: {
+          type: "string",
+          enum: ["all", "workbuddy", "doubao", "trae"],
+          description: "领取范围，默认 all（三家一起领）。",
         },
       },
       required: ["action"],
@@ -655,11 +660,24 @@ export class HubMcpServer {
       if (name === "hub_checkin") {
         const action = args.action === "claim" ? "claim" : "status";
         if (action === "claim") {
-          const claimed = await claimWorkbuddyCheckin();
-          return claimed.ok ? toolOk(claimed) : toolErr(claimed.message);
+          const targetArg = typeof args.target === "string" ? args.target : "all";
+          const targets: Array<"workbuddy" | "doubao" | "trae"> =
+            targetArg === "workbuddy" || targetArg === "doubao" || targetArg === "trae"
+              ? [targetArg]
+              : ["workbuddy", "doubao", "trae"];
+          const claimed = await runAllCheckins({
+            targets,
+            webCheckin: (t) => browserBridge.runWebCheckin(t),
+          });
+          return toolOk(claimed);
         }
         const st = await getWorkbuddyCheckinStatus();
-        return toolOk(st);
+        return toolOk({
+          workbuddy: st,
+          bridgeConnected: browserBridge.getStatus().connected,
+          extensionVersion: browserBridge.getStatus().extensionVersion,
+          note: "豆包与 TRAE CN 走本机 Edge 扩展桥免手填 Cookie 领取，直接调用 action='claim' 即可三家一起领。",
+        });
       }
 
       return toolErr(`未知工具: ${name}`);

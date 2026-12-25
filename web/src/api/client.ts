@@ -205,16 +205,36 @@ export const api = {
       };
       traeInstalled: boolean;
     }>("/api/checkin/status"),
-  claimCheckin: () =>
+  claimCheckin: (target: "all" | "workbuddy" | "doubao" | "trae" = "all") =>
     req<{
       ok: boolean;
-      claimedNow: boolean;
-      alreadyClaimed: boolean;
-      gainedCredits: number;
-      totalCredits: number;
-      streakDays: number;
       message: string;
-    }>("/api/checkin/claim", { method: "POST", body: "{}" }),
+      items: {
+        workbuddy: {
+          ok: boolean;
+          claimedNow: boolean;
+          alreadyClaimed: boolean;
+          gainedCredits: number;
+          totalCredits: number;
+          streakDays: number;
+          message: string;
+        };
+        doubao: {
+          ok: boolean;
+          claimedNow: boolean;
+          alreadyClaimed: boolean;
+          needsLogin?: boolean;
+          message: string;
+        };
+        trae: {
+          ok: boolean;
+          claimedNow: boolean;
+          alreadyClaimed: boolean;
+          needsLogin?: boolean;
+          message: string;
+        };
+      };
+    }>("/api/checkin/claim", { method: "POST", body: JSON.stringify({ target }) }),
   openInTrae: (conversationId: string) =>
     req<{ ok: boolean; workDir: string; error?: string }>("/api/workspace/open-trae", {
       method: "POST",

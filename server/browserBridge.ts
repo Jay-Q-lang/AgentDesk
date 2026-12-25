@@ -63,6 +63,17 @@ export class BrowserBridgeHub {
     string,
     (res: { ok: boolean; action?: string; error?: string; openProviders?: AgentId[] }) => void
   >();
+  private readonly pendingCheckin = new Map<
+    string,
+    (res: {
+      ok: boolean;
+      target: "doubao" | "trae";
+      claimedNow: boolean;
+      alreadyClaimed: boolean;
+      needsLogin?: boolean;
+      message: string;
+    }) => void
+  >();
   private readonly events: EventBus;
   private readonly getToken: () => string;
 
@@ -205,6 +216,28 @@ export class BrowserBridgeHub {
           action: typeof msg.action === "string" ? msg.action : undefined,
           error: typeof msg.error === "string" ? msg.error : undefined,
           openProviders: [...this.openProviders],
+        });
+      }
+      return;
+    }
+
+    if (type === "bridge:checkin-result" && typeof msg.id === "string") {
+      const resolver = this.pendingCheckin.get(msg.id);
+      if (resolver) {
+        this.pendingCheckin.delete(msg.id);
+        const target = msg.target === "trae" ? "trae" : "doubao";
+        resolver({
+          ok: Boolean(msg.ok),
+          target,
+          claimedNow: Boolean(msg.claimedNow),
+          alreadyClaimed: Boolean(msg.alreadyClaimed),
+          needsLogin: Boolean(msg.needsLogin),
+          message:
+            typeof msg.message === "string" && msg.message.trim()
+              ? msg.message.trim()
+              : msg.ok
+                ? "签到已完成"
+                : "网页签到失败",
         });
       }
       return;
@@ -411,6 +444,44 @@ export class BrowserBridgeHub {
         });
       });
       this.socket?.sendText(JSON.stringify({ type: "bridge:wake", id: reqId, provider }));
+    });
+  }
+
+  async runWebCheckin(target: "doubao" | "trae"): Promise<{
+    ok: boolean;
+    target: "doubao" | "trae";
+    claimedNow: boolean;
+    alreadyClaimed: boolean;
+    needsLogin?: boolean;
+    message: string;
+  }> {
+    const label = target === "doubao" ? "豆包" : "TRAE CN";
+    if (!this.socket?.isOpen) {
+      return {
+        ok: false,
+        target,
+        claimedNow: false,
+        alreadyClaimed: false,
+        message: `${label} 需通过 Edge 扩展桥免密领取，当前扩展桥未连接。`,
+      };
+    }
+    return new Promise((resolve) => {
+      const reqId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        this.pendingCheckin.delete(reqId);
+        resolve({
+          ok: false,
+          target,
+          claimedNow: false,
+          alreadyClaimed: false,
+          message: `${label} 签到超时（请先在 edge://extensions 点「重新加载」升级扩展到 1.1.4，并确认 Edge 已登录 ${target === "doubao" ? "www.doubao.com" : "www.trae.cn"}）`,
+        });
+      }, 25_000);
+      this.pendingCheckin.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.socket?.sendText(JSON.stringify({ type: "bridge:checkin", id: reqId, target }));
     });
   }
 
