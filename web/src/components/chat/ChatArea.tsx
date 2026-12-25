@@ -48,6 +48,7 @@ export function ChatArea({
   onReworkOrchestration,
   onStopOrchestration,
   onPickQuickMode,
+  onPickSuggestion,
 }: {
   conversation: Conversation | null;
   messages: Message[];
@@ -81,6 +82,7 @@ export function ChatArea({
   onReworkOrchestration: (orchId: string, subtaskId: string, note?: string) => void;
   onStopOrchestration: (orchId: string) => void;
   onPickQuickMode: (mode: ComposerMode) => void;
+  onPickSuggestion?: (prompt: string) => void;
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const onlineCount = agents.filter((a) => !a.locked && a.power === "on").length;
@@ -245,6 +247,7 @@ export function ChatArea({
               onRework={onReworkOrchestration}
               onStop={onStopOrchestration}
               onPreviewArtifact={onPreviewArtifact}
+              onPickSuggestion={onPickSuggestion}
             />
           ) : (
             <MessageBubble

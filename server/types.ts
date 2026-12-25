@@ -305,6 +305,7 @@ export interface OrchestrationVerdict {
   summary: string;
   lockedItems: string[];
   reworkItems: Array<{ subtaskId?: string; agentId?: AgentId; reason: string }>;
+  nextSuggestions?: Array<{ label: string; prompt: string }>;
 }
 
 export interface OrchestrationRun {

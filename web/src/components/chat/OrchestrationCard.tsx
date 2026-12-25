@@ -45,6 +45,7 @@ export function OrchestrationCard({
   onRework,
   onStop,
   onPreviewArtifact,
+  onPickSuggestion,
 }: {
   run: OrchestrationRun;
   agents: AgentConfig[];
@@ -53,6 +54,7 @@ export function OrchestrationCard({
   onRework: (orchId: string, subtaskId: string, note?: string) => void;
   onStop: (orchId: string) => void;
   onPreviewArtifact: (art: Artifact) => void;
+  onPickSuggestion?: (prompt: string) => void;
 }) {
   const [expandedAll, setExpandedAll] = useState(true);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
@@ -387,6 +389,27 @@ export function OrchestrationCard({
               <div className="mt-1 space-y-0.5 text-[11px]" style={{ color: "var(--hub-warn)" }}>
                 {run.verdict.reworkItems.map((rw, idx) => (
                   <div key={idx}>• 建议返工：{rw.reason}</div>
+                ))}
+              </div>
+            )}
+            {run.phase === "concluded" && run.verdict.nextSuggestions && run.verdict.nextSuggestions.length > 0 && onPickSuggestion && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5 border-t pt-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                {run.verdict.nextSuggestions.map((sug, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => onPickSuggestion(sug.prompt)}
+                    title={sug.prompt}
+                    className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors hover:brightness-95"
+                    style={{
+                      borderColor: "var(--hub-accent)",
+                      background: "var(--hub-surface)",
+                      color: "var(--hub-accent)",
+                    }}
+                  >
+                    <span>✨</span>
+                    <span>{sug.label}</span>
+                  </button>
                 ))}
               </div>
             )}

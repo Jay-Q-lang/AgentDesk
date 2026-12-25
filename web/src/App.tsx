@@ -706,6 +706,7 @@ export function App() {
               }}
               onStopOrchestration={(orchId) => void api.stopOrchestration(orchId)}
               onPickQuickMode={setComposerMode}
+              onPickSuggestion={(prompt) => void handleStartCaptain(prompt)}
             />
             </Suspense>
 

@@ -113,6 +113,7 @@ export function parseVerdictJson(raw: string): OrchestrationVerdict | null {
       summary?: unknown;
       lockedItems?: unknown;
       reworkItems?: unknown;
+      nextSuggestions?: unknown;
     };
     const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
     const lockedItems = Array.isArray(obj.lockedItems)
@@ -127,7 +128,17 @@ export function parseVerdictJson(raw: string): OrchestrationVerdict | null {
             reason: typeof x.reason === "string" ? x.reason : "需调整",
           }))
       : [];
-    return { summary, lockedItems, reworkItems };
+    const nextSuggestions = Array.isArray(obj.nextSuggestions)
+      ? obj.nextSuggestions
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((x) => ({
+            label: typeof x.label === "string" ? x.label.trim() : "",
+            prompt: typeof x.prompt === "string" ? x.prompt.trim() : "",
+          }))
+          .filter((x) => x.label.length > 0 && x.prompt.length > 0)
+          .slice(0, 4)
+      : undefined;
+    return { summary, lockedItems, reworkItems, nextSuggestions: nextSuggestions?.length ? nextSuggestions : undefined };
   } catch {
     return null;
   }
@@ -525,12 +536,15 @@ export class LeadOrchestrator {
       return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}`;
     });
 
+    const MAX_AUTO_REWORK_ROUNDS = 3;
     const verdictPrompt = this.chatEngine.buildContextPrompt(conv, run.facilitatorId, "chat_only", {
       extraInstruction: [
-        `你是主理人，本轮并发子任务已全部交卷，请你做最终验收并明确区分「哪些已通过锁定不动」与「哪些需要定向返工」：`,
+        `你是主理人，本轮（第 ${run.round} 轮）并发子任务已全部交卷，请你做严格验收并明确区分「哪些已通过锁定不动」与「哪些必须定向返工」：`,
         `总目标：${run.goal}`,
         `成员交卷情况：\n${reportLines.join("\n")}`,
-        `请给出精炼清晰的总结，并在末尾附带 JSON：\n\`\`\`verdict-json\n{"summary":"一句话总验收结论","lockedItems":["已通过不用重改的项"],"reworkItems":[{"subtaskId":"如需返工填ID","agentId":"成员id","reason":"为什么重改"}]}\n\`\`\``,
+        `【自动闭环规则】只要你在 reworkItems 里列出了需要返工的项（且未达到第 ${MAX_AUTO_REWORK_ROUNDS} 轮上限），系统会自动把你的返工指令派给对应干将并再次复核，直到达标再交差！所以如果已经达标、无需再改，请把 reworkItems 留空 []。`,
+        `【智能追问与快捷建议】请在 nextSuggestions 里站在用户角度揣测下一步意图，或针对可选方向给出 2~3 个可点击的快捷选项按钮（label 简短易懂，prompt 为点下后发给主理人的完整指令）。`,
+        `请给出精炼清晰的总结，并在末尾附带 JSON：\n\`\`\`verdict-json\n{"summary":"一句话总验收结论","lockedItems":["已通过不用重改的项"],"reworkItems":[{"subtaskId":"如需返工填ID","agentId":"成员id","reason":"精准返工指令"}],"nextSuggestions":[{"label":"简短建议按钮","prompt":"点下后发给主理人的完整指令"}]}\n\`\`\``,
       ].join("\n\n"),
     });
 
@@ -562,10 +576,50 @@ export class LeadOrchestrator {
         })),
     };
 
-    const reworkIdSet = new Set(parsedVerdict.reworkItems.map((r) => r.subtaskId).filter(Boolean));
+    const reworkReasonsBySubtask = new Map<string, string>();
+    for (const rw of parsedVerdict.reworkItems) {
+      const matched =
+        (rw.subtaskId ? run.subtasks.find((s) => s.id === rw.subtaskId) : undefined) ??
+        (rw.agentId ? run.subtasks.find((s) => s.agentId === rw.agentId) : undefined);
+      if (matched) {
+        const prev = reworkReasonsBySubtask.get(matched.id);
+        reworkReasonsBySubtask.set(matched.id, prev ? `${prev}；${rw.reason}` : rw.reason);
+      }
+    }
+
+    // Automatic closed-loop rework: don't stop halfway when Captain finds defects!
+    if (
+      reworkReasonsBySubtask.size > 0 &&
+      run.round < MAX_AUTO_REWORK_ROUNDS &&
+      !this.stoppedIds.has(orchId)
+    ) {
+      const nextRound = run.round + 1;
+      const nextSubtasks = run.subtasks.map((s) => {
+        const reason = reworkReasonsBySubtask.get(s.id);
+        if (reason) {
+          return {
+            ...s,
+            status: "pending" as const,
+            locked: false,
+            instructions: `${s.instructions}\n【主理人第 ${nextRound} 轮自动返工指令】${reason}`,
+          };
+        }
+        return { ...s, locked: s.status === "done" && s.conflictPaths.length === 0 };
+      });
+
+      const looping = this.db.updateOrchestration(orchId, {
+        round: nextRound,
+        phase: "executing",
+        subtasks: nextSubtasks,
+        verdict: parsedVerdict,
+      })!;
+      this.emit(looping);
+      return this.executeAndReview(orchId, new Set(reworkReasonsBySubtask.keys()));
+    }
+
     const finalSubtasks = run.subtasks.map((s) => ({
       ...s,
-      locked: s.status === "done" && !reworkIdSet.has(s.id) && s.conflictPaths.length === 0,
+      locked: s.status === "done" && !reworkReasonsBySubtask.has(s.id) && s.conflictPaths.length === 0,
     }));
 
     const concluded = this.db.updateOrchestration(orchId, {
