@@ -118,6 +118,29 @@ export interface Project {
   updatedAt: string;
 }
 
+export interface StandingBot {
+  id: string;
+  name: string;
+  emoji: string;
+  description: string;
+  agentId: DomesticAgentId;
+  capability: AgentCapability;
+  conversationId: string;
+  workDir: string;
+  scheduleMinutes: number;
+  enabled: boolean;
+  lastRunAt?: string | null;
+  lastRunStatus?: "ok" | "error" | "skipped" | null;
+  lastRunSummary?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StandingBotDetail extends StandingBot {
+  soul: string;
+  memory: string;
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -299,6 +322,8 @@ export interface OrchestrationSubtask {
   conflictPaths: string[];
   durationMs?: number | null;
   locked?: boolean;
+  worktreeId?: string | null;
+  worktreeBranch?: string | null;
 }
 
 export interface OrchestrationVerdict {

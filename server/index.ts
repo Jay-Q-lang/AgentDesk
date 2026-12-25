@@ -15,6 +15,7 @@ import {
   validateWorkDir,
 } from "./artifacts.ts";
 import { AuthManager, checkCsrf, clientRateKey, isDirectLoopback, isHttpsRequest } from "./auth.ts";
+import { BOT_TEMPLATES, BotManager } from "./bots.ts";
 import { BROWSER_BRIDGE_AGENTS, BrowserBridgeHub } from "./browserBridge.ts";
 import { ChatEngine } from "./chatEngine.ts";
 import { detectTraeBinary, getWorkbuddyCheckinStatus, openDirInTrae, runAllCheckins } from "./checkin.ts";
@@ -264,6 +265,13 @@ export function createHubServer(options: HubServerOptions = {}) {
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
   const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator });
   const heartbeat = new HeartbeatService({ db, powerGate, events, chatEngine });
+  const bots = new BotManager({
+    botsRoot: path.join(dataDir, "bots"),
+    db,
+    powerGate,
+    events,
+    chatEngine,
+  });
   const mcpServer = new HubMcpServer({
     db,
     powerGate,
@@ -272,8 +280,10 @@ export function createHubServer(options: HubServerOptions = {}) {
     orchestrator,
     heartbeat,
     browserBridge,
+    bots,
   });
   heartbeat.start();
+  bots.startScheduler();
 
   const prewarmEnabled = !options.adapterResolver && process.env.HUB_DISABLE_PREWARM !== "1";
   const prewarmTimers: Array<ReturnType<typeof setTimeout>> = [];
@@ -769,6 +779,125 @@ export function createHubServer(options: HubServerOptions = {}) {
         }
         if (method === "DELETE") {
           db.deleteProject(projectId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // Standing Bots (Orca Bots style: SOUL.md + MEMORY.md + schedules)
+      if (pathname === "/api/bots" && method === "GET") {
+        sendJson(res, 200, { bots: bots.listBots(), templates: BOT_TEMPLATES });
+        return;
+      }
+      if (pathname === "/api/bots" && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "创建常驻 Bot 仅允许本机操作" });
+          return;
+        }
+        const body = await readJson<{
+          name?: string;
+          emoji?: string;
+          description?: string;
+          agentId?: "doubao" | "workbuddy" | "trae";
+          capability?: "chat_only" | "work_chat";
+          conversationId?: string;
+          workDir?: string;
+          scheduleMinutes?: number;
+          enabled?: boolean;
+          soul?: string;
+          memory?: string;
+        }>(req);
+        const cfg = powerGate.getConfig();
+        let safeDir = cfg.defaultWorkDir;
+        if (body.workDir?.trim()) {
+          try {
+            safeDir = ensureProjectWorkDir(body.workDir);
+          } catch (e) {
+            sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录无效或被禁止" });
+            return;
+          }
+        }
+        try {
+          const created = bots.createBot({
+            name: body.name?.trim() || "常驻助手",
+            emoji: body.emoji,
+            description: body.description,
+            agentId: body.agentId,
+            capability: body.capability,
+            conversationId: body.conversationId,
+            workDir: safeDir,
+            scheduleMinutes: body.scheduleMinutes,
+            enabled: body.enabled,
+            soul: body.soul,
+            memory: body.memory,
+          });
+          sendJson(res, 201, { bot: created });
+        } catch (e) {
+          sendJson(res, 400, { error: e instanceof Error ? e.message : "创建 Bot 失败" });
+        }
+        return;
+      }
+
+      const botRunMatch = /^\/api\/bots\/([^/]+)\/run$/.exec(pathname);
+      if (botRunMatch && method === "POST") {
+        const botId = decodeURIComponent(botRunMatch[1]);
+        try {
+          const result = await bots.runBot(botId, "manual");
+          sendJson(res, 200, result);
+        } catch (e) {
+          sendJson(res, 400, { error: e instanceof Error ? e.message : "执行 Bot 失败" });
+        }
+        return;
+      }
+
+      const botDetailMatch = /^\/api\/bots\/([^/]+)$/.exec(pathname);
+      if (botDetailMatch) {
+        const botId = decodeURIComponent(botDetailMatch[1]);
+        if (method === "PATCH") {
+          if (!isDirectLoopback(req)) {
+            sendJson(res, 403, { error: "修改常驻 Bot 仅允许本机操作" });
+            return;
+          }
+          const body = await readJson<{
+            name?: string;
+            emoji?: string;
+            description?: string;
+            agentId?: "doubao" | "workbuddy" | "trae";
+            capability?: "chat_only" | "work_chat";
+            conversationId?: string;
+            workDir?: string;
+            scheduleMinutes?: number;
+            enabled?: boolean;
+            soul?: string;
+            memory?: string;
+          }>(req);
+          let nextDir: string | undefined;
+          if (body.workDir !== undefined && body.workDir.trim()) {
+            try {
+              nextDir = ensureProjectWorkDir(body.workDir);
+            } catch (e) {
+              sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录无效或被禁止" });
+              return;
+            }
+          }
+          try {
+            const updated = bots.updateBot(botId, { ...body, workDir: nextDir });
+            if (!updated) {
+              sendJson(res, 404, { error: "Bot 不存在" });
+              return;
+            }
+            sendJson(res, 200, { bot: updated });
+          } catch (e) {
+            sendJson(res, 400, { error: e instanceof Error ? e.message : "修改 Bot 失败" });
+          }
+          return;
+        }
+        if (method === "DELETE") {
+          if (!isDirectLoopback(req)) {
+            sendJson(res, 403, { error: "删除常驻 Bot 仅允许本机操作" });
+            return;
+          }
+          bots.deleteBot(botId);
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -1752,6 +1881,7 @@ export function createHubServer(options: HubServerOptions = {}) {
   const close = async () => {
     for (const t of prewarmTimers) clearTimeout(t);
     heartbeat.stop();
+    bots.stopScheduler();
     effectiveAdapterResolver("doubao")?.closeAll?.();
     effectiveAdapterResolver("workbuddy")?.closeAll?.();
     browserBridge.close();

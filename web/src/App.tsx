@@ -25,6 +25,9 @@ const RightWorkspace = lazy(() =>
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
+const BotsModal = lazy(() =>
+  import("./components/BotsModal").then((m) => ({ default: m.BotsModal }))
+);
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -42,6 +45,11 @@ export function App() {
   const [powerOpen, setPowerOpen] = useState(false);
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true));
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [botsOpen, setBotsOpen] = useState(false);
+  const [requestedSubTab, setRequestedSubTab] = useState<{
+    tab: "room" | "files" | "review" | "tasks" | "skills";
+    seq: number;
+  } | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("agents");
   const [checkingIp, setCheckingIp] = useState(false);
   const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
@@ -511,6 +519,7 @@ export function App() {
         onPin={(id, pinned) => void api.patchConversation(id, { isPinned: pinned })}
         onBranch={(id) => void handleBranch(id)}
         onDelete={(id) => void api.deleteConversation(id)}
+        onOpenBots={() => setBotsOpen(true)}
         onOpenSettings={() => {
           setSettingsSection("agents");
           setSettingsOpen(true);
@@ -707,6 +716,11 @@ export function App() {
               onStopOrchestration={(orchId) => void api.stopOrchestration(orchId)}
               onPickQuickMode={setComposerMode}
               onPickSuggestion={(prompt) => void handleStartCaptain(prompt)}
+              onOpenReview={() => {
+                setRightOpen(true);
+                setActiveTabId("summary");
+                setRequestedSubTab({ tab: "review", seq: Date.now() });
+              }}
             />
             </Suspense>
 
@@ -765,6 +779,7 @@ export function App() {
             skills={hub.skills}
             openTabs={openTabs}
             activeTabId={activeTabId}
+            requestedSubTab={requestedSubTab}
             directLoopback={hub.directLoopback}
             onOpenArtifact={handleOpenArtifact}
             onCloseTab={handleCloseTab}
@@ -801,6 +816,21 @@ export function App() {
           )}
         </div>
       </div>
+
+      {botsOpen && (
+      <Suspense fallback={null}>
+        <BotsModal
+          open={botsOpen}
+          onClose={() => setBotsOpen(false)}
+          conversations={hub.conversations}
+          projects={hub.projects}
+          defaultWorkDir={hub.settings?.defaultWorkDir ?? "D:\\work\\openclaw-hub\\workspace"}
+          activeConversationId={hub.activeId}
+          directLoopback={hub.directLoopback}
+          onToast={hub.showToast}
+        />
+      </Suspense>
+      )}
 
       {settingsOpen && (
       <Suspense fallback={null}>

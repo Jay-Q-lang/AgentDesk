@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { ChatEngine } from "./chatEngine.ts";
 import { HubDb } from "./db.ts";
 import { EventBus } from "./events.ts";
 import type { ModeratorEngine } from "./moderator.ts";
 import { PowerGate } from "./powerGate.ts";
+import { createWorktree, getWorktreeDiff, inspectGitRepo } from "./worktree.ts";
 import type {
   AgentCapability,
   AgentId,
@@ -451,6 +453,10 @@ export class LeadOrchestrator {
     const recordedTurnFiles = new Set<string>();
     const toRun = run.subtasks.filter((st) => (!onlySubtaskIds ? st.status !== "done" || !st.locked : onlySubtaskIds.has(st.id)));
 
+    // Auto-detect Git repo: if initialized with commits, isolate every work_chat worker in its own Git Worktree!
+    const gitInfo = await inspectGitRepo(conv.workDir).catch(() => null);
+    const canIsolateWorktree = Boolean(gitInfo?.isGitRepo && gitInfo.hasCommits && gitInfo.repoRoot);
+
     // Build other agents' ownedPaths so each worker knows what NOT to touch
     const otherOwnedBySubtask = (selfId: string): string[] =>
       run!.subtasks.filter((s) => s.id !== selfId).flatMap((s) => s.ownedPaths);
@@ -467,13 +473,56 @@ export class LeadOrchestrator {
     await Promise.all(
       toRun.map(async (st) => {
         if (this.stoppedIds.has(orchId)) return;
-        updateSubtask(st.id, { status: "running", conflictPaths: [] });
+
+        let workDirOverride: string | undefined;
+        let activeWorktreeId = st.worktreeId ?? null;
+        let activeWorktreeBranch = st.worktreeBranch ?? null;
+
+        if (canIsolateWorktree && st.capability === "work_chat" && gitInfo?.repoRoot) {
+          const existingWt = activeWorktreeId ? this.db.getWorktree(activeWorktreeId) : null;
+          if (existingWt && existingWt.status === "active" && fs.existsSync(existingWt.worktreePath)) {
+            workDirOverride = existingWt.worktreePath;
+            activeWorktreeBranch = existingWt.branch;
+          } else {
+            try {
+              const created = await createWorktree({
+                repoDir: gitInfo.repoRoot,
+                agentId: st.agentId,
+                title: st.title,
+              });
+              const wtRec = this.db.insertWorktree({
+                id: created.id,
+                conversationId: conv.id,
+                agentId: st.agentId,
+                title: st.title,
+                repoDir: created.repoDir,
+                worktreePath: created.worktreePath,
+                branch: created.branch,
+                baseBranch: created.baseBranch,
+              });
+              this.events.publish({ type: "worktree.upsert", worktree: wtRec });
+              workDirOverride = wtRec.worktreePath;
+              activeWorktreeId = wtRec.id;
+              activeWorktreeBranch = wtRec.branch;
+            } catch {
+              // Fall back gracefully to shared workDir if worktree creation fails
+            }
+          }
+        }
+
+        updateSubtask(st.id, {
+          status: "running",
+          conflictPaths: [],
+          worktreeId: activeWorktreeId,
+          worktreeBranch: activeWorktreeBranch,
+        });
 
         const forbiddenOthers = otherOwnedBySubtask(st.id);
         const boundaryNote = [
           `【主理人派发子任务】${st.title}`,
           `【你的角色】${st.role === "critic" ? "复核挑刺官 (Critic)" : st.role === "thinker" ? "方案智囊" : "执行干将"}`,
           `【具体要求】${st.instructions}`,
+          workDirOverride ? `【独立 Git 沙箱分支】${activeWorktreeBranch}（工作目录已自动隔离，放心修改并自测，不会污染主干）` : "",
           st.ownedPaths.length > 0 ? `【允许你负责修改的文件范围】${st.ownedPaths.join(", ")}` : "",
           forbiddenOthers.length > 0 ? `【禁止修改以下由其他成员负责的文件】${forbiddenOthers.join(", ")}` : "",
         ]
@@ -493,6 +542,7 @@ export class LeadOrchestrator {
             agentId: st.agentId,
             prompt,
             capabilityOverride: st.capability,
+            workDirOverride,
             attachmentPaths: orchAttach,
             recordedTurnFiles,
           });
@@ -500,8 +550,9 @@ export class LeadOrchestrator {
           const arts = this.db.listArtifacts(conv.id).filter((a) => a.messageId === msg.id);
           // Out-of-bounds conflict detection against other subtasks' ownedPaths
           const conflictPaths: string[] = [];
+          const checkRoot = workDirOverride || conv.workDir;
           for (const art of arts) {
-            if (forbiddenOthers.length > 0 && matchesOwnedPath(art.path, forbiddenOthers, conv.workDir)) {
+            if (forbiddenOthers.length > 0 && matchesOwnedPath(art.path, forbiddenOthers, checkRoot)) {
               conflictPaths.push(art.name);
             }
           }
@@ -526,15 +577,35 @@ export class LeadOrchestrator {
 
     if (this.stoppedIds.has(orchId)) return this.db.getOrchestration(orchId)!;
 
-    // Phase 3: Captain reviews concurrent results & outputs locked vs rework verdict
+    // Phase 3: Captain / Brain reviews concurrent results + REAL git diffs from sandboxes!
     run = this.db.updateOrchestration(orchId, { phase: "reviewing" })!;
     this.emit(run);
 
-    const reportLines = run.subtasks.map((st) => {
-      const name = this.powerGate.getAgent(st.agentId).name;
-      const conflictNote = st.conflictPaths.length ? ` ⚠️越界冲突文件: ${st.conflictPaths.join(", ")}` : "";
-      return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}`;
-    });
+    const reportLines = await Promise.all(
+      run.subtasks.map(async (st) => {
+        const name = this.powerGate.getAgent(st.agentId).name;
+        const conflictNote = st.conflictPaths.length ? ` ⚠️越界冲突文件: ${st.conflictPaths.join(", ")}` : "";
+        let diffBlock = "";
+        if (st.worktreeId) {
+          const wt = this.db.getWorktree(st.worktreeId);
+          if (wt && wt.status === "active" && fs.existsSync(wt.worktreePath)) {
+            try {
+              const d = await getWorktreeDiff(wt.worktreePath, wt.baseBranch);
+              if (!d.clean) {
+                const fileList = d.files.map((f) => `${f.path}(+${f.additions}/-${f.deletions})`).join(", ");
+                const excerpt = d.rawDiff.slice(0, 3500);
+                diffBlock = `\n  [真实 Git 沙箱 Diff · 分支 ${wt.branch} · 改动: ${fileList}]\n\`\`\`diff\n${excerpt}${d.rawDiff.length > 3500 ? "\n... (diff 已截断)" : ""}\n\`\`\``;
+              } else {
+                diffBlock = `\n  [Git 沙箱 ${wt.branch} 当前无代码改动]`;
+              }
+            } catch {
+              // ignore diff failure
+            }
+          }
+        }
+        return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}${diffBlock}`;
+      })
+    );
 
     const MAX_AUTO_REWORK_ROUNDS = 8;
     const verdictPrompt = this.chatEngine.buildContextPrompt(conv, run.facilitatorId, "chat_only", {

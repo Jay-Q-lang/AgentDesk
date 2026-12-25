@@ -10,6 +10,7 @@ import { PowerGate } from "../server/powerGate.ts";
 import { ChatEngine } from "../server/chatEngine.ts";
 import { ModeratorEngine } from "../server/moderator.ts";
 import { LeadOrchestrator, parsePlanJson, parseVerdictJson } from "../server/orchestrator.ts";
+import { initGitRepo } from "../server/worktree.ts";
 import type { CliAdapter } from "../server/adapters/types.ts";
 import type { AgentId } from "../server/types.ts";
 
@@ -332,6 +333,83 @@ test("LeadOrchestrator marks phase=error instead of silently running fake work s
     assert.equal(run.phase, "error");
     assert.equal(run.errorText, "模拟上游错误");
     assert.equal(workerCalled, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("LeadOrchestrator auto-isolates work_chat subtasks in Git Worktree, feeds real diff to Captain, auto-reworks in same sandbox, and returns nextSuggestions", async () => {
+  let reviewRound = 0;
+  const workerCwds: string[] = [];
+  const verdictPrompts: string[] = [];
+
+  const env = setup({
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ prompt, onEvent }) => {
+        if (prompt.includes("plan-json")) {
+          onEvent({
+            type: "done",
+            finalText: `\`\`\`plan-json\n{"intent":"work","subtasks":[{"agentId":"workbuddy","role":"executor","capability":"work_chat","title":"实现工具函数","instructions":"写 util.txt","ownedPaths":["util.txt"]}]}\n\`\`\``,
+          });
+        } else if (prompt.includes("verdict-json")) {
+          reviewRound += 1;
+          verdictPrompts.push(prompt);
+          if (reviewRound === 1) {
+            onEvent({
+              type: "done",
+              finalText: `\`\`\`verdict-json\n{"summary":"发现少了一行注释，自动返工","lockedItems":[],"reworkItems":[{"agentId":"workbuddy","reason":"补上 v2 标记"}]}\n\`\`\``,
+            });
+          } else {
+            onEvent({
+              type: "done",
+              finalText: `\`\`\`verdict-json\n{"summary":"第 2 轮复核全部通过","lockedItems":["实现工具函数"],"reworkItems":[],"nextSuggestions":[{"label":"一键合并到主干","prompt":"请帮我把沙箱合并到主干"}]}\n\`\`\``,
+            });
+          }
+        }
+      },
+    },
+    workbuddy: {
+      id: "workbuddy",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ cwd, prompt, onEvent }) => {
+        workerCwds.push(cwd);
+        const content = prompt.includes("补上 v2 标记") ? "hello v2\n" : "hello v1\n";
+        fs.writeFileSync(path.join(cwd, "util.txt"), content, "utf8");
+        onEvent({ type: "done", finalText: `已写入 ${content.trim()}` });
+      },
+    },
+  });
+
+  try {
+    // Initialize a real Git repo in workDir
+    fs.writeFileSync(path.join(env.workDir, "README.md"), "# demo\n", "utf8");
+    const initRes = await initGitRepo(env.workDir);
+    assert.equal(initRes.isGitRepo, true);
+    assert.equal(initRes.hasCommits, true);
+
+    const run = await env.orch.start("hall", {
+      facilitatorId: "doubao",
+      goal: "写一个 util.txt 并验收",
+      requireApproval: false,
+    });
+
+    assert.equal(run.phase, "concluded");
+    assert.equal(run.round, 2);
+    assert.equal(workerCwds.length, 2);
+    // Worker ran in isolated worktree (NOT main workDir), and Round 2 reused the EXACT same worktree!
+    assert.notEqual(path.resolve(workerCwds[0]), path.resolve(env.workDir));
+    assert.equal(path.resolve(workerCwds[0]), path.resolve(workerCwds[1]));
+    // Main branch stayed clean!
+    assert.equal(fs.existsSync(path.join(env.workDir, "util.txt")), false);
+    // Real git diff was fed into Captain reviewer in both rounds!
+    assert.ok(verdictPrompts[0].includes("hello v1"));
+    assert.ok(verdictPrompts[1].includes("hello v2"));
+    // Subtask carries worktreeId + worktreeBranch, and verdict carries nextSuggestions!
+    assert.ok(run.subtasks[0].worktreeId);
+    assert.ok(run.subtasks[0].worktreeBranch);
+    assert.equal(run.verdict?.nextSuggestions?.[0]?.label, "一键合并到主干");
   } finally {
     env.cleanup();
   }

@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { listRecentWorkFiles } from "./artifacts.ts";
+import type { BotManager } from "./bots.ts";
 import type { BrowserBridgeHub } from "./browserBridge.ts";
 import type { ChatEngine } from "./chatEngine.ts";
 import { getWorkbuddyCheckinStatus, runAllCheckins } from "./checkin.ts";
@@ -11,6 +13,7 @@ import { computeStalledTasks, type HeartbeatService } from "./heartbeat.ts";
 import type { LeadOrchestrator } from "./orchestrator.ts";
 import type { PowerGate } from "./powerGate.ts";
 import type { AgentId } from "./types.ts";
+import { getWorktreeDiff, inspectGitRepo } from "./worktree.ts";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"] as const;
 const MAX_SESSIONS = 128;
@@ -23,6 +26,7 @@ interface McpDeps {
   orchestrator: LeadOrchestrator;
   heartbeat: HeartbeatService;
   browserBridge: BrowserBridgeHub;
+  bots?: BotManager;
 }
 
 interface JsonRpcRequest {
@@ -208,6 +212,59 @@ const TOOL_DEFINITIONS = [
         },
       },
       required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hub_worktrees",
+    description: "查看指定话题绑定项目仓库的 Git 状态与所有并行隔离沙箱分支列表（只读，供远程代码审查）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        conversationId: {
+          type: "string",
+          description: "目标话题 ID，默认 'hall'。",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hub_worktree_diff",
+    description: "读取某个并行 Git 沙箱分支的真实红绿 Unified Diff 与改动文件列表（只读，用于远程代码验收与挑错）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        worktreeId: {
+          type: "string",
+          description: "沙箱 ID（可从 hub_worktrees 获取）。",
+        },
+      },
+      required: ["worktreeId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hub_list_bots",
+    description: "查看所有常驻自动化 Bot（SOUL.md + MEMORY.md + 定时计划 + 上次执行结果）。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hub_run_bot",
+    description: "立即触发某个常驻国内 Bot 执行一次巡检或任务（仅限已通电国内干将，绝不唤醒国外 AI）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        botId: {
+          type: "string",
+          description: "Bot ID（可从 hub_list_bots 获取）。",
+        },
+      },
+      required: ["botId"],
       additionalProperties: false,
     },
   },
@@ -677,6 +734,71 @@ export class HubMcpServer {
           bridgeConnected: browserBridge.getStatus().connected,
           extensionVersion: browserBridge.getStatus().extensionVersion,
           note: "豆包与 TRAE CN 走本机 Edge 扩展桥免手填 Cookie 领取，直接调用 action='claim' 即可三家一起领。",
+        });
+      }
+
+      if (name === "hub_worktrees") {
+        const convId = typeof args.conversationId === "string" && args.conversationId.trim() ? args.conversationId.trim() : "hall";
+        const conv = db.getConversation(convId);
+        if (!conv) return toolErr(`会话不存在: ${convId}`);
+        const git = await inspectGitRepo(conv.workDir);
+        const worktrees = db.listWorktrees(convId);
+        return toolOk({ conversationId: convId, workDir: conv.workDir, git, worktrees });
+      }
+
+      if (name === "hub_worktree_diff") {
+        const worktreeId = typeof args.worktreeId === "string" ? args.worktreeId.trim() : "";
+        if (!worktreeId) return toolErr("必须提供 worktreeId");
+        const wt = db.getWorktree(worktreeId);
+        if (!wt) return toolErr(`沙箱不存在: ${worktreeId}`);
+        if (wt.status !== "active" || !fs.existsSync(wt.worktreePath)) {
+          return toolOk({ worktree: wt, clean: true, note: "该沙箱已合并或清理，无活跃 Diff" });
+        }
+        const diff = await getWorktreeDiff(wt.worktreePath, wt.baseBranch);
+        return toolOk({
+          worktree: wt,
+          clean: diff.clean,
+          files: diff.files,
+          totalAdditions: diff.totalAdditions,
+          totalDeletions: diff.totalDeletions,
+          truncated: diff.truncated || diff.rawDiff.length > 16_000,
+          rawDiff: diff.rawDiff.slice(0, 16_000),
+        });
+      }
+
+      if (name === "hub_list_bots") {
+        const list = this.deps.bots?.listBots() ?? [];
+        return toolOk({
+          count: list.length,
+          bots: list.map((b) => ({
+            id: b.id,
+            name: b.name,
+            emoji: b.emoji,
+            description: b.description,
+            agentId: b.agentId,
+            capability: b.capability,
+            conversationId: b.conversationId,
+            workDir: b.workDir,
+            scheduleMinutes: b.scheduleMinutes,
+            enabled: b.enabled,
+            lastRunAt: b.lastRunAt,
+            lastRunStatus: b.lastRunStatus,
+            lastRunSummary: b.lastRunSummary,
+          })),
+        });
+      }
+
+      if (name === "hub_run_bot") {
+        if (!this.deps.bots) return toolErr("常驻 Bot 引擎未启用");
+        const botId = typeof args.botId === "string" ? args.botId.trim() : "";
+        if (!botId) return toolErr("必须提供 botId");
+        const res = await this.deps.bots.runBot(botId, "manual");
+        return toolOk({
+          ok: res.status !== "error",
+          status: res.status,
+          posted: res.posted,
+          summary: res.summary,
+          messageId: res.messageId ?? null,
         });
       }
 

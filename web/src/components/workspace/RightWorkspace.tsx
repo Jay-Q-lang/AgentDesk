@@ -59,6 +59,7 @@ export function RightWorkspace({
   skills,
   openTabs,
   activeTabId,
+  requestedSubTab,
   directLoopback,
   onOpenArtifact,
   onCloseTab,
@@ -90,6 +91,7 @@ export function RightWorkspace({
   skills: LocalSkill[];
   openTabs: Artifact[];
   activeTabId: string; // "summary" or artifact.id
+  requestedSubTab?: { tab: "room" | "files" | "review" | "tasks" | "skills"; seq: number } | null;
   directLoopback: boolean;
   onOpenArtifact: (art: Artifact) => void;
   onCloseTab: (artId: string) => void;
@@ -109,6 +111,9 @@ export function RightWorkspace({
 }) {
   const [fullscreen, setFullscreen] = useState(false);
   const [subTab, setSubTab] = useState<"room" | "files" | "review" | "tasks" | "skills">("room");
+  useEffect(() => {
+    if (requestedSubTab) setSubTab(requestedSubTab.tab);
+  }, [requestedSubTab]);
   const [activeWorktreeCount, setActiveWorktreeCount] = useState(0);
   const [addingMem, setAddingMem] = useState(false);
   const [memInput, setMemInput] = useState("");

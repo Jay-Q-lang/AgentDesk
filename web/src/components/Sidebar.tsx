@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  Bot,
   ChevronDown,
   ChevronRight,
   Folder,
@@ -45,6 +46,7 @@ export function Sidebar({
   onPin,
   onBranch,
   onDelete,
+  onOpenBots,
   onOpenSettings,
   onOpenDm,
   desktopOpen = true,
@@ -67,6 +69,7 @@ export function Sidebar({
   onPin: (id: string, pinned: boolean) => void;
   onBranch: (id: string) => void;
   onDelete: (id: string) => void;
+  onOpenBots: () => void;
   onOpenSettings: () => void;
   onOpenDm: (agentId: AgentId) => void;
   desktopOpen?: boolean;
@@ -601,27 +604,42 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Footer status & settings */}
+      {/* Footer status, Bots & settings */}
       <div
-        className="flex items-center justify-between border-t px-3 py-2.5 text-xs"
+        className="flex items-center justify-between border-t px-2.5 py-2.5 text-xs"
         style={{ borderColor: "var(--hub-border-subtle)" }}
       >
         <span className="inline-flex items-center gap-1.5 truncate text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
-          <span className="h-2 w-2 rounded-full" style={{ background: "var(--hub-emerald)" }} />
-          {hasTailscale ? "本地 · Tailscale" : "本地运行"}
+          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: "var(--hub-emerald)" }} />
+          <span className="truncate">{hasTailscale ? "本地 · Tailscale" : "本地运行"}</span>
         </span>
-        <button
-          type="button"
-          onClick={() => {
-            onOpenSettings();
-            onCloseMobile();
-          }}
-          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hub-surface-hover)]"
-          style={{ color: "var(--hub-text-secondary)" }}
-        >
-          <Settings size={14} />
-          设置
-        </button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenBots();
+              onCloseMobile();
+            }}
+            title="常驻自动化 Bots（SOUL.md + MEMORY.md）"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={{ color: "var(--hub-accent)" }}
+          >
+            <Bot size={14} />
+            Bots
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSettings();
+              onCloseMobile();
+            }}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={{ color: "var(--hub-text-secondary)" }}
+          >
+            <Settings size={14} />
+            设置
+          </button>
+        </div>
       </div>
     </aside>
   );

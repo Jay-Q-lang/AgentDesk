@@ -20,9 +20,20 @@ import type {
   OrchestrationRun,
   PolishMode,
   Project,
+  StandingBotDetail,
   TaskRun,
   WorktreeRecord,
 } from "../../../server/types";
+
+export interface BotTemplate {
+  key: string;
+  name: string;
+  emoji: string;
+  description: string;
+  capability: AgentCapability;
+  scheduleMinutes: number;
+  soul: string;
+}
 
 export interface LocalSkill {
   name: string;
@@ -345,6 +356,52 @@ export const api = {
     }),
   deleteProject: (id: string) =>
     req<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  listBots: () => req<{ bots: StandingBotDetail[]; templates: BotTemplate[] }>("/api/bots"),
+  createBot: (input: {
+    name: string;
+    emoji?: string;
+    description?: string;
+    agentId?: "doubao" | "workbuddy" | "trae";
+    capability?: AgentCapability;
+    conversationId?: string;
+    workDir: string;
+    scheduleMinutes?: number;
+    enabled?: boolean;
+    soul?: string;
+    memory?: string;
+  }) =>
+    req<{ bot: StandingBotDetail }>("/api/bots", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateBot: (
+    id: string,
+    patch: {
+      name?: string;
+      emoji?: string;
+      description?: string;
+      agentId?: "doubao" | "workbuddy" | "trae";
+      capability?: AgentCapability;
+      conversationId?: string;
+      workDir?: string;
+      scheduleMinutes?: number;
+      enabled?: boolean;
+      soul?: string;
+      memory?: string;
+    }
+  ) =>
+    req<{ bot: StandingBotDetail }>(`/api/bots/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteBot: (id: string) =>
+    req<{ ok: boolean }>(`/api/bots/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runBot: (id: string) =>
+    req<{ bot: StandingBotDetail; posted: boolean; status: string; summary: string; messageId?: string }>(
+      `/api/bots/${encodeURIComponent(id)}/run`,
+      { method: "POST", body: "{}" }
+    ),
 
   listConversations: () => req<{ conversations: Conversation[] }>("/api/conversations"),
   createConversation: (input: { title?: string; workDir?: string; isPinned?: boolean; projectId?: string } = {}) =>

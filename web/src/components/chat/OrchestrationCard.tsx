@@ -46,6 +46,7 @@ export function OrchestrationCard({
   onStop,
   onPreviewArtifact,
   onPickSuggestion,
+  onOpenReview,
 }: {
   run: OrchestrationRun;
   agents: AgentConfig[];
@@ -55,6 +56,7 @@ export function OrchestrationCard({
   onStop: (orchId: string) => void;
   onPreviewArtifact: (art: Artifact) => void;
   onPickSuggestion?: (prompt: string) => void;
+  onOpenReview?: () => void;
 }) {
   const [expandedAll, setExpandedAll] = useState(true);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
@@ -235,6 +237,15 @@ export function OrchestrationCard({
                   <span className="rounded-md px-1.5 py-0.5 text-[10px] font-medium" style={{ background: rm.bg, color: rm.color }}>
                     {rm.label}
                   </span>
+                  {st.worktreeBranch && (
+                    <span
+                      title={`独立 Git 沙箱分支：${st.worktreeBranch}`}
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium"
+                      style={{ background: "rgba(16, 185, 129, 0.12)", color: "#047857" }}
+                    >
+                      🌿 {st.worktreeBranch}
+                    </span>
+                  )}
                   <span
                     className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px]"
                     style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)", color: "var(--hub-text-secondary)" }}
@@ -433,6 +444,20 @@ export function OrchestrationCard({
         </div>
 
         <div className="flex items-center gap-2">
+          {run.subtasks.some((s) => Boolean(s.worktreeId)) && onOpenReview && (
+            <button
+              type="button"
+              onClick={onOpenReview}
+              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors hover:brightness-95"
+              style={{
+                borderColor: "rgba(16, 185, 129, 0.45)",
+                background: "rgba(16, 185, 129, 0.1)",
+                color: "#047857",
+              }}
+            >
+              🌿 审查 Diff / 合并
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
