@@ -5,13 +5,18 @@ import type {
   AgentPowerState,
   AgentRolePreset,
   Artifact,
+  BotSuggestion,
+  BotSuggestionStatus,
   BriefingSnapshot,
   BrowserBridgeStatus,
   Conversation,
+  DomesticAgentId,
   EgressIpInfo,
+  HorseRaceRun,
   LedgerTask,
   LedgerTaskStatus,
   Memory,
+  MemoryTidyResult,
   Message,
   ModelListResult,
   ModeratorConfig,
@@ -109,6 +114,7 @@ export interface ConversationDetail {
   memories: Memory[];
   tasks: TaskRun[];
   orchestrations: OrchestrationRun[];
+  races?: HorseRaceRun[];
   moderatorStatus: ModeratorStatus;
 }
 
@@ -558,6 +564,70 @@ export const api = {
   stopOrchestration: (orchId: string) =>
     req<{ orchestration: OrchestrationRun | null }>(`/api/orchestrations/${encodeURIComponent(orchId)}/stop`, {
       method: "POST",
+      body: "{}",
+    }),
+
+  // Orca-style Bot Suggestions & MEMORY.md Tidy-Up
+  tidyBotMemory: (botId: string) =>
+    req<MemoryTidyResult>(`/api/bots/${encodeURIComponent(botId)}/tidy-memory`, {
+      method: "POST",
+      body: "{}",
+    }),
+  listBotSuggestions: (params?: { conversationId?: string; botId?: string; status?: BotSuggestionStatus | "all" }) => {
+    const qs = new URLSearchParams();
+    if (params?.conversationId) qs.set("conversationId", params.conversationId);
+    if (params?.botId) qs.set("botId", params.botId);
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req<{ suggestions: BotSuggestion[] }>(`/api/bot-suggestions${suffix}`);
+  },
+  acceptBotSuggestion: (
+    id: string,
+    opts?: { facilitatorId?: AgentId; facilitatorModel?: string; facilitatorEffort?: string }
+  ) =>
+    req<{ ok: boolean; suggestion: BotSuggestion }>(`/api/bot-suggestions/${encodeURIComponent(id)}/accept`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }),
+  dismissBotSuggestion: (id: string, reason?: string) =>
+    req<{ ok: boolean; suggestion: BotSuggestion }>(`/api/bot-suggestions/${encodeURIComponent(id)}/dismiss`, {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
+    }),
+  deleteBotSuggestion: (id: string) =>
+    req<{ ok: boolean }>(`/api/bot-suggestions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Dual-Worker Horse Race (豆包 vs WorkBuddy)
+  startHorseRace: (
+    convId: string,
+    input: {
+      goal: string;
+      racers?: DomesticAgentId[];
+      judgeAgentId?: AgentId;
+      judgeModel?: string;
+      judgeEffort?: string;
+      verifyCommand?: string;
+      attachmentIds?: string[];
+    }
+  ) =>
+    req<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(convId)}/race`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  mergeRaceWinner: (raceId: string, agentId?: DomesticAgentId) =>
+    req<{ ok: boolean; race: HorseRaceRun; commitHash?: string; conflict?: boolean; error?: string }>(
+      `/api/races/${encodeURIComponent(raceId)}/merge`,
+      { method: "POST", body: JSON.stringify(agentId ? { agentId } : {}) }
+    ),
+  discardHorseRace: (raceId: string) =>
+    req<{ ok: boolean; race: HorseRaceRun }>(`/api/races/${encodeURIComponent(raceId)}/discard`, {
+      method: "POST",
+      body: "{}",
+    }),
+  stopHorseRace: (raceId: string) =>
+    req<{ ok: boolean; race: HorseRaceRun | null }>(`/api/races/${encodeURIComponent(raceId)}/stop`, {
+      method: "POST",
+      body: "{}",
     }),
 
   uploadFile: (convId: string, name: string, dataBase64: string) =>

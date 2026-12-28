@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useRef } from "react";
-import { Crown, GitBranch, Sparkles, Zap } from "lucide-react";
+import { Crown, Flag, GitBranch, Sparkles, Zap } from "lucide-react";
 import type {
   AgentConfig,
   Artifact,
   BriefingSnapshot,
   Conversation,
+  DomesticAgentId,
+  HorseRaceRun,
   LedgerTask,
   Message,
   OrchestrationRun,
 } from "../../../../server/types";
 import { BriefingCard } from "./BriefingCard";
 import type { ComposerMode } from "./Composer";
+import { HorseRaceCard } from "./HorseRaceCard";
 import { MessageBubble } from "./MessageBubble";
 import { OrchestrationCard } from "./OrchestrationCard";
 import { AgentBrandIcon } from "../PowerPopover";
@@ -19,6 +22,8 @@ export function ChatArea({
   conversation,
   messages,
   orchestrations,
+  races,
+  raceBusyId,
   artifacts,
   agents,
   briefing,
@@ -47,6 +52,9 @@ export function ChatArea({
   onApproveOrchestration,
   onReworkOrchestration,
   onStopOrchestration,
+  onMergeRaceWinner,
+  onDiscardRace,
+  onStopRace,
   onPickQuickMode,
   onPickSuggestion,
   onOpenReview,
@@ -54,6 +62,8 @@ export function ChatArea({
   conversation: Conversation | null;
   messages: Message[];
   orchestrations: OrchestrationRun[];
+  races: HorseRaceRun[];
+  raceBusyId?: string | null;
   artifacts: Artifact[];
   agents: AgentConfig[];
   briefing: BriefingSnapshot | null;
@@ -82,6 +92,9 @@ export function ChatArea({
   onApproveOrchestration: (orchId: string) => void;
   onReworkOrchestration: (orchId: string, subtaskId: string, note?: string) => void;
   onStopOrchestration: (orchId: string) => void;
+  onMergeRaceWinner: (raceId: string, agentId?: DomesticAgentId) => void | Promise<void>;
+  onDiscardRace: (raceId: string) => void | Promise<void>;
+  onStopRace: (raceId: string) => void;
   onPickQuickMode: (mode: ComposerMode) => void;
   onPickSuggestion?: (prompt: string) => void;
   onOpenReview?: () => void;
@@ -99,18 +112,23 @@ export function ChatArea({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, orchestrations.length, messages[messages.length - 1]?.content.length]);
+  }, [messages.length, orchestrations.length, races.length, messages[messages.length - 1]?.content.length]);
 
   const msgMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
 
-  // Merge messages and Grok-style Orchestration Cards cleanly in chronological order
+  // Merge messages, Orchestration Cards, and Horse Race Cards cleanly in chronological order
   const timeline = useMemo(() => {
-    const items: Array<{ kind: "msg"; at: string; msg: Message } | { kind: "orch"; at: string; run: OrchestrationRun }> = [
+    const items: Array<
+      | { kind: "msg"; at: string; msg: Message }
+      | { kind: "orch"; at: string; run: OrchestrationRun }
+      | { kind: "race"; at: string; race: HorseRaceRun }
+    > = [
       ...messages.map((msg) => ({ kind: "msg" as const, at: msg.createdAt, msg })),
       ...orchestrations.map((run) => ({ kind: "orch" as const, at: run.createdAt, run })),
+      ...races.map((race) => ({ kind: "race" as const, at: race.createdAt, race })),
     ];
     return items.sort((a, b) => a.at.localeCompare(b.at));
-  }, [messages, orchestrations]);
+  }, [messages, orchestrations, races]);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-6">
@@ -195,7 +213,7 @@ export function ChatArea({
               </div>
             )}
 
-            <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-3 text-left sm:grid-cols-2">
+            <div className="mt-6 grid w-full max-w-2xl grid-cols-1 gap-3 text-left sm:grid-cols-3">
               {[
                 {
                   mode: "chat" as const,
@@ -210,6 +228,13 @@ export function ChatArea({
                   color: "#D97706",
                   title: "主理人智能托管",
                   desc: "自动识别干活还是讨论：任务自动拆单防冲突，探讨自动多轮辩论并收口",
+                },
+                {
+                  mode: "race" as const,
+                  icon: Flag,
+                  color: "#059669",
+                  title: "免费双人赛马",
+                  desc: "豆包与 WorkBuddy 在双沙箱各自实现，自动跑实测门禁并推荐赢家一键合并",
                 },
               ].map((card) => {
                 const Icon = card.icon;
@@ -237,7 +262,7 @@ export function ChatArea({
           </div>
         )}
 
-        {/* Chronological stream of Messages & Grok Orchestration Cards */}
+        {/* Chronological stream of Messages, Orchestration Cards & Horse Race Cards */}
         {timeline.map((entry) =>
           entry.kind === "orch" ? (
             <OrchestrationCard
@@ -250,6 +275,17 @@ export function ChatArea({
               onStop={onStopOrchestration}
               onPreviewArtifact={onPreviewArtifact}
               onPickSuggestion={onPickSuggestion}
+              onOpenReview={onOpenReview}
+            />
+          ) : entry.kind === "race" ? (
+            <HorseRaceCard
+              key={`race-${entry.race.id}`}
+              race={entry.race}
+              agents={agents}
+              busy={raceBusyId === entry.race.id}
+              onMergeWinner={onMergeRaceWinner}
+              onDiscardAll={onDiscardRace}
+              onStop={onStopRace}
               onOpenReview={onOpenReview}
             />
           ) : (

@@ -145,6 +145,109 @@ export interface StandingBotDetail extends StandingBot {
   memory: string;
 }
 
+export type BotSuggestionStatus = "open" | "started" | "dismissed";
+
+export interface BotSuggestion {
+  id: string;
+  botId: string;
+  botName: string;
+  botEmoji: string;
+  conversationId: string;
+  workDir: string;
+  title: string;
+  why: string;
+  ask: string;
+  link?: string | null;
+  status: BotSuggestionStatus;
+  dismissReason?: string | null;
+  orchestrationId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryTidyOp {
+  op: "merge" | "retire" | "demote";
+  lines: string[];
+  replacement?: string;
+  reason?: string;
+}
+
+export interface MemoryTidyResult {
+  ok: boolean;
+  skippedReason?: string;
+  beforeCount: number;
+  afterCount: number;
+  appliedOps: number;
+  protectedCount: number;
+  memory: string;
+}
+
+export type HorseRacePhase =
+  | "preparing"
+  | "racing"
+  | "verifying"
+  | "judging"
+  | "concluded"
+  | "merged"
+  | "discarded"
+  | "error";
+
+export interface HorseRaceRacer {
+  agentId: DomesticAgentId;
+  worktreeId?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  baseBranch?: string | null;
+  status: "pending" | "running" | "done" | "error" | "stopped";
+  messageId?: string | null;
+  summary?: string | null;
+  errorText?: string | null;
+  durationMs?: number | null;
+  diffStats?: {
+    filesChanged: number;
+    additions: number;
+    deletions: number;
+    files: string[];
+  } | null;
+  verifyResult?: {
+    ok: boolean;
+    exitCode: number;
+    command: string;
+    outputExcerpt: string;
+    durationMs: number;
+    timedOut: boolean;
+  } | null;
+  score?: number | null;
+  pros?: string[];
+  cons?: string[];
+}
+
+export interface HorseRaceVerdict {
+  winnerAgentId: DomesticAgentId | null;
+  summary: string;
+  reason: string;
+  scores: Partial<Record<DomesticAgentId, { score: number; pros: string[]; cons: string[] }>>;
+}
+
+export interface HorseRaceRun {
+  id: string;
+  conversationId: string;
+  goal: string;
+  repoDir: string;
+  baseBranch: string;
+  verifyCommand?: string | null;
+  judgeAgentId: AgentId;
+  judgeModel?: string | null;
+  phase: HorseRacePhase;
+  racers: HorseRaceRacer[];
+  verdict?: HorseRaceVerdict | null;
+  mergedAgentId?: DomesticAgentId | null;
+  mergedCommitHash?: string | null;
+  errorText?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -387,4 +490,7 @@ export type HubEvent =
   | { type: "ledger.delete"; id: string }
   | { type: "briefing.updated"; briefing: BriefingSnapshot }
   | { type: "worktree.upsert"; worktree: WorktreeRecord }
+  | { type: "bot.suggestion.upsert"; suggestion: BotSuggestion }
+  | { type: "bot.suggestion.delete"; id: string }
+  | { type: "race.upsert"; race: HorseRaceRun }
   | { type: "notify"; title: string; body: string; conversationId?: string; kind: "heartbeat" | "briefing" | "stale" };

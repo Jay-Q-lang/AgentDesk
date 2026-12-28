@@ -24,6 +24,7 @@ import { HubDb } from "./db.ts";
 import { getAutostartStatus, sendDesktopNotification, setAutostartEnabled } from "./desktopNotify.ts";
 import { EventBus } from "./events.ts";
 import { HeartbeatService } from "./heartbeat.ts";
+import { HorseRaceEngine } from "./horseRace.ts";
 import { HubMcpServer } from "./mcp.ts";
 import { ModeratorEngine } from "./moderator.ts";
 import { discoverNetworkUrls } from "./network.ts";
@@ -46,6 +47,8 @@ import type {
   AgentId,
   AgentPowerState,
   AgentRolePreset,
+  BotSuggestionStatus,
+  DomesticAgentId,
   LedgerTaskStatus,
   ModeratorConfig,
   OrchestrationDefaults,
@@ -270,6 +273,14 @@ export function createHubServer(options: HubServerOptions = {}) {
   const heartbeat = new HeartbeatService({ db, powerGate, events, chatEngine });
   const bots = new BotManager({
     botsRoot: path.join(dataDir, "bots"),
+    db,
+    powerGate,
+    events,
+    chatEngine,
+    projectMemory,
+  });
+  const horseRace = new HorseRaceEngine({
+    storePath: path.join(dataDir, "races.json"),
     db,
     powerGate,
     events,
@@ -878,6 +889,143 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
+      const botTidyMatch = /^\/api\/bots\/([^/]+)\/tidy-memory$/.exec(pathname);
+      if (botTidyMatch && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "整理 Bot 记忆仅允许本机操作" });
+          return;
+        }
+        const botId = decodeURIComponent(botTidyMatch[1]);
+        try {
+          const result = await bots.tidyBotMemory(botId);
+          sendJson(res, 200, result);
+        } catch (e) {
+          sendJson(res, 400, { error: e instanceof Error ? e.message : "整理 MEMORY.md 失败" });
+        }
+        return;
+      }
+
+      // Orca-style Bot Suggestions Inbox (list / accept -> Captain / dismiss / delete)
+      if (pathname === "/api/bot-suggestions" && method === "GET") {
+        const convId = url.searchParams.get("conversationId") || undefined;
+        const botId = url.searchParams.get("botId") || undefined;
+        const rawStatus = url.searchParams.get("status");
+        const status: BotSuggestionStatus | "all" =
+          rawStatus === "open" || rawStatus === "started" || rawStatus === "dismissed" || rawStatus === "all"
+            ? rawStatus
+            : "all";
+        sendJson(res, 200, {
+          suggestions: bots.listSuggestions({ conversationId: convId, botId, status }),
+        });
+        return;
+      }
+
+      const sugAcceptMatch = /^\/api\/bot-suggestions\/([^/]+)\/accept$/.exec(pathname);
+      if (sugAcceptMatch && method === "POST") {
+        const sugId = decodeURIComponent(sugAcceptMatch[1]);
+        const sug = bots.suggestions.get(sugId);
+        if (!sug) {
+          sendJson(res, 404, { error: "建议不存在" });
+          return;
+        }
+        if (sug.status !== "open") {
+          sendJson(res, 409, { error: "该建议已处理，无需重复交办" });
+          return;
+        }
+        const targetConv = db.getConversation(sug.conversationId) ?? db.getConversation("hall");
+        if (!targetConv) {
+          sendJson(res, 404, { error: "目标话题不存在" });
+          return;
+        }
+        const body = await readJson<{
+          facilitatorId?: AgentId;
+          facilitatorModel?: string;
+          facilitatorEffort?: string;
+        }>(req).catch(() => ({} as { facilitatorId?: AgentId; facilitatorModel?: string; facilitatorEffort?: string }));
+        const cfg = powerGate.getConfig();
+        const online = powerGate.onlineAgentIds();
+        const facId =
+          body.facilitatorId && online.includes(body.facilitatorId)
+            ? body.facilitatorId
+            : online.includes(cfg.orchestration.defaultFacilitator)
+              ? cfg.orchestration.defaultFacilitator
+              : online[0];
+        if (!facId) {
+          sendJson(res, 403, { error: "当前没有在线 AI，请先在电源总闸启动成员", code: "AGENT_POWER_OFF" });
+          return;
+        }
+        powerGate.assertCallable(facId);
+        const inheritFacDefaults = facId === cfg.orchestration.defaultFacilitator;
+        const updated = bots.markSuggestionStarted(sug.id);
+        const goal = [
+          `[${sug.botEmoji} ${sug.botName} 建议] ${sug.title}`,
+          sug.why ? `依据：${sug.why}` : "",
+          `执行要求：${sug.ask}`,
+          sug.link ? `相关文件/路径：${sug.link}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        void orchestrator
+          .start(targetConv.id, {
+            facilitatorId: facId,
+            facilitatorModel:
+              typeof body.facilitatorModel === "string"
+                ? body.facilitatorModel
+                : inheritFacDefaults
+                  ? cfg.orchestration.facilitatorModel
+                  : undefined,
+            facilitatorEffort:
+              typeof body.facilitatorEffort === "string"
+                ? body.facilitatorEffort
+                : inheritFacDefaults
+                  ? cfg.orchestration.facilitatorEffort
+                  : undefined,
+            goal,
+            requireApproval: cfg.orchestration.requireApprovalBeforeDispatch,
+          })
+          .then((run) => {
+            if (run?.id) bots.markSuggestionStarted(sug.id, run.id);
+          })
+          .catch((err) => {
+            const rolledBack = bots.suggestions.updateStatus(sug.id, "open");
+            if (rolledBack) events.publish({ type: "bot.suggestion.upsert", suggestion: rolledBack });
+            events.publish({
+              type: "notify",
+              title: "建议交办启动失败",
+              body: err instanceof Error ? err.message : "主理人启动失败，建议已退回待处理",
+              conversationId: targetConv.id,
+              kind: "heartbeat",
+            });
+          });
+        sendJson(res, 202, { ok: true, suggestion: updated ?? sug });
+        return;
+      }
+
+      const sugDismissMatch = /^\/api\/bot-suggestions\/([^/]+)\/dismiss$/.exec(pathname);
+      if (sugDismissMatch && method === "POST") {
+        const sugId = decodeURIComponent(sugDismissMatch[1]);
+        const body = await readJson<{ reason?: string }>(req).catch(() => ({} as { reason?: string }));
+        const updated = bots.dismissSuggestion(sugId, body.reason);
+        if (!updated) {
+          sendJson(res, 404, { error: "建议不存在" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, suggestion: updated });
+        return;
+      }
+
+      const sugDeleteMatch = /^\/api\/bot-suggestions\/([^/]+)$/.exec(pathname);
+      if (sugDeleteMatch && method === "DELETE") {
+        const sugId = decodeURIComponent(sugDeleteMatch[1]);
+        const ok = bots.deleteSuggestion(sugId);
+        if (!ok) {
+          sendJson(res, 404, { error: "建议不存在" });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       const botDetailMatch = /^\/api\/bots\/([^/]+)$/.exec(pathname);
       if (botDetailMatch) {
         const botId = decodeURIComponent(botDetailMatch[1]);
@@ -984,6 +1132,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             memories: db.listMemories(id),
             tasks: db.listTasks(id),
             orchestrations: db.listOrchestrations(id),
+            races: horseRace.listRaces(id),
             moderatorStatus: moderator.getStatus(id),
           });
           return;
@@ -1250,6 +1399,133 @@ export function createHubServer(options: HubServerOptions = {}) {
         const orchId = decodeURIComponent(orchStopMatch[1]);
         const stopped = orchestrator.stop(orchId);
         sendJson(res, 200, { orchestration: stopped });
+        return;
+      }
+
+      // Free Dual-Worker Horse Race (豆包 vs WorkBuddy isolated worktrees + Verify Gate + Brain Judge)
+      const raceListMatch = /^\/api\/conversations\/([^/]+)\/races$/.exec(pathname);
+      if (raceListMatch && method === "GET") {
+        const convId = decodeURIComponent(raceListMatch[1]);
+        sendJson(res, 200, { races: horseRace.listRaces(convId) });
+        return;
+      }
+
+      const raceStartMatch = /^\/api\/conversations\/([^/]+)\/race$/.exec(pathname);
+      if (raceStartMatch && method === "POST") {
+        const convId = decodeURIComponent(raceStartMatch[1]);
+        if (!db.getConversation(convId)) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const body = await readJson<{
+          goal?: string;
+          racers?: DomesticAgentId[];
+          judgeAgentId?: AgentId;
+          judgeModel?: string;
+          judgeEffort?: string;
+          verifyCommand?: string;
+          attachmentIds?: string[];
+        }>(req);
+        const goal = String(body.goal ?? "").trim();
+        if (!goal) {
+          sendJson(res, 400, { error: "请输入双人赛马任务目标" });
+          return;
+        }
+        if (typeof body.verifyCommand === "string" && body.verifyCommand.trim() && !isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "自定义实测命令仅允许本机操作" });
+          return;
+        }
+        const requestedRacers =
+          Array.isArray(body.racers) && body.racers.length > 0
+            ? Array.from(
+                new Set(
+                  body.racers.filter(
+                    (r): r is DomesticAgentId => r === "doubao" || r === "workbuddy" || r === "trae"
+                  )
+                )
+              )
+            : undefined;
+        let onlineRacers: DomesticAgentId[];
+        try {
+          onlineRacers = horseRace.resolveRacers(requestedRacers);
+        } catch (e) {
+          sendJson(res, 403, {
+            error: e instanceof Error ? e.message : "双人赛马需要至少 2 位国内干将通电",
+            code: "AGENT_POWER_OFF",
+          });
+          return;
+        }
+        const attachmentIds = Array.isArray(body.attachmentIds)
+          ? body.attachmentIds.filter((aid): aid is string => typeof aid === "string" && aid.trim().length > 0)
+          : undefined;
+        const cfg = powerGate.getConfig();
+        const judgeAgentId =
+          body.judgeAgentId && isAgentId(body.judgeAgentId) ? body.judgeAgentId : cfg.orchestration.defaultFacilitator;
+        const inheritJudgeDefaults = judgeAgentId === cfg.orchestration.defaultFacilitator;
+        void horseRace
+          .startRace(convId, {
+            goal,
+            racers: onlineRacers,
+            judgeAgentId,
+            judgeModel:
+              typeof body.judgeModel === "string"
+                ? body.judgeModel
+                : inheritJudgeDefaults
+                  ? cfg.orchestration.facilitatorModel
+                  : undefined,
+            judgeEffort:
+              typeof body.judgeEffort === "string"
+                ? body.judgeEffort
+                : inheritJudgeDefaults
+                  ? cfg.orchestration.facilitatorEffort
+                  : undefined,
+            verifyCommand:
+              isDirectLoopback(req) && typeof body.verifyCommand === "string" ? body.verifyCommand : undefined,
+            attachmentIds,
+          })
+          .catch((err) => {
+            events.publish({
+              type: "notify",
+              title: "双人赛马启动失败",
+              body: err instanceof Error ? err.message : "双人赛马执行异常",
+              conversationId: convId,
+              kind: "heartbeat",
+            });
+          });
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      const raceMergeMatch = /^\/api\/races\/([^/]+)\/merge$/.exec(pathname);
+      if (raceMergeMatch && method === "POST") {
+        const raceId = decodeURIComponent(raceMergeMatch[1]);
+        const body = await readJson<{ agentId?: DomesticAgentId }>(req).catch(() => ({} as { agentId?: DomesticAgentId }));
+        try {
+          const result = await horseRace.mergeWinner(raceId, body.agentId);
+          sendJson(res, result.ok ? 200 : result.conflict ? 409 : 400, result);
+        } catch (e) {
+          sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : "合并赢家失败" });
+        }
+        return;
+      }
+
+      const raceDiscardMatch = /^\/api\/races\/([^/]+)\/discard$/.exec(pathname);
+      if (raceDiscardMatch && method === "POST") {
+        const raceId = decodeURIComponent(raceDiscardMatch[1]);
+        try {
+          const race = await horseRace.discardAll(raceId);
+          sendJson(res, 200, { ok: true, race });
+        } catch (e) {
+          sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : "丢弃赛马沙箱失败" });
+        }
+        return;
+      }
+
+      const raceStopMatch = /^\/api\/races\/([^/]+)\/stop$/.exec(pathname);
+      if (raceStopMatch && method === "POST") {
+        const raceId = decodeURIComponent(raceStopMatch[1]);
+        const stopped = horseRace.stopRace(raceId);
+        sendJson(res, 200, { ok: stopped, race: horseRace.getRace(raceId) });
         return;
       }
 

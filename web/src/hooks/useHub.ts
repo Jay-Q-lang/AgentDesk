@@ -3,9 +3,11 @@ import type {
   AgentConfig,
   AgentId,
   Artifact,
+  BotSuggestion,
   BriefingSnapshot,
   Conversation,
   EgressIpInfo,
+  HorseRaceRun,
   HubEvent,
   LedgerTask,
   Memory,
@@ -60,6 +62,8 @@ export function useHub() {
   const [briefing, setBriefing] = useState<BriefingSnapshot | null>(null);
   const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [orchestrations, setOrchestrations] = useState<OrchestrationRun[]>([]);
+  const [races, setRaces] = useState<HorseRaceRun[]>([]);
+  const [botSuggestions, setBotSuggestions] = useState<BotSuggestion[]>([]);
   const [moderatorStatus, setModeratorStatus] = useState<ModeratorStatus>({
     conversationId: "hall",
     running: false,
@@ -84,6 +88,7 @@ export function useHub() {
       setMemories(detail.memories);
       setTasks(detail.tasks);
       setOrchestrations(detail.orchestrations ?? []);
+      setRaces(detail.races ?? []);
       setModeratorStatus(detail.moderatorStatus);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "加载会话失败");
@@ -100,7 +105,7 @@ export function useHub() {
   }, []);
 
   const bootstrap = useCallback(async () => {
-    const [aRes, cRes, pRes, sRes, nRes, skRes, bRes, lRes, brRes] = await Promise.all([
+    const [aRes, cRes, pRes, sRes, nRes, skRes, bRes, lRes, brRes, sugRes] = await Promise.all([
       api.listAgents(),
       api.listConversations(),
       api.listProjects(),
@@ -110,6 +115,7 @@ export function useHub() {
       api.bridgeStatus(),
       api.listLedger("all"),
       api.getBriefing(),
+      api.listBotSuggestions({ status: "all" }).catch(() => ({ suggestions: [] })),
     ]);
     setAgents(aRes.agents);
     const sorted = sortConversations(cRes.conversations);
@@ -123,6 +129,7 @@ export function useHub() {
     setBridgeInfo(bRes);
     setLedgerTasks(lRes.items);
     setBriefing(brRes.briefing);
+    setBotSuggestions(sugRes.suggestions);
     if (sRes.directLoopback) {
       void api
         .getAutostartStatus()
@@ -299,6 +306,29 @@ export function useHub() {
           }
           return [...prev, parsed.orchestration];
         });
+      } else if (parsed.type === "race.upsert") {
+        if (parsed.race.conversationId !== activeIdRef.current) return;
+        setRaces((prev) => {
+          const idx = prev.findIndex((r) => r.id === parsed.race.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = parsed.race;
+            return copy;
+          }
+          return [...prev, parsed.race];
+        });
+      } else if (parsed.type === "bot.suggestion.upsert") {
+        setBotSuggestions((prev) => {
+          const idx = prev.findIndex((s) => s.id === parsed.suggestion.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = parsed.suggestion;
+            return copy;
+          }
+          return [parsed.suggestion, ...prev];
+        });
+      } else if (parsed.type === "bot.suggestion.delete") {
+        setBotSuggestions((prev) => prev.filter((s) => s.id !== parsed.id));
       } else if (parsed.type === "bridge.changed") {
         setBridgeInfo((prev) => (prev ? { ...prev, ...parsed.status } : null));
       } else if (parsed.type === "ledger.upsert") {
@@ -420,6 +450,8 @@ export function useHub() {
     setAutostart,
     refreshBriefing,
     orchestrations,
+    races,
+    botSuggestions,
     moderatorStatus,
     toast,
     showToast,

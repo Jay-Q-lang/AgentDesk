@@ -2,6 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { listRecentWorkFiles } from "./artifacts.ts";
+import {
+  applyMemoryTidyOps,
+  BotSuggestionStore,
+  buildMemoryTidyPrompt,
+  numberAndHashMemory,
+  parseBotSuggestions,
+  parseMemoryTidyOps,
+  stripBotSuggestionsBlock,
+  type BotSuggestionFilter,
+} from "./botSuggestions.ts";
 import type { ChatEngine } from "./chatEngine.ts";
 import type { HubDb } from "./db.ts";
 import { sendDesktopNotification } from "./desktopNotify.ts";
@@ -10,9 +20,11 @@ import type { PowerGate } from "./powerGate.ts";
 import type { ProjectMemoryStore } from "./projectMemory.ts";
 import type {
   AgentCapability,
+  BotSuggestion,
   BotTriggerEvent,
   DomesticAgentId,
   HubEvent,
+  MemoryTidyResult,
   StandingBot,
   StandingBotDetail,
 } from "./types.ts";
@@ -21,6 +33,7 @@ import { inspectGitRepo } from "./worktree.ts";
 const DOMESTIC_IDS: ReadonlySet<string> = new Set(["doubao", "workbuddy", "trae"]);
 const BOT_MEMORY_RE = /```bot-memory\s*([\s\S]*?)```/i;
 const MAX_MEMORY_BYTES = 32 * 1024;
+const AUTO_TIDY_THRESHOLD = 24;
 const TICK_INTERVAL_MS = 60_000;
 
 export interface BotTemplate {
@@ -127,6 +140,7 @@ export interface BotRunResult {
   status: "ok" | "error" | "skipped";
   summary: string;
   messageId?: string;
+  suggestions?: BotSuggestion[];
 }
 
 export interface BotManagerDeps {
@@ -156,6 +170,7 @@ function assertDomesticAgent(agentId: string): DomesticAgentId {
 }
 
 export class BotManager {
+  readonly suggestions: BotSuggestionStore;
   private readonly botsRoot: string;
   private readonly db: HubDb;
   private readonly powerGate: PowerGate;
@@ -163,6 +178,7 @@ export class BotManager {
   private readonly chatEngine: ChatEngine;
   private readonly projectMemory?: ProjectMemoryStore;
   private readonly runningIds = new Set<string>();
+  private readonly tidyingIds = new Set<string>();
   private readonly lastEventTriggerAt = new Map<string, number>();
   private timer: NodeJS.Timeout | null = null;
 
@@ -174,6 +190,7 @@ export class BotManager {
     this.chatEngine = deps.chatEngine;
     this.projectMemory = deps.projectMemory;
     fs.mkdirSync(this.botsRoot, { recursive: true });
+    this.suggestions = new BotSuggestionStore(this.botsRoot);
   }
 
   private botDir(id: string): string {
@@ -335,6 +352,150 @@ export class BotManager {
       next = next.slice(-MAX_MEMORY_BYTES);
     }
     fs.writeFileSync(memFile, next, "utf8");
+
+    if (process.env.HUB_DISABLE_PREWARM !== "1" && !this.tidyingIds.has(id)) {
+      const eligibleCount = numberAndHashMemory(next).entries.filter((e) => !e.protected).length;
+      if (eligibleCount >= AUTO_TIDY_THRESHOLD) {
+        const meta = this.readMeta(id);
+        if (meta && DOMESTIC_IDS.has(meta.agentId)) {
+          const agent = this.powerGate.getAgent(meta.agentId);
+          if (!agent.locked && agent.power === "on") {
+            void this.tidyBotMemory(id).catch(() => {});
+          }
+        }
+      }
+    }
+  }
+
+  listSuggestions(filter?: BotSuggestionFilter): BotSuggestion[] {
+    return this.suggestions.list(filter);
+  }
+
+  dismissSuggestion(id: string, reason?: string): BotSuggestion | null {
+    const updated = this.suggestions.updateStatus(id, "dismissed", { dismissReason: reason });
+    if (updated) {
+      this.events.publish({ type: "bot.suggestion.upsert", suggestion: updated });
+    }
+    return updated;
+  }
+
+  markSuggestionStarted(id: string, orchestrationId?: string): BotSuggestion | null {
+    const updated = this.suggestions.updateStatus(id, "started", { orchestrationId });
+    if (updated) {
+      this.events.publish({ type: "bot.suggestion.upsert", suggestion: updated });
+    }
+    return updated;
+  }
+
+  deleteSuggestion(id: string): boolean {
+    const removed = this.suggestions.remove(id);
+    if (removed) {
+      this.events.publish({ type: "bot.suggestion.delete", id });
+    }
+    return removed;
+  }
+
+  async tidyBotMemory(id: string): Promise<MemoryTidyResult> {
+    const bot = this.getBot(id);
+    if (!bot) {
+      return {
+        ok: false,
+        skippedReason: "Bot 不存在",
+        beforeCount: 0,
+        afterCount: 0,
+        appliedOps: 0,
+        protectedCount: 0,
+        memory: "",
+      };
+    }
+
+    assertDomesticAgent(bot.agentId);
+    const { prompt, eligibleCount, protectedCount } = buildMemoryTidyPrompt(bot.memory);
+
+    const agent = this.powerGate.getAgent(bot.agentId);
+    if (agent.locked || agent.power !== "on") {
+      return {
+        ok: false,
+        skippedReason: `${agent.name} 当前未通电，已跳过记忆整理（不会自动开启电源）`,
+        beforeCount: eligibleCount,
+        afterCount: eligibleCount,
+        appliedOps: 0,
+        protectedCount,
+        memory: bot.memory,
+      };
+    }
+
+    if (eligibleCount < 4) {
+      return {
+        ok: false,
+        skippedReason: "记忆条目较少（<4 条可整理项），无需压缩",
+        beforeCount: eligibleCount,
+        afterCount: eligibleCount,
+        appliedOps: 0,
+        protectedCount,
+        memory: bot.memory,
+      };
+    }
+
+    if (this.tidyingIds.has(bot.id)) {
+      return {
+        ok: false,
+        skippedReason: "该 Bot 正在整理记忆中，已跳过重复执行",
+        beforeCount: eligibleCount,
+        afterCount: eligibleCount,
+        appliedOps: 0,
+        protectedCount,
+        memory: bot.memory,
+      };
+    }
+
+    const conv = this.db.getConversation(bot.conversationId) ?? this.db.getConversation("hall");
+    const convId = conv?.id ?? bot.conversationId;
+
+    this.tidyingIds.add(bot.id);
+    try {
+      const silent = await this.chatEngine.runSilentPrompt({
+        conversationId: convId,
+        agentId: bot.agentId,
+        prompt,
+      });
+      if (silent.status !== "done") {
+        return {
+          ok: false,
+          skippedReason: silent.content.trim() || "记忆整理调用失败",
+          beforeCount: eligibleCount,
+          afterCount: eligibleCount,
+          appliedOps: 0,
+          protectedCount,
+          memory: bot.memory,
+        };
+      }
+
+      const ops = parseMemoryTidyOps(silent.content);
+      const res = applyMemoryTidyOps(bot.memory, ops);
+      if (res.ok && res.appliedOps > 0) {
+        const memFile = this.memoryPath(bot.id);
+        const latestDisk = fs.existsSync(memFile) ? fs.readFileSync(memFile, "utf8") : bot.memory;
+        if (latestDisk !== bot.memory && !latestDisk.startsWith(bot.memory)) {
+          return {
+            ok: false,
+            skippedReason: "整理期间 MEMORY.md 被手动修改，已放弃覆盖以保护你的最新改动",
+            beforeCount: res.beforeCount,
+            afterCount: res.beforeCount,
+            appliedOps: 0,
+            protectedCount: res.protectedCount,
+            memory: latestDisk,
+          };
+        }
+        const appendedTail = latestDisk.startsWith(bot.memory) ? latestDisk.slice(bot.memory.length) : "";
+        const finalMemory = res.memory + appendedTail;
+        fs.writeFileSync(memFile, finalMemory, "utf8");
+        return { ...res, memory: finalMemory };
+      }
+      return res;
+    } finally {
+      this.tidyingIds.delete(bot.id);
+    }
   }
 
   async runBot(
@@ -366,6 +527,7 @@ export class BotManager {
       const gitInfo = await inspectGitRepo(workDir).catch(() => null);
       const activeWts = this.db.listWorktrees(conv.id).filter((w) => w.status === "active");
       const sharedMem = this.projectMemory?.read(workDir)?.trim() || "";
+      const suggestionHistory = this.suggestions.buildHistoryPromptBlock(bot.id, workDir);
 
       const envBrief = [
         `【常驻 Bot 身份】${bot.emoji} ${bot.name}（触发方式：${reason === "manual" ? "用户手动立即执行" : reason === "event" ? "事件自动触发" : "定时自动巡检"}）`,
@@ -384,9 +546,11 @@ export class BotManager {
         "=== MEMORY.md（你的长期记忆）===",
         bot.memory.slice(-3000),
         sharedMem ? `\n=== 项目共享记忆（所有 Bot 与主理人共用）===\n${sharedMem.slice(-2500)}` : "",
+        suggestionHistory ? `\n${suggestionHistory}` : "",
         "",
+        "【建议箱结构化投递（推荐）】如果你发现了值得群主一键交办的可执行工作项（修 Bug、清理 TODO、补测试、代码审查、安全修复等），请把它们放进 ```bot-suggestions\\n[{\"title\":\"简短标题\",\"why\":\"发现原因与影响\",\"ask\":\"给主理人的具体执行指令\",\"link\":\"可选文件路径\"}]\\n``` 代码块中（每次最多 3 条）。它们会自动进入右侧「建议箱」生成一键卡片，不会刷屏聊天窗；定时巡检时若只需投递建议卡片，正文可留空或写 `NO_ACTION`。",
         reason !== "manual"
-          ? "【巡检铁律】如果经过检查发现没有值得打扰群主的新变化，请只输出 `NO_ACTION` 两个词（绝不刷屏）。如果有值得汇报的进展/风险/建议，请用清晰简洁的中文汇报，并在末尾可选附带 ```bot-memory\\n一行新的长期备忘\\n```（会自动同步到你的 MEMORY.md 与项目共享记忆）。"
+          ? "【巡检铁律】如果经过检查发现没有值得打扰群主的新变化，且没有新建议，请只输出 `NO_ACTION` 两个词（绝不刷屏）。如果有值得汇报的进展/风险/建议，请用清晰简洁的中文汇报，并在末尾可选附带 ```bot-memory\\n一行新的长期备忘\\n```（会自动同步到你的 MEMORY.md 与项目共享记忆）。"
           : "【执行要求】这是群主主动点「立即执行」触发的巡检/任务，请按 SOUL.md 认真检查并给出清晰、有干货的中文结果；如需沉淀长期记忆，可在末尾附带 ```bot-memory\\n一行新的长期备忘\\n```（会自动同步到你的 MEMORY.md 与项目共享记忆）。",
       ]
         .filter((s) => s !== undefined)
@@ -414,8 +578,41 @@ export class BotManager {
           this.appendMemory(bot.id, m[1].trim());
           this.projectMemory?.append(workDir, `${bot.emoji}${bot.name}`, m[1].trim());
         }
-        const cleaned = raw.replace(BOT_MEMORY_RE, "").trim();
+        const rawWithoutMemory = raw.replace(BOT_MEMORY_RE, "");
+        const parsedSug = parseBotSuggestions(rawWithoutMemory);
+        const addedSuggestions =
+          parsedSug.suggestions.length > 0
+            ? this.suggestions.addSuggestions(bot, parsedSug.suggestions)
+            : [];
+        for (const suggestion of addedSuggestions) {
+          this.events.publish({ type: "bot.suggestion.upsert", suggestion });
+        }
+
+        const cleaned = parsedSug.stripped.trim();
         if (!cleaned || /^NO_ACTION\b/i.test(cleaned)) {
+          if (addedSuggestions.length > 0) {
+            const titles = addedSuggestions.map((s) => s.title).join("；");
+            const summary = `新增 ${addedSuggestions.length} 条建议：${titles}`.slice(0, 140);
+            this.saveRunMeta(bot.id, "ok", summary);
+            const notifyBody = `新增 ${addedSuggestions.length} 条建议，点右侧「建议箱」一键处理`;
+            this.events.publish({
+              type: "notify",
+              title: `${bot.emoji} ${bot.name}`,
+              body: notifyBody,
+              conversationId: conv.id,
+              kind: "heartbeat",
+            });
+            if (this.powerGate.getConfig().desktopNotifications) {
+              sendDesktopNotification(`${bot.emoji} ${bot.name}`, notifyBody);
+            }
+            return {
+              bot: this.getBot(bot.id)!,
+              posted: false,
+              status: "ok",
+              summary,
+              suggestions: addedSuggestions,
+            };
+          }
           const summary = "定时巡检正常，无需打扰";
           this.saveRunMeta(bot.id, "ok", summary);
           return { bot: this.getBot(bot.id)!, posted: false, status: "ok", summary };
@@ -438,7 +635,14 @@ export class BotManager {
         if (this.powerGate.getConfig().desktopNotifications) {
           sendDesktopNotification(`${bot.emoji} ${bot.name}`, summary.slice(0, 90));
         }
-        return { bot: this.getBot(bot.id)!, posted: true, status: "ok", summary, messageId: bubble.id };
+        return {
+          bot: this.getBot(bot.id)!,
+          posted: true,
+          status: "ok",
+          summary,
+          messageId: bubble.id,
+          ...(addedSuggestions.length > 0 ? { suggestions: addedSuggestions } : {}),
+        };
       }
 
       let rawText = "";
@@ -454,17 +658,28 @@ export class BotManager {
           rawText = raw;
           const m = BOT_MEMORY_RE.exec(raw);
           if (m) extractedMemory = m[1].trim();
-          const cleaned = raw.replace(BOT_MEMORY_RE, "").trim();
+          const withoutMem = raw.replace(BOT_MEMORY_RE, "");
+          const cleaned = stripBotSuggestionsBlock(withoutMem, true).trim();
           if (!cleaned) return "";
           return `**${bot.emoji} [${bot.name}]**\n\n${cleaned}`;
         },
       });
 
-      const trimmedRaw = (rawText || msg.content).replace(BOT_MEMORY_RE, "").trim();
+      const rawWithoutMem = (rawText || msg.content).replace(BOT_MEMORY_RE, "");
+      const parsedSug = parseBotSuggestions(rawWithoutMem);
+      const trimmedRaw = parsedSug.stripped.trim();
       if (msg.status === "error") {
         const errSum = msg.errorText || "Bot 执行失败";
         this.saveRunMeta(bot.id, "error", errSum);
         return { bot: this.getBot(bot.id)!, posted: true, status: "error", summary: errSum, messageId: msg.id };
+      }
+
+      const addedSuggestions =
+        parsedSug.suggestions.length > 0
+          ? this.suggestions.addSuggestions(bot, parsedSug.suggestions)
+          : [];
+      for (const suggestion of addedSuggestions) {
+        this.events.publish({ type: "bot.suggestion.upsert", suggestion });
       }
 
       if (extractedMemory) {
@@ -472,14 +687,25 @@ export class BotManager {
         this.projectMemory?.append(workDir, `${bot.emoji}${bot.name}`, extractedMemory);
       }
 
-      const summary = trimmedRaw.replace(/\s+/g, " ").slice(0, 140) || "执行完成";
+      const summary =
+        trimmedRaw.replace(/\s+/g, " ").slice(0, 140) ||
+        (addedSuggestions.length > 0
+          ? `新增 ${addedSuggestions.length} 条建议：${addedSuggestions.map((s) => s.title).join("；")}`.slice(0, 140)
+          : "执行完成");
       this.saveRunMeta(bot.id, "ok", summary);
 
       if (this.powerGate.getConfig().desktopNotifications) {
         sendDesktopNotification(`${bot.emoji} ${bot.name}`, summary.slice(0, 90));
       }
 
-      return { bot: this.getBot(bot.id)!, posted: true, status: "ok", summary, messageId: msg.id };
+      return {
+        bot: this.getBot(bot.id)!,
+        posted: true,
+        status: "ok",
+        summary,
+        messageId: msg.id,
+        ...(addedSuggestions.length > 0 ? { suggestions: addedSuggestions } : {}),
+      };
     } finally {
       this.runningIds.delete(bot.id);
     }

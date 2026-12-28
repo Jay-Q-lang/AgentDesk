@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Crown,
+  Flag,
   Loader2,
   Maximize2,
   Mic,
@@ -36,7 +37,7 @@ import { AttachmentChip } from "./AttachmentChip";
 import { buildMentionOptions, MentionMenu, type MentionOption } from "./MentionMenu";
 import { filterSlashItems, SlashMenu, type SlashItem } from "./SlashMenu";
 
-export type ComposerMode = "chat" | "captain";
+export type ComposerMode = "chat" | "captain" | "race";
 
 export interface UploadingFile {
   tempId: string;
@@ -69,6 +70,7 @@ export function Composer({
   moderatorStatus,
   onSend,
   onStartCaptain,
+  onStartRace,
   onInterject,
   onConcludeModerator,
   onStopModerator,
@@ -99,6 +101,7 @@ export function Composer({
   moderatorStatus: ModeratorStatus;
   onSend: (text: string) => Promise<void>;
   onStartCaptain: (goal: string) => Promise<void>;
+  onStartRace: (goal: string) => Promise<void>;
   onInterject: (text: string, mode: "gentle" | "force") => Promise<void>;
   onConcludeModerator: () => void;
   onStopModerator: () => void;
@@ -295,11 +298,15 @@ export function Composer({
         await onInterject(trimmed, forceInterject ? "force" : "gentle");
       } else if (mode === "captain") {
         await onStartCaptain(trimmed);
+      } else if (mode === "race") {
+        await onStartRace(trimmed);
       } else {
         await onSend(trimmed);
       }
       setText("");
       setPrePolishText(null);
+    } catch {
+      // Error toast already surfaced by caller; preserve user's draft text
     } finally {
       setSending(false);
     }
@@ -384,7 +391,9 @@ export function Composer({
       ? "随时输入插话…"
       : mode === "captain"
         ? "把目标交给主理人…"
-        : "说点什么…（/ 技能 · @ 点名）";
+        : mode === "race"
+          ? "输入需求，让豆包和 WorkBuddy 在双沙箱同时赛马并自动实测打分…"
+          : "说点什么…（/ 技能 · @ 点名）";
 
   const hasAttachments = Boolean(activeSkill) || uploadingFiles.length > 0 || pendingUploads.length > 0;
 
@@ -549,24 +558,33 @@ export function Composer({
 
           <span className="mx-0.5 hidden h-4 w-px sm:inline-block" style={{ background: "var(--hub-border)" }} />
 
-          {/* Clean 2-Segment Mode Switcher: Direct Concurrent vs Smart Captain */}
+          {/* Clean 3-Segment Mode Switcher: Direct Concurrent vs Smart Captain vs Dual-Worker Horse Race */}
           <div className="inline-flex rounded-xl p-0.5 text-[11px]" style={{ background: "var(--hub-surface-soft)" }}>
             {(
               [
                 ["chat", "自由并发", Zap],
                 ["captain", "主理人托管", Crown],
+                ["race", "双人赛马", Flag],
               ] as const
             ).map(([k, label, Icon]) => {
               const on = mode === k;
+              const activeBg = k === "race" ? "#059669" : "var(--hub-accent)";
+              const activeShadow =
+                k === "race" ? "0 1px 3px rgba(5,150,105,0.28)" : "0 1px 3px rgba(47,107,255,0.28)";
               return (
                 <button
                   key={k}
                   type="button"
                   onClick={() => onModeChange(k)}
+                  title={
+                    k === "race"
+                      ? "豆包 + WorkBuddy 在两个独立 Git 沙箱同时实现同一需求，自动跑实测门禁并由大脑评分推荐赢家"
+                      : undefined
+                  }
                   className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-all"
                   style={
                     on
-                      ? { background: "var(--hub-accent)", color: "#fff", boxShadow: "0 1px 3px rgba(47,107,255,0.28)" }
+                      ? { background: activeBg, color: "#fff", boxShadow: activeShadow }
                       : { color: "var(--hub-text-secondary)" }
                   }
                 >
@@ -797,7 +815,7 @@ export function Composer({
             onClick={() => void submit(false)}
             title={sendShortcut === "ctrl_enter" ? "Ctrl+Enter 发送" : "Enter 发送（Shift+Enter 换行）"}
             className="inline-flex h-8 items-center gap-1.5 rounded-xl px-3.5 text-xs font-medium text-white transition-opacity disabled:opacity-35"
-            style={{ background: "var(--hub-accent)" }}
+            style={{ background: !moderatorStatus.running && mode === "race" ? "#059669" : "var(--hub-accent)" }}
           >
             <SendHorizontal size={13} />
             <span className="hidden sm:inline">
@@ -805,7 +823,9 @@ export function Composer({
                 ? "插话"
                 : mode === "captain"
                   ? "交主理人"
-                  : "发送"}
+                  : mode === "race"
+                    ? "发起赛马"
+                    : "发送"}
             </span>
           </button>
         </div>

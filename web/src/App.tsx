@@ -5,6 +5,8 @@ import type {
   AgentPowerState,
   AgentRolePreset,
   Artifact,
+  BotSuggestion,
+  DomesticAgentId,
   LedgerTask,
   Message,
   PolishMode,
@@ -53,6 +55,8 @@ export function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("agents");
   const [checkingIp, setCheckingIp] = useState(false);
   const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
+  const [raceBusyId, setRaceBusyId] = useState<string | null>(null);
+  const [suggestionBusyId, setSuggestionBusyId] = useState<string | null>(null);
 
   const [quoteMessage, setQuoteMessage] = useState<Message | null>(null);
   const [pendingUploads, setPendingUploads] = useState<Artifact[]>([]);
@@ -237,6 +241,103 @@ export function App() {
       hub.showToast("已交给主理人智能研判并调度");
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "启动主理人失败");
+    }
+  };
+
+  const handleStartRace = async (goal: string) => {
+    try {
+      await api.startHorseRace(hub.activeId, {
+        goal,
+        judgeAgentId: captainId,
+        judgeModel: captainModel || undefined,
+        judgeEffort: captainEffort || undefined,
+        attachmentIds: pendingUploads.map((u) => u.id),
+      });
+      setPendingUploads([]);
+      setQuoteMessage(null);
+      hub.showToast("🏁 已发枪！豆包与 WorkBuddy 正在双沙箱并发赛马，完成后自动实测打分");
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "发起双人赛马失败");
+      throw err;
+    }
+  };
+
+  const handleMergeRaceWinner = async (raceId: string, agentId?: DomesticAgentId) => {
+    setRaceBusyId(raceId);
+    try {
+      const res = await api.mergeRaceWinner(raceId, agentId);
+      if (res.ok) {
+        const who = hub.agents.find((a) => a.id === (agentId ?? res.race.mergedAgentId))?.name ?? "赢家";
+        hub.showToast(`🏆 已将 ${who} 方案合并进主干${res.commitHash ? ` (${res.commitHash})` : ""}，败者沙箱已自动清理`);
+      } else {
+        hub.showToast(res.error || "合并失败，沙箱已完整保留");
+      }
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "合并赢家失败");
+    } finally {
+      setRaceBusyId(null);
+    }
+  };
+
+  const handleDiscardRace = async (raceId: string) => {
+    setRaceBusyId(raceId);
+    try {
+      await api.discardHorseRace(raceId);
+      hub.showToast("已丢弃本次赛马的全部沙箱分支，主干未受任何影响");
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "丢弃赛马沙箱失败");
+    } finally {
+      setRaceBusyId(null);
+    }
+  };
+
+  const handleStopRace = (raceId: string) => {
+    void api
+      .stopHorseRace(raceId)
+      .then(() => hub.showToast("已请求停止本次双人赛马"))
+      .catch((e) => hub.showToast(e instanceof Error ? e.message : "停止失败"));
+  };
+
+  const handleAcceptSuggestion = async (suggestion: BotSuggestion) => {
+    setSuggestionBusyId(suggestion.id);
+    try {
+      await api.acceptBotSuggestion(suggestion.id, {
+        facilitatorId: captainId,
+        facilitatorModel: captainModel || undefined,
+        facilitatorEffort: captainEffort || undefined,
+      });
+      if (suggestion.conversationId && suggestion.conversationId !== hub.activeId) {
+        await hub.selectConversation(suggestion.conversationId);
+      }
+      hub.showToast(`▶ 已把「${suggestion.title}」一键交给主理人开始执行`);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "交办建议失败");
+      throw err;
+    } finally {
+      setSuggestionBusyId(null);
+    }
+  };
+
+  const handleDismissSuggestion = async (suggestion: BotSuggestion) => {
+    setSuggestionBusyId(suggestion.id);
+    try {
+      await api.dismissBotSuggestion(suggestion.id);
+      hub.showToast(`已忽略「${suggestion.title}」，Bot 后续巡检不会换个说法再提`);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "忽略建议失败");
+    } finally {
+      setSuggestionBusyId(null);
+    }
+  };
+
+  const handleDeleteSuggestion = async (id: string) => {
+    setSuggestionBusyId(id);
+    try {
+      await api.deleteBotSuggestion(id);
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "删除建议失败");
+    } finally {
+      setSuggestionBusyId(null);
     }
   };
 
@@ -640,6 +741,8 @@ export function App() {
               conversation={hub.activeConversation}
               messages={hub.messages}
               orchestrations={hub.orchestrations}
+              races={hub.races}
+              raceBusyId={raceBusyId}
               artifacts={hub.artifacts}
               agents={hub.agents}
               briefing={hub.briefing}
@@ -714,6 +817,9 @@ export function App() {
                   .catch((e) => hub.showToast(e instanceof Error ? e.message : "返工失败"));
               }}
               onStopOrchestration={(orchId) => void api.stopOrchestration(orchId)}
+              onMergeRaceWinner={handleMergeRaceWinner}
+              onDiscardRace={handleDiscardRace}
+              onStopRace={handleStopRace}
               onPickQuickMode={setComposerMode}
               onPickSuggestion={(prompt) => void handleStartCaptain(prompt)}
               onOpenReview={() => {
@@ -747,6 +853,7 @@ export function App() {
               moderatorStatus={hub.moderatorStatus}
               onSend={handleSend}
               onStartCaptain={handleStartCaptain}
+              onStartRace={handleStartRace}
               onInterject={handleInterject}
               onConcludeModerator={() => {
                 void api
@@ -785,6 +892,8 @@ export function App() {
             memories={hub.memories}
             tasks={hub.tasks}
             ledgerTasks={hub.ledgerTasks}
+            botSuggestions={hub.botSuggestions}
+            suggestionBusyId={suggestionBusyId}
             skills={hub.skills}
             openTabs={openTabs}
             activeTabId={activeTabId}
@@ -805,6 +914,10 @@ export function App() {
             onToggleLedgerDone={handleToggleLedgerDone}
             onDeleteLedgerTask={handleDeleteLedgerTask}
             onExtractLedgerTasks={handleExtractLedgerTasks}
+            onAcceptSuggestion={handleAcceptSuggestion}
+            onDismissSuggestion={handleDismissSuggestion}
+            onDeleteSuggestion={handleDeleteSuggestion}
+            onOpenBots={() => setBotsOpen(true)}
             onSaveBoard={async (board) => {
               await api.patchConversation(hub.activeId, { board });
               hub.showToast("已更新群公告白板，所有 AI 下一轮自动同步");
@@ -855,6 +968,11 @@ export function App() {
           defaultWorkDir={hub.settings?.defaultWorkDir ?? "D:\\work\\openclaw-hub\\workspace"}
           activeConversationId={hub.activeId}
           directLoopback={hub.directLoopback}
+          botSuggestions={hub.botSuggestions}
+          suggestionBusyId={suggestionBusyId}
+          onAcceptSuggestion={handleAcceptSuggestion}
+          onDismissSuggestion={handleDismissSuggestion}
+          onDeleteSuggestion={handleDeleteSuggestion}
           onToast={hub.showToast}
         />
       </Suspense>

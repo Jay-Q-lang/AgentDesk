@@ -28,6 +28,7 @@ import type {
   AgentConfig,
   AgentId,
   Artifact,
+  BotSuggestion,
   Conversation,
   LedgerTask,
   Memory,
@@ -36,6 +37,7 @@ import type {
   TaskRun,
 } from "../../../../server/types";
 import { api, type BridgeInfo, type LocalSkill, type RecentFileEntry } from "../../api/client";
+import { BotSuggestionsPanel } from "../BotSuggestionsPanel";
 import { AgentBrandIcon } from "../PowerPopover";
 import { ArtifactFileIcon } from "../chat/MessageBubble";
 import { ArtifactCanvas } from "./ArtifactCanvas";
@@ -61,6 +63,8 @@ export function RightWorkspace({
   memories,
   tasks,
   ledgerTasks,
+  botSuggestions,
+  suggestionBusyId,
   skills,
   openTabs,
   activeTabId,
@@ -77,6 +81,10 @@ export function RightWorkspace({
   onToggleLedgerDone,
   onDeleteLedgerTask,
   onExtractLedgerTasks,
+  onAcceptSuggestion,
+  onDismissSuggestion,
+  onDeleteSuggestion,
+  onOpenBots,
   onSaveBoard,
   onToggleMute,
   onOpenDm,
@@ -97,6 +105,8 @@ export function RightWorkspace({
   memories: Memory[];
   tasks: TaskRun[];
   ledgerTasks: LedgerTask[];
+  botSuggestions: BotSuggestion[];
+  suggestionBusyId?: string | null;
   skills: LocalSkill[];
   openTabs: Artifact[];
   activeTabId: string; // "summary" or artifact.id
@@ -113,6 +123,10 @@ export function RightWorkspace({
   onToggleLedgerDone: (task: LedgerTask) => Promise<void>;
   onDeleteLedgerTask: (id: string) => Promise<void>;
   onExtractLedgerTasks: () => Promise<void>;
+  onAcceptSuggestion: (suggestion: BotSuggestion) => void | Promise<void>;
+  onDismissSuggestion: (suggestion: BotSuggestion) => void | Promise<void>;
+  onDeleteSuggestion: (id: string) => void | Promise<void>;
+  onOpenBots?: () => void;
   onSaveBoard: (board: string) => Promise<void>;
   onToggleMute: (agentId: AgentId, muted: boolean) => void;
   onOpenDm: (agentId: AgentId) => void;
@@ -164,6 +178,7 @@ export function RightWorkspace({
   const uploadArtifacts = artifacts.filter((a) => a.kind === "upload");
   const runningTaskCount = tasks.filter((t) => t.status === "running").length;
   const openLedgerCount = ledgerTasks.filter((t) => t.status !== "done").length;
+  const openSuggestionsCount = botSuggestions.filter((s) => s.status === "open").length;
 
   const submitMemory = async () => {
     if (!memInput.trim()) return;
@@ -298,7 +313,12 @@ export function RightWorkspace({
           >
             {(
               [
-                { id: "room", label: "群聊", badge: openLedgerCount > 0 ? openLedgerCount : null, pulse: false },
+                {
+                  id: "room",
+                  label: "群聊",
+                  badge: openLedgerCount + openSuggestionsCount > 0 ? openLedgerCount + openSuggestionsCount : null,
+                  pulse: openSuggestionsCount > 0,
+                },
                 { id: "review", label: "审查", badge: activeWorktreeCount > 0 ? activeWorktreeCount : null, pulse: activeWorktreeCount > 0 },
                 { id: "files", label: "文件", badge: artifacts.length > 0 ? artifacts.length : null, pulse: false },
                 { id: "tasks", label: "任务", badge: tasks.length > 0 ? tasks.length : null, pulse: runningTaskCount > 0 },
@@ -413,6 +433,19 @@ export function RightWorkspace({
                 主理人会后总结会自动贴在这里，也可点右上角铅笔手动钉住目标与结论。
               </div>
             )}
+          </section>
+
+          {/* 0a1. Orca-style Bot Suggestions Inbox */}
+          <section className="border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
+            <BotSuggestionsPanel
+              suggestions={botSuggestions}
+              compact
+              busyId={suggestionBusyId}
+              onAccept={onAcceptSuggestion}
+              onDismiss={onDismissSuggestion}
+              onDelete={onDeleteSuggestion}
+              onOpenBots={onOpenBots}
+            />
           </section>
 
           {/* 0a2. Muse Task Ledger (Persistent Follow-Up & Stale Tracking) */}

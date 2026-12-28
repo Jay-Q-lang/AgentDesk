@@ -3,6 +3,7 @@ import {
   Bot,
   Clock,
   FolderOpen,
+  Inbox,
   Play,
   Plus,
   Save,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import type {
   AgentCapability,
+  BotSuggestion,
   BotTriggerEvent,
   Conversation,
   DomesticAgentId,
@@ -19,6 +21,7 @@ import type {
   StandingBotDetail,
 } from "../../../server/types";
 import { api, type BotTemplate } from "../api/client";
+import { BotSuggestionsPanel } from "./BotSuggestionsPanel";
 
 const SCHEDULE_OPTIONS = [
   { value: 0, label: "仅手动触发" },
@@ -36,6 +39,11 @@ export function BotsModal({
   defaultWorkDir,
   activeConversationId,
   directLoopback,
+  botSuggestions = [],
+  suggestionBusyId,
+  onAcceptSuggestion,
+  onDismissSuggestion,
+  onDeleteSuggestion,
   onToast,
   onBotsCountChange,
 }: {
@@ -46,6 +54,11 @@ export function BotsModal({
   defaultWorkDir: string;
   activeConversationId: string;
   directLoopback: boolean;
+  botSuggestions?: BotSuggestion[];
+  suggestionBusyId?: string | null;
+  onAcceptSuggestion?: (s: BotSuggestion) => void | Promise<void>;
+  onDismissSuggestion?: (s: BotSuggestion) => void | Promise<void>;
+  onDeleteSuggestion?: (id: string) => void | Promise<void>;
   onToast: (msg: string) => void;
   onBotsCountChange?: (count: number) => void;
 }) {
@@ -55,6 +68,8 @@ export function BotsModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [tidying, setTidying] = useState(false);
+  const [modalView, setModalView] = useState<"bots" | "inbox">("bots");
   const [docTab, setDocTab] = useState<"soul" | "memory" | "project">("soul");
   const [projectMem, setProjectMem] = useState("");
   const [triggerEvents, setTriggerEvents] = useState<BotTriggerEvent[]>([]);
@@ -192,6 +207,28 @@ export function BotsModal({
     }
   };
 
+  const handleTidyMemory = async () => {
+    if (!selectedId || tidying) return;
+    const targetId = selectedId;
+    setTidying(true);
+    try {
+      const res = await api.tidyBotMemory(targetId);
+      if (res.ok && res.appliedOps > 0) {
+        setBots((prev) => prev.map((b) => (b.id === targetId ? { ...b, memory: res.memory } : b)));
+        setMemory((prev) => (selectedId === targetId ? res.memory : prev));
+        onToast(
+          `🧹 MEMORY.md 已智能整理：${res.beforeCount} → ${res.afterCount} 条（执行 ${res.appliedOps} 次合并/去重，已严格保护 ${res.protectedCount} 条群主规则）`
+        );
+      } else {
+        onToast(res.skippedReason || "当前记忆很干净，无需整理");
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "整理 MEMORY.md 失败");
+    } finally {
+      setTidying(false);
+    }
+  };
+
   const handleDelete = async (id: string) => {
     try {
       await api.deleteBot(id);
@@ -239,17 +276,73 @@ export function BotsModal({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 hover:bg-[var(--hub-surface-hover)]"
-            style={{ color: "var(--hub-text-muted)" }}
-          >
-            <X size={18} />
-          </button>
+          <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-xl p-0.5 text-xs" style={{ background: "var(--hub-surface-soft)" }}>
+              <button
+                type="button"
+                onClick={() => setModalView("bots")}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium"
+                style={
+                  modalView === "bots"
+                    ? { background: "var(--hub-surface)", color: "var(--hub-accent)", boxShadow: "0 1px 2px rgba(0,0,0,0.08)" }
+                    : { color: "var(--hub-text-muted)" }
+                }
+              >
+                <Bot size={12} />
+                Bot 管理
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalView("inbox")}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium"
+                style={
+                  modalView === "inbox"
+                    ? { background: "var(--hub-surface)", color: "var(--hub-accent)", boxShadow: "0 1px 2px rgba(0,0,0,0.08)" }
+                    : { color: "var(--hub-text-muted)" }
+                }
+              >
+                <Inbox size={12} />
+                建议箱
+                {botSuggestions.filter((s) => s.status === "open").length > 0 && (
+                  <span
+                    className="rounded-full px-1.5 text-[10px] font-semibold text-white"
+                    style={{ background: "var(--hub-accent)" }}
+                  >
+                    {botSuggestions.filter((s) => s.status === "open").length}
+                  </span>
+                )}
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 hover:bg-[var(--hub-surface-hover)]"
+              style={{ color: "var(--hub-text-muted)" }}
+            >
+              <X size={18} />
+            </button>
+          </div>
         </div>
 
-        {/* Body */}
+        {modalView === "inbox" ? (
+          <div className="min-h-0 flex-1 overflow-hidden p-5">
+            <BotSuggestionsPanel
+              suggestions={botSuggestions}
+              busyId={suggestionBusyId}
+              onAccept={async (s) => {
+                try {
+                  await onAcceptSuggestion?.(s);
+                  onClose();
+                } catch {
+                  // Keep modal open so user sees the error banner
+                }
+              }}
+              onDismiss={(s) => onDismissSuggestion?.(s)}
+              onDelete={(id) => onDeleteSuggestion?.(id)}
+            />
+          </div>
+        ) : (
+        /* Body */
         <div className="flex min-h-0 flex-1">
           {/* Left rail: Bot list + Templates */}
           <div
@@ -593,6 +686,19 @@ export function BotsModal({
                     >
                       项目共享记忆（全员共用）
                     </button>
+                    {docTab === "memory" && directLoopback && (
+                      <button
+                        type="button"
+                        disabled={tidying}
+                        onClick={() => void handleTidyMemory()}
+                        title="按 Orca 规则合并冗余记忆，严格保护群主规则且单次最多压缩 25%"
+                        className="ml-auto inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)] disabled:opacity-50"
+                        style={{ borderColor: "var(--hub-border)", color: "var(--hub-accent)" }}
+                      >
+                        <Sparkles size={11} />
+                        {tidying ? "整理中…" : "一键整理记忆"}
+                      </button>
+                    )}
                   </div>
                   <textarea
                     rows={10}
@@ -615,6 +721,7 @@ export function BotsModal({
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );
