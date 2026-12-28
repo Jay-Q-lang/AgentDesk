@@ -32,12 +32,14 @@ import type {
   LedgerTask,
   Memory,
   Message,
+  Project,
   TaskRun,
 } from "../../../../server/types";
 import { api, type BridgeInfo, type LocalSkill, type RecentFileEntry } from "../../api/client";
 import { AgentBrandIcon } from "../PowerPopover";
 import { ArtifactFileIcon } from "../chat/MessageBubble";
 import { ArtifactCanvas } from "./ArtifactCanvas";
+import { ProjectExplorerTerminal } from "./ProjectExplorerTerminal";
 import { WorktreeReviewPanel } from "./WorktreeReviewPanel";
 
 function formatBytes(n: number): string {
@@ -51,6 +53,7 @@ export function RightWorkspace({
   onClose,
   conversation,
   conversationId,
+  project,
   agents,
   bridgeInfo,
   messages,
@@ -78,12 +81,15 @@ export function RightWorkspace({
   onToggleMute,
   onOpenDm,
   onSelectSkill,
+  onRefreshProjects,
+  onSendErrorToCaptain,
   onToast,
 }: {
   open: boolean;
   onClose: () => void;
   conversation: Conversation | null;
   conversationId: string;
+  project?: Project | null;
   agents: AgentConfig[];
   bridgeInfo: BridgeInfo | null;
   messages: Message[];
@@ -111,6 +117,8 @@ export function RightWorkspace({
   onToggleMute: (agentId: AgentId, muted: boolean) => void;
   onOpenDm: (agentId: AgentId) => void;
   onSelectSkill: (skill: LocalSkill) => void;
+  onRefreshProjects?: () => void;
+  onSendErrorToCaptain?: (prompt: string) => void;
   onToast: (msg: string) => void;
 }) {
   const [fullscreen, setFullscreen] = useState(false);
@@ -824,15 +832,26 @@ export function RightWorkspace({
             <WorktreeReviewPanel
               conversationId={conversationId}
               workDir={conversation?.workDir}
+              project={project}
+              directLoopback={directLoopback}
               agents={agents}
+              onRefreshProjects={onRefreshProjects}
               onToast={onToast}
               onActiveCountChange={setActiveWorktreeCount}
             />
           )}
 
-          {/* TAB 3: Files (Output Artifacts + Uploaded Resources + Workspace Recent Files) */}
+          {/* TAB 3: Files (Project File Tree + Built-in Terminal + Output Artifacts + Uploaded Resources + Recent Files) */}
           {subTab === "files" && (
             <>
+          <ProjectExplorerTerminal
+            conversationId={conversationId}
+            workDir={conversation?.workDir}
+            directLoopback={directLoopback}
+            onOpenArtifact={onOpenArtifact}
+            onSendErrorToCaptain={onSendErrorToCaptain}
+            onToast={onToast}
+          />
           {/* 2. Conversation Artifacts */}
           <section>
             <div className="mb-2 flex items-center justify-between">

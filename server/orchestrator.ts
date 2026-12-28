@@ -7,7 +7,7 @@ import { EventBus } from "./events.ts";
 import type { ModeratorEngine } from "./moderator.ts";
 import { PowerGate } from "./powerGate.ts";
 import type { ProjectMemoryStore } from "./projectMemory.ts";
-import { createWorktree, getWorktreeDiff, inspectGitRepo } from "./worktree.ts";
+import { createWorktree, getWorktreeDiff, inspectGitRepo, runShellCommand } from "./worktree.ts";
 import type {
   AgentCapability,
   AgentId,
@@ -586,15 +586,20 @@ export class LeadOrchestrator {
 
     if (this.stoppedIds.has(orchId)) return this.db.getOrchestration(orchId)!;
 
-    // Phase 3: Captain / Brain reviews concurrent results + REAL git diffs from sandboxes!
+    // Phase 3: Captain / Brain reviews concurrent results + REAL git diffs + REAL Verify Gate tests!
     run = this.db.updateOrchestration(orchId, { phase: "reviewing" })!;
     this.emit(run);
+
+    const linkedProj =
+      (conv.projectId ? this.db.getProject(conv.projectId) : null) ?? this.db.findProjectByWorkDir(conv.workDir);
+    const verifyCmd = linkedProj?.verifyCommand?.trim() || "";
 
     const reportLines = await Promise.all(
       run.subtasks.map(async (st) => {
         const name = this.powerGate.getAgent(st.agentId).name;
         const conflictNote = st.conflictPaths.length ? ` ⚠️越界冲突文件: ${st.conflictPaths.join(", ")}` : "";
         let diffBlock = "";
+        let verifyBlock = "";
         if (st.worktreeId) {
           const wt = this.db.getWorktree(st.worktreeId);
           if (wt && wt.status === "active" && fs.existsSync(wt.worktreePath)) {
@@ -610,9 +615,14 @@ export class LeadOrchestrator {
             } catch {
               // ignore diff failure
             }
+            if (verifyCmd) {
+              const vr = await runShellCommand(wt.worktreePath, verifyCmd, 60_000);
+              const outPreview = `${vr.stdout}\n${vr.stderr}`.trim().slice(-2000);
+              verifyBlock = `\n  [项目自动验证门禁 \`${verifyCmd}\` · 结果: ${vr.ok ? "✅ PASS (exit 0)" : `❌ FAIL (exit ${vr.exitCode})`} · ${vr.durationMs}ms]${outPreview ? `\n\`\`\`\n${outPreview}\n\`\`\`` : ""}`;
+            }
           }
         }
-        return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}${diffBlock}`;
+        return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}${verifyBlock}${diffBlock}`;
       })
     );
 

@@ -119,6 +119,24 @@ export interface RecentFileEntry {
   mtimeMs: number;
 }
 
+export interface FileTreeEntry {
+  name: string;
+  path: string;
+  relativePath: string;
+  isDir: boolean;
+  size: number;
+}
+
+export interface ShellCommandResult {
+  ok: boolean;
+  exitCode: number;
+  command: string;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
+}
+
 export interface GitRepoInfo {
   isGitRepo: boolean;
   repoRoot: string | null;
@@ -297,6 +315,11 @@ export const api = {
     req<{ worktree: WorktreeRecord; diff: WorktreeDiffResult }>(
       `/api/worktrees/${encodeURIComponent(wtId)}/diff`
     ),
+  verifyWorktree: (wtId: string, command?: string) =>
+    req<{ result: ShellCommandResult }>(`/api/worktrees/${encodeURIComponent(wtId)}/verify`, {
+      method: "POST",
+      body: JSON.stringify(command ? { command } : {}),
+    }),
   reworkWorktree: (wtId: string, note: string) =>
     req<{ ok: boolean; worktree: WorktreeRecord }>(`/api/worktrees/${encodeURIComponent(wtId)}/rework`, {
       method: "POST",
@@ -345,12 +368,12 @@ export const api = {
       body: JSON.stringify(initialPath ? { initialPath } : {}),
     }),
   listProjects: () => req<{ projects: Project[] }>("/api/projects"),
-  createProject: (input: { name?: string; workDir: string; openConversation?: boolean }) =>
+  createProject: (input: { name?: string; workDir: string; verifyCommand?: string | null; openConversation?: boolean }) =>
     req<{ project: Project; conversation: Conversation | null }>("/api/projects", {
       method: "POST",
       body: JSON.stringify(input),
     }),
-  updateProject: (id: string, patch: { name?: string; workDir?: string }) =>
+  updateProject: (id: string, patch: { name?: string; workDir?: string; verifyCommand?: string | null }) =>
     req<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -544,6 +567,15 @@ export const api = {
     }),
   recentFiles: (convId: string) =>
     req<{ files: RecentFileEntry[] }>(`/api/conversations/${encodeURIComponent(convId)}/recent-files`),
+  listFileTree: (convId: string, dir = "") =>
+    req<{ workDir: string; dir: string; entries: FileTreeEntry[] }>(
+      `/api/conversations/${encodeURIComponent(convId)}/files/tree${dir ? `?dir=${encodeURIComponent(dir)}` : ""}`
+    ),
+  runTerminalCommand: (convId: string, command: string) =>
+    req<{ result: ShellCommandResult }>(`/api/conversations/${encodeURIComponent(convId)}/terminal/run`, {
+      method: "POST",
+      body: JSON.stringify({ command }),
+    }),
   registerPreviewFile: (convId: string, filePath: string) =>
     req<{ artifact: Artifact }>(`/api/conversations/${encodeURIComponent(convId)}/preview-file`, {
       method: "POST",

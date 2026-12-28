@@ -1,62 +1,95 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   GitBranch,
   GitMerge,
   Loader2,
+  MessageSquarePlus,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
-import type { AgentConfig, AgentId, WorktreeRecord } from "../../../../server/types";
-import { api, type GitRepoInfo, type WorktreeDiffResult } from "../../api/client";
+import type { AgentConfig, AgentId, Project, WorktreeRecord } from "../../../../server/types";
+import {
+  api,
+  type GitRepoInfo,
+  type ShellCommandResult,
+  type WorktreeDiffResult,
+} from "../../api/client";
 import { AgentBrandIcon } from "../PowerPopover";
 
-function renderUnifiedDiffLines(rawDiff: string) {
+interface ParsedDiffLine {
+  idx: number;
+  raw: string;
+  file: string;
+  lineNum: number | null;
+  kind: "header" | "hunk" | "add" | "del" | "meta" | "ctx";
+}
+
+interface InlineDiffComment {
+  id: string;
+  lineIdx: number;
+  file: string;
+  lineNum: number | null;
+  code: string;
+  comment: string;
+}
+
+function parseUnifiedDiff(rawDiff: string): ParsedDiffLine[] {
   const lines = rawDiff.split(/\r?\n/);
-  return lines.map((line, idx) => {
-    let bg = "transparent";
-    let color = "var(--hub-text-secondary)";
-    let fontWeight: number | undefined;
+  const out: ParsedDiffLine[] = [];
+  let curFile = "";
+  let newLine = 0;
+  let oldLine = 0;
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
     if (line.startsWith("diff --git ")) {
-      bg = "var(--hub-surface-hover)";
-      color = "var(--hub-text)";
-      fontWeight = 600;
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      curFile = m ? m[2] : line.slice(11);
+      out.push({ idx, raw: line, file: curFile, lineNum: null, kind: "header" });
     } else if (line.startsWith("@@")) {
-      bg = "rgba(47, 107, 255, 0.09)";
-      color = "var(--hub-accent)";
-    } else if (line.startsWith("+") && !line.startsWith("+++")) {
-      bg = "rgba(16, 185, 129, 0.14)";
-      color = "#047857";
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
-      bg = "rgba(239, 68, 68, 0.13)";
-      color = "#B91C1C";
-    } else if (line.startsWith("---") || line.startsWith("+++")) {
-      color = "var(--hub-text-muted)";
+      const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      oldLine = m ? Number(m[1]) : 1;
+      newLine = m ? Number(m[2]) : 1;
+      out.push({ idx, raw: line, file: curFile, lineNum: null, kind: "hunk" });
+    } else if (line.startsWith("+++") || line.startsWith("---")) {
+      out.push({ idx, raw: line, file: curFile, lineNum: null, kind: "meta" });
+    } else if (line.startsWith("+")) {
+      out.push({ idx, raw: line, file: curFile, lineNum: newLine, kind: "add" });
+      newLine += 1;
+    } else if (line.startsWith("-")) {
+      out.push({ idx, raw: line, file: curFile, lineNum: oldLine, kind: "del" });
+      oldLine += 1;
+    } else {
+      out.push({ idx, raw: line, file: curFile, lineNum: newLine || null, kind: "ctx" });
+      if (newLine > 0) newLine += 1;
+      if (oldLine > 0) oldLine += 1;
     }
-    return (
-      <div
-        key={idx}
-        className="whitespace-pre px-2 py-[1px] font-mono text-[10.5px] leading-[1.45]"
-        style={{ background: bg, color, fontWeight }}
-      >
-        {line || " "}
-      </div>
-    );
-  });
+  }
+  return out;
 }
 
 export function WorktreeReviewPanel({
   conversationId,
   workDir,
+  project,
+  directLoopback,
   agents,
+  onRefreshProjects,
   onToast,
   onActiveCountChange,
 }: {
   conversationId: string;
   workDir?: string;
+  project?: Project | null;
+  directLoopback?: boolean;
   agents: AgentConfig[];
+  onRefreshProjects?: () => void;
   onToast: (msg: string) => void;
   onActiveCountChange?: (count: number) => void;
 }) {
@@ -76,6 +109,21 @@ export function WorktreeReviewPanel({
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [reworkNote, setReworkNote] = useState("");
   const [actionBusy, setActionBusy] = useState<"rework" | "merge" | "discard" | null>(null);
+
+  // Orca-style inline diff comments + Verify Gate state
+  const [inlineComments, setInlineComments] = useState<InlineDiffComment[]>([]);
+  const [draftLineIdx, setDraftLineIdx] = useState<number | null>(null);
+  const [draftLineText, setDraftLineText] = useState("");
+  const [verifyCmd, setVerifyCmd] = useState(project?.verifyCommand ?? "");
+  const [savingVerify, setSavingVerify] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<ShellCommandResult | null>(null);
+
+  useEffect(() => {
+    setVerifyCmd(project?.verifyCommand ?? "");
+  }, [project?.id, project?.verifyCommand]);
+
+  const parsedDiffLines = useMemo(() => (diff?.rawDiff ? parseUnifiedDiff(diff.rawDiff) : []), [diff?.rawDiff]);
 
   const onlineWorkers = agents.filter((a) => a.group === "worker" && !a.locked && a.power === "on");
 
@@ -103,6 +151,9 @@ export function WorktreeReviewPanel({
   const loadDiff = useCallback(
     async (wtId: string) => {
       setSelectedId(wtId);
+      setInlineComments([]);
+      setDraftLineIdx(null);
+      setVerifyResult(null);
       setLoadingDiff(true);
       try {
         const res = await api.getWorktreeDiff(wtId);
@@ -164,13 +215,85 @@ export function WorktreeReviewPanel({
 
   const selectedWt = worktrees.find((w) => w.id === selectedId) ?? null;
 
-  const handleRework = async () => {
-    if (!selectedWt || !reworkNote.trim()) return;
+  const handleSaveVerifyGate = async () => {
+    if (!project || savingVerify) return;
+    setSavingVerify(true);
+    try {
+      await api.updateProject(project.id, { verifyCommand: verifyCmd.trim() || null });
+      onRefreshProjects?.();
+      onToast(verifyCmd.trim() ? `已保存项目验证门禁：${verifyCmd.trim()}` : "已清空项目验证门禁");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存验证门禁失败");
+    } finally {
+      setSavingVerify(false);
+    }
+  };
+
+  const handleVerifySandbox = async () => {
+    if (!selectedWt || verifying) return;
+    const cmd = verifyCmd.trim();
+    if (!cmd) {
+      onToast("请先输入验证命令（如 npm test 或 pytest）");
+      return;
+    }
+    setVerifying(true);
+    try {
+      const res = await api.verifyWorktree(selectedWt.id, cmd);
+      setVerifyResult(res.result);
+      onToast(res.result.ok ? `✅ 沙箱验证通过 (${res.result.durationMs}ms)` : `❌ 沙箱验证失败 (exit ${res.result.exitCode})`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "沙箱验证执行失败");
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleAddInlineComment = (line: ParsedDiffLine) => {
+    const text = draftLineText.trim();
+    if (!text) return;
+    setInlineComments((prev) => [
+      ...prev,
+      {
+        id: `${line.idx}-${Date.now()}`,
+        lineIdx: line.idx,
+        file: line.file || "diff",
+        lineNum: line.lineNum,
+        code: line.raw.slice(0, 120),
+        comment: text,
+      },
+    ]);
+    setDraftLineIdx(null);
+    setDraftLineText("");
+  };
+
+  const handleRework = async (extraPayload?: string) => {
+    if (!selectedWt) return;
+    const sections: string[] = [];
+    if (inlineComments.length > 0) {
+      sections.push(
+        "【行内代码批注（请逐条精准修改）】\n" +
+          inlineComments
+            .map(
+              (c, idx) =>
+                `${idx + 1}. ${c.file}${c.lineNum ? `:${c.lineNum}` : ""}\n   代码: \`${c.code.trim()}\`\n   批注: ${c.comment}`
+            )
+            .join("\n")
+      );
+    }
+    if (reworkNote.trim()) {
+      sections.push(`【整体修改意见】${reworkNote.trim()}`);
+    }
+    if (extraPayload?.trim()) {
+      sections.push(extraPayload.trim());
+    }
+    const payload = sections.join("\n\n").trim();
+    if (!payload) return;
     setActionBusy("rework");
     try {
-      await api.reworkWorktree(selectedWt.id, reworkNote.trim());
+      await api.reworkWorktree(selectedWt.id, payload);
       setReworkNote("");
-      onToast(`已将批注发回 ${selectedWt.agentId} 在原沙箱定向返工`);
+      setInlineComments([]);
+      onToast(`已将 ${inlineComments.length > 0 ? `${inlineComments.length} 条行内批注` : "批注"} 发回 ${selectedWt.agentId} 原沙箱精准返工`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "派发返工失败");
     } finally {
@@ -481,13 +604,201 @@ export function WorktreeReviewPanel({
                 ))}
               </div>
 
-              {/* Scrollable Red/Green Unified Diff */}
+              {/* Scrollable Red/Green Unified Diff with Orca-style Inline Line Comments */}
+              <div className="flex items-center justify-between text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                <span>💡 点击任意红绿代码行可添加行内批注</span>
+                {inlineComments.length > 0 && (
+                  <span className="font-semibold" style={{ color: "var(--hub-accent)" }}>
+                    已批注 {inlineComments.length} 处
+                  </span>
+                )}
+              </div>
               <div
-                className="max-h-64 overflow-auto rounded-lg border py-1"
+                className="max-h-72 overflow-auto rounded-lg border py-1"
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-code-bg)" }}
               >
-                {renderUnifiedDiffLines(diff.rawDiff)}
+                {parsedDiffLines.map((line) => {
+                  let bg = "transparent";
+                  let color = "var(--hub-text-secondary)";
+                  let fontWeight: number | undefined;
+                  if (line.kind === "header") {
+                    bg = "var(--hub-surface-hover)";
+                    color = "var(--hub-text)";
+                    fontWeight = 600;
+                  } else if (line.kind === "hunk") {
+                    bg = "rgba(47, 107, 255, 0.09)";
+                    color = "var(--hub-accent)";
+                  } else if (line.kind === "add") {
+                    bg = "rgba(16, 185, 129, 0.14)";
+                    color = "#047857";
+                  } else if (line.kind === "del") {
+                    bg = "rgba(239, 68, 68, 0.13)";
+                    color = "#B91C1C";
+                  } else if (line.kind === "meta") {
+                    color = "var(--hub-text-muted)";
+                  }
+                  const canComment = line.kind === "add" || line.kind === "del" || line.kind === "ctx";
+                  const lineComments = inlineComments.filter((c) => c.lineIdx === line.idx);
+                  const isDrafting = draftLineIdx === line.idx;
+                  return (
+                    <div key={line.idx}>
+                      <div
+                        onClick={() => {
+                          if (!canComment) return;
+                          setDraftLineIdx(isDrafting ? null : line.idx);
+                          setDraftLineText("");
+                        }}
+                        className={`group flex items-start gap-1.5 whitespace-pre px-2 py-[1px] font-mono text-[10.5px] leading-[1.45] ${canComment ? "cursor-pointer hover:brightness-95" : ""}`}
+                        style={{ background: bg, color, fontWeight }}
+                        title={canComment ? `点击给 ${line.file}:${line.lineNum ?? "?"} 添加行内批注` : undefined}
+                      >
+                        <span className="w-6 shrink-0 select-none text-right opacity-50">
+                          {line.lineNum ?? ""}
+                        </span>
+                        <span className="flex-1">{line.raw || " "}</span>
+                        {canComment && (
+                          <span className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100" style={{ color: "var(--hub-accent)" }}>
+                            <MessageSquarePlus size={11} />
+                          </span>
+                        )}
+                      </div>
+
+                      {lineComments.map((c) => (
+                        <div
+                          key={c.id}
+                          className="mx-2 my-1 flex items-start justify-between gap-2 rounded-lg border px-2 py-1 text-[10.5px]"
+                          style={{
+                            borderColor: "var(--hub-accent)",
+                            background: "var(--hub-accent-soft)",
+                            color: "var(--hub-text)",
+                          }}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="mr-1 font-mono text-[9.5px] font-semibold" style={{ color: "var(--hub-accent)" }}>
+                              {c.file}:{c.lineNum ?? "?"}
+                            </span>
+                            <span>{c.comment}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setInlineComments((prev) => prev.filter((x) => x.id !== c.id))}
+                            className="shrink-0 rounded p-0.5 hover:bg-black/10"
+                            style={{ color: "var(--hub-text-muted)" }}
+                          >
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ))}
+
+                      {isDrafting && (
+                        <div
+                          className="mx-2 my-1 flex gap-1.5 rounded-lg border p-1.5"
+                          style={{ borderColor: "var(--hub-accent)", background: "var(--hub-surface)" }}
+                        >
+                          <input
+                            autoFocus
+                            value={draftLineText}
+                            onChange={(e) => setDraftLineText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && draftLineText.trim()) handleAddInlineComment(line);
+                              if (e.key === "Escape") setDraftLineIdx(null);
+                            }}
+                            placeholder={`给 ${line.file}:${line.lineNum ?? "?"} 写行内批注…`}
+                            className="min-w-0 flex-1 rounded border px-2 py-0.5 text-[11px] outline-none"
+                            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+                          />
+                          <button
+                            type="button"
+                            disabled={!draftLineText.trim()}
+                            onClick={() => handleAddInlineComment(line)}
+                            className="rounded px-2 py-0.5 text-[10.5px] font-medium text-white disabled:opacity-40"
+                            style={{ background: "var(--hub-accent)" }}
+                          >
+                            添加
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDraftLineIdx(null)}
+                            className="rounded px-1.5 py-0.5 text-[10.5px]"
+                            style={{ color: "var(--hub-text-muted)" }}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
+
+              {/* Verify Gate Bar (Run real test/build inside this sandbox!) */}
+              {directLoopback && (
+                <div className="space-y-1.5 rounded-lg border p-2" style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={verifyCmd}
+                      onChange={(e) => setVerifyCmd(e.target.value)}
+                      placeholder="验证门禁命令（如 npm test / pytest）…"
+                      className="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-[10.5px] outline-none"
+                      style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
+                    />
+                    {project && (
+                      <button
+                        type="button"
+                        disabled={savingVerify}
+                        onClick={() => void handleSaveVerifyGate()}
+                        title="保存为本项目自动验证门禁（主理人每次验收都会自动跑）"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] hover:bg-[var(--hub-surface-hover)]"
+                        style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
+                      >
+                        <Save size={10} />
+                        存门禁
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={verifying || !verifyCmd.trim()}
+                      onClick={() => void handleVerifySandbox()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-medium text-white disabled:opacity-45"
+                      style={{ background: "var(--hub-accent)" }}
+                    >
+                      {verifying ? <Loader2 size={10} className="animate-spin" /> : <Play size={10} fill="currentColor" />}
+                      沙箱实测
+                    </button>
+                  </div>
+                  {verifyResult && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10.5px]">
+                        <span className="inline-flex items-center gap-1 font-semibold" style={{ color: verifyResult.ok ? "#047857" : "var(--hub-danger)" }}>
+                          <CheckCircle2 size={11} />
+                          {verifyResult.ok ? `PASS (exit 0 · ${verifyResult.durationMs}ms)` : `FAIL (exit ${verifyResult.exitCode} · ${verifyResult.durationMs}ms)`}
+                        </span>
+                        {!verifyResult.ok && (
+                          <button
+                            type="button"
+                            disabled={actionBusy !== null}
+                            onClick={() =>
+                              void handleRework(
+                                `【沙箱验证命令失败】运行 \`${verifyResult.command}\` 返回 exit ${verifyResult.exitCode}，请直接修复并确保通过：\n\`\`\`\n${[verifyResult.stdout.trim(), verifyResult.stderr.trim()].filter(Boolean).join("\n").slice(-2000)}\n\`\`\``
+                              )
+                            }
+                            className="rounded-full px-2 py-0.5 text-[10px] font-medium text-white"
+                            style={{ background: "var(--hub-danger)" }}
+                          >
+                            🔧 把报错打回本沙箱修
+                          </button>
+                        )}
+                      </div>
+                      <pre
+                        className="max-h-28 overflow-auto whitespace-pre-wrap rounded border p-1.5 font-mono text-[9.5px]"
+                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-code-bg)", color: "var(--hub-text-secondary)" }}
+                      >
+                        {[verifyResult.stdout.trim(), verifyResult.stderr.trim()].filter(Boolean).join("\n") || "（无输出）"}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           ) : null}
 
@@ -498,21 +809,28 @@ export function WorktreeReviewPanel({
                 value={reworkNote}
                 onChange={(e) => setReworkNote(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && reworkNote.trim()) void handleRework();
+                  if (e.key === "Enter" && (reworkNote.trim() || inlineComments.length > 0)) void handleRework();
                 }}
-                placeholder="写一句批注打回返工（如：把按钮颜色调浅点）…"
+                placeholder={
+                  inlineComments.length > 0
+                    ? `已有 ${inlineComments.length} 条行内批注，可补充总意见或直接点返工…`
+                    : "写一句批注打回返工（或点击上方 Diff 代码行逐行批注）…"
+                }
                 className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-[11px] outline-none"
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
               />
               <button
                 type="button"
-                disabled={actionBusy !== null || !reworkNote.trim()}
+                disabled={actionBusy !== null || (!reworkNote.trim() && inlineComments.length === 0)}
                 onClick={() => void handleRework()}
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)] disabled:opacity-45"
-                style={{ borderColor: "var(--hub-border)", color: "var(--hub-text)" }}
+                style={{
+                  borderColor: inlineComments.length > 0 ? "var(--hub-accent)" : "var(--hub-border)",
+                  color: inlineComments.length > 0 ? "var(--hub-accent)" : "var(--hub-text)",
+                }}
               >
                 <RotateCcw size={11} />
-                返工
+                {inlineComments.length > 0 ? `按 ${inlineComments.length} 条批注返工` : "返工"}
               </button>
             </div>
 

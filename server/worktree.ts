@@ -364,3 +364,51 @@ export async function discardWorktree(opts: {
   await runGit(opts.repoDir, ["worktree", "prune"]);
   await runGit(opts.repoDir, ["branch", "-D", opts.branch]);
 }
+
+export interface ShellCommandResult {
+  ok: boolean;
+  exitCode: number;
+  command: string;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
+}
+
+const MAX_SHELL_OUTPUT = 24_000;
+
+export function runShellCommand(cwd: string, command: string, timeoutMs = 60_000): Promise<ShellCommandResult> {
+  const cleanCmd = command.trim();
+  const started = Date.now();
+  return new Promise((resolve) => {
+    if (!cleanCmd) {
+      resolve({ ok: false, exitCode: 1, command: "", stdout: "", stderr: "命令不能为空", durationMs: 0, timedOut: false });
+      return;
+    }
+    const isWin = process.platform === "win32";
+    const bin = isWin ? "powershell.exe" : "sh";
+    const args = isWin
+      ? ["-NoProfile", "-Command", `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${cleanCmd}`]
+      : ["-lc", cleanCmd];
+    execFile(
+      bin,
+      args,
+      { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        const durationMs = Date.now() - started;
+        const e = err as (NodeJS.ErrnoException & { code?: number | string; killed?: boolean }) | null;
+        const timedOut = Boolean(e?.killed);
+        const exitCode = !e ? 0 : typeof e.code === "number" ? e.code : 1;
+        resolve({
+          ok: !e && exitCode === 0,
+          exitCode,
+          command: cleanCmd,
+          stdout: String(stdout ?? "").slice(-MAX_SHELL_OUTPUT),
+          stderr: String(stderr ?? "").slice(-MAX_SHELL_OUTPUT),
+          durationMs,
+          timedOut,
+        });
+      }
+    );
+  });
+}

@@ -769,6 +769,15 @@ export function App() {
             onClose={() => setRightOpen(false)}
             conversation={hub.activeConversation}
             conversationId={hub.activeId}
+            project={
+              hub.projects.find((p) => p.id === hub.activeConversation?.projectId) ??
+              hub.projects.find(
+                (p) =>
+                  hub.activeConversation?.workDir &&
+                  p.workDir.toLowerCase() === hub.activeConversation.workDir.toLowerCase()
+              ) ??
+              null
+            }
             agents={hub.agents}
             bridgeInfo={hub.bridgeInfo}
             messages={hub.messages}
@@ -827,6 +836,8 @@ export function App() {
               setActiveSkill(s);
               hub.showToast(`已选中技能 /${s.name}，直接输入需求发送即可`);
             }}
+            onRefreshProjects={() => void hub.refreshProjects()}
+            onSendErrorToCaptain={(prompt) => void handleStartCaptain(prompt)}
             onToast={hub.showToast}
           />
           </Suspense>

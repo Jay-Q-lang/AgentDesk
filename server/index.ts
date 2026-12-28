@@ -39,6 +39,7 @@ import {
   initGitRepo,
   inspectGitRepo,
   mergeWorktree,
+  runShellCommand,
 } from "./worktree.ts";
 import type {
   AgentCapability,
@@ -726,7 +727,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 403, { error: "添加本地项目仅允许本机操作" });
           return;
         }
-        const body = await readJson<{ name?: string; workDir?: string; openConversation?: boolean }>(req);
+        const body = await readJson<{ name?: string; workDir?: string; verifyCommand?: string | null; openConversation?: boolean }>(req);
         if (!body.workDir?.trim()) {
           sendJson(res, 400, { error: "请先选择本地文件夹路径" });
           return;
@@ -738,7 +739,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录无效或被禁止" });
           return;
         }
-        const project = db.createProject({ name: body.name, workDir: safeDir });
+        const project = db.createProject({ name: body.name, workDir: safeDir, verifyCommand: body.verifyCommand });
         let conversation = null;
         if (body.openConversation !== false) {
           conversation = db.createConversation({
@@ -760,7 +761,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             sendJson(res, 403, { error: "修改项目仅允许本机操作" });
             return;
           }
-          const body = await readJson<{ name?: string; workDir?: string }>(req);
+          const body = await readJson<{ name?: string; workDir?: string; verifyCommand?: string | null }>(req);
           let nextDir: string | undefined;
           if (body.workDir !== undefined) {
             try {
@@ -770,7 +771,7 @@ export function createHubServer(options: HubServerOptions = {}) {
               return;
             }
           }
-          const updated = db.updateProject(projectId, { name: body.name, workDir: nextDir });
+          const updated = db.updateProject(projectId, { name: body.name, workDir: nextDir, verifyCommand: body.verifyCommand });
           if (!updated) {
             sendJson(res, 404, { error: "项目不存在" });
             return;
@@ -1294,6 +1295,76 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
+      // Project File Tree (lazy per-directory listing inside conv.workDir)
+      const fileTreeMatch = /^\/api\/conversations\/([^/]+)\/files\/tree$/.exec(pathname);
+      if (fileTreeMatch && method === "GET") {
+        const convId = decodeURIComponent(fileTreeMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const relDir = url.searchParams.get("dir")?.trim() || "";
+        let targetDir: string;
+        try {
+          targetDir = relDir
+            ? assertPathWithin(path.join(conv.workDir, relDir), [conv.workDir], internalForbiddenRoots)
+            : conv.workDir;
+        } catch (e) {
+          sendJson(res, 403, { error: e instanceof Error ? e.message : "禁止访问该目录" });
+          return;
+        }
+        if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+          sendJson(res, 200, { workDir: conv.workDir, dir: relDir, entries: [] });
+          return;
+        }
+        const SKIP = new Set([".git", "node_modules", ".hub-worktrees", ".next", "dist", "__pycache__"]);
+        const rawEntries = fs.readdirSync(targetDir, { withFileTypes: true });
+        const entries = rawEntries
+          .filter((e) => !SKIP.has(e.name) && !e.name.startsWith(".claude") && !e.name.startsWith(".codex") && !e.name.startsWith(".gemini"))
+          .map((e) => {
+            const full = path.join(targetDir, e.name);
+            const rel = path.relative(conv.workDir, full).replace(/\\/g, "/");
+            let size = 0;
+            if (!e.isDirectory()) {
+              try {
+                size = fs.statSync(full).size;
+              } catch {
+                /* ignore */
+              }
+            }
+            return { name: e.name, path: full, relativePath: rel, isDir: e.isDirectory(), size };
+          })
+          .sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)))
+          .slice(0, 200);
+        sendJson(res, 200, { workDir: conv.workDir, dir: relDir, entries });
+        return;
+      }
+
+      // Built-in lightweight Project Terminal runner (localhost only!)
+      const termRunMatch = /^\/api\/conversations\/([^/]+)\/terminal\/run$/.exec(pathname);
+      if (termRunMatch && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "内置终端命令仅允许在本机电脑端执行" });
+          return;
+        }
+        const convId = decodeURIComponent(termRunMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const body = await readJson<{ command?: string }>(req);
+        const cmd = body.command?.trim() || "";
+        if (!cmd) {
+          sendJson(res, 400, { error: "请输入要运行的命令" });
+          return;
+        }
+        const result = await runShellCommand(conv.workDir, cmd, 60_000);
+        sendJson(res, 200, { result });
+        return;
+      }
+
       const previewFileMatch = /^\/api\/conversations\/([^/]+)\/preview-file$/.exec(pathname);
       if (previewFileMatch && method === "POST") {
         const convId = decodeURIComponent(previewFileMatch[1]);
@@ -1676,6 +1747,33 @@ export function createHubServer(options: HubServerOptions = {}) {
         }
         const diff = await getWorktreeDiff(wt.worktreePath, wt.baseBranch);
         sendJson(res, 200, { worktree: wt, diff });
+        return;
+      }
+
+      const wtVerifyMatch = /^\/api\/worktrees\/([^/]+)\/verify$/.exec(pathname);
+      if (wtVerifyMatch && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "在沙箱运行验证命令仅允许本机操作" });
+          return;
+        }
+        const wtId = decodeURIComponent(wtVerifyMatch[1]);
+        const wt = db.getWorktree(wtId);
+        if (!wt || wt.status !== "active" || !fs.existsSync(wt.worktreePath)) {
+          sendJson(res, 404, { error: "沙箱不存在或已清理" });
+          return;
+        }
+        const body = await readJson<{ command?: string }>(req);
+        const conv = db.getConversation(wt.conversationId);
+        const linkedProj =
+          (conv?.projectId ? db.getProject(conv.projectId) : null) ??
+          (conv ? db.findProjectByWorkDir(conv.workDir) : null);
+        const cmd = body.command?.trim() || linkedProj?.verifyCommand?.trim() || "";
+        if (!cmd) {
+          sendJson(res, 400, { error: "请先输入验证命令（如 npm test 或 pytest）" });
+          return;
+        }
+        const result = await runShellCommand(wt.worktreePath, cmd, 60_000);
+        sendJson(res, 200, { result });
         return;
       }
 

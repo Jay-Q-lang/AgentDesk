@@ -114,6 +114,7 @@ export interface Project {
   id: string;
   name: string;
   workDir: string;
+  verifyCommand?: string | null;
   createdAt: string;
   updatedAt: string;
 }

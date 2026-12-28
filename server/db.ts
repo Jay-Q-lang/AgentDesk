@@ -329,6 +329,11 @@ export class HubDb {
     if (!convCols.includes("muted_agents_json")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN muted_agents_json TEXT NOT NULL DEFAULT '[]';");
     }
+
+    const projCols = (this.db.prepare("PRAGMA table_info(projects)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!projCols.includes("verify_command")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN verify_command TEXT;");
+    }
     if (!convCols.includes("board")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN board TEXT;");
     }
@@ -1077,6 +1082,7 @@ export class HubDb {
       id: String(row.id),
       name: String(row.name),
       workDir: String(row.work_dir),
+      verifyCommand: row.verify_command ? String(row.verify_command) : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -1094,26 +1100,34 @@ export class HubDb {
     return row ? this.mapProject(row) : null;
   }
 
-  createProject(input: { id?: string; name?: string; workDir: string }): Project {
+  findProjectByWorkDir(workDir: string): Project | null {
+    const norm = path.resolve(workDir.trim()).toLowerCase();
+    return this.listProjects().find((p) => path.resolve(p.workDir).toLowerCase() === norm) ?? null;
+  }
+
+  createProject(input: { id?: string; name?: string; workDir: string; verifyCommand?: string | null }): Project {
     const id = input.id ?? crypto.randomUUID();
     const ts = nowIso();
     const cleanDir = input.workDir.trim();
     const name = input.name?.trim() || path.basename(cleanDir) || cleanDir;
+    const verifyCmd = input.verifyCommand?.trim() || null;
     this.db
-      .prepare(`INSERT INTO projects (id, name, work_dir, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(id, name, cleanDir, ts, ts);
+      .prepare(`INSERT INTO projects (id, name, work_dir, verify_command, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(id, name, cleanDir, verifyCmd, ts, ts);
     return this.getProject(id)!;
   }
 
-  updateProject(id: string, patch: { name?: string; workDir?: string }): Project | null {
+  updateProject(id: string, patch: { name?: string; workDir?: string; verifyCommand?: string | null }): Project | null {
     const existing = this.getProject(id);
     if (!existing) return null;
     const nextName = patch.name !== undefined ? patch.name.trim() || existing.name : existing.name;
     const nextWorkDir = patch.workDir !== undefined ? patch.workDir.trim() || existing.workDir : existing.workDir;
+    const nextVerify =
+      patch.verifyCommand !== undefined ? (patch.verifyCommand?.trim() || null) : existing.verifyCommand ?? null;
     const ts = nowIso();
     this.db
-      .prepare(`UPDATE projects SET name = ?, work_dir = ?, updated_at = ? WHERE id = ?`)
-      .run(nextName, nextWorkDir, ts, id);
+      .prepare(`UPDATE projects SET name = ?, work_dir = ?, verify_command = ?, updated_at = ? WHERE id = ?`)
+      .run(nextName, nextWorkDir, nextVerify, ts, id);
     if (nextWorkDir !== existing.workDir) {
       this.db
         .prepare(`UPDATE conversations SET work_dir = ?, updated_at = ? WHERE project_id = ?`)
