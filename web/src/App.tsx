@@ -51,6 +51,7 @@ export function App() {
   const [requestedSubTab, setRequestedSubTab] = useState<{
     tab: "room" | "files" | "review" | "tasks" | "skills";
     seq: number;
+    worktreeId?: string;
   } | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("agents");
   const [checkingIp, setCheckingIp] = useState(false);
@@ -822,10 +823,10 @@ export function App() {
               onStopRace={handleStopRace}
               onPickQuickMode={setComposerMode}
               onPickSuggestion={(prompt) => void handleStartCaptain(prompt)}
-              onOpenReview={() => {
+              onOpenReview={(worktreeId) => {
                 setRightOpen(true);
                 setActiveTabId("summary");
-                setRequestedSubTab({ tab: "review", seq: Date.now() });
+                setRequestedSubTab({ tab: "review", seq: Date.now(), worktreeId });
               }}
             />
             </Suspense>

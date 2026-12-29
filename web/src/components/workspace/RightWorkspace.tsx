@@ -111,7 +111,7 @@ export function RightWorkspace({
   skills: LocalSkill[];
   openTabs: Artifact[];
   activeTabId: string; // "summary" or artifact.id
-  requestedSubTab?: { tab: "room" | "files" | "review" | "tasks" | "skills"; seq: number } | null;
+  requestedSubTab?: { tab: "room" | "files" | "review" | "tasks" | "skills"; seq: number; worktreeId?: string } | null;
   worktreeTick?: number;
   directLoopback: boolean;
   onOpenArtifact: (art: Artifact) => void;
@@ -872,6 +872,7 @@ export function RightWorkspace({
               agents={agents}
               refreshTick={worktreeTick}
               autoSelectSeq={requestedSubTab?.tab === "review" ? requestedSubTab.seq : 0}
+              autoSelectWorktreeId={requestedSubTab?.tab === "review" ? requestedSubTab.worktreeId : undefined}
               onRefreshProjects={onRefreshProjects}
               onToast={onToast}
               onActiveCountChange={setActiveWorktreeCount}

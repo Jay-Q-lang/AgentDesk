@@ -56,7 +56,7 @@ export function OrchestrationCard({
   onStop: (orchId: string) => void;
   onPreviewArtifact: (art: Artifact) => void;
   onPickSuggestion?: (prompt: string) => void;
-  onOpenReview?: () => void;
+  onOpenReview?: (worktreeId?: string) => void;
 }) {
   const [expandedAll, setExpandedAll] = useState(true);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
@@ -472,7 +472,7 @@ export function OrchestrationCard({
           {run.subtasks.some((s) => Boolean(s.worktreeId)) && onOpenReview && (
             <button
               type="button"
-              onClick={onOpenReview}
+              onClick={() => onOpenReview(run.subtasks.find((s) => Boolean(s.worktreeId))?.worktreeId ?? undefined)}
               className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors hover:brightness-95"
               style={{
                 borderColor: "rgba(16, 185, 129, 0.45)",

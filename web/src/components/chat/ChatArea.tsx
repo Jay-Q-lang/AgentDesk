@@ -97,7 +97,7 @@ export function ChatArea({
   onStopRace: (raceId: string) => void;
   onPickQuickMode: (mode: ComposerMode) => void;
   onPickSuggestion?: (prompt: string) => void;
-  onOpenReview?: () => void;
+  onOpenReview?: (worktreeId?: string) => void;
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const onlineCount = agents.filter((a) => !a.locked && a.power === "on").length;

@@ -29,7 +29,7 @@ export interface HorseRaceCardProps {
   onMergeWinner: (raceId: string, agentId?: DomesticAgentId) => void | Promise<void>;
   onDiscardAll: (raceId: string) => void | Promise<void>;
   onStop?: (raceId: string) => void;
-  onOpenReview?: () => void;
+  onOpenReview?: (worktreeId?: string) => void;
 }
 
 function formatDuration(ms?: number | null): string | null {
@@ -474,7 +474,7 @@ export function HorseRaceCard({
                     {onOpenReview && race.phase !== "discarded" && race.phase !== "merged" && (
                       <button
                         type="button"
-                        onClick={onOpenReview}
+                        onClick={() => onOpenReview(racer.worktreeId ?? undefined)}
                         className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
                         style={{
                           borderColor: "var(--hub-border)",

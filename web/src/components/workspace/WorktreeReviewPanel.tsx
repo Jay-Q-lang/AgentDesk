@@ -82,6 +82,7 @@ export function WorktreeReviewPanel({
   agents,
   refreshTick,
   autoSelectSeq,
+  autoSelectWorktreeId,
   onRefreshProjects,
   onToast,
   onActiveCountChange,
@@ -93,6 +94,7 @@ export function WorktreeReviewPanel({
   agents: AgentConfig[];
   refreshTick?: number;
   autoSelectSeq?: number;
+  autoSelectWorktreeId?: string;
   onRefreshProjects?: () => void;
   onToast: (msg: string) => void;
   onActiveCountChange?: (count: number) => void;
@@ -151,7 +153,7 @@ export function WorktreeReviewPanel({
   );
 
   const loadList = useCallback(
-    async (opts?: { autoSelectFirstActive?: boolean }) => {
+    async (opts?: { autoSelectFirstActive?: boolean; preferredWorktreeId?: string }) => {
       if (!conversationId) return;
       setLoading(true);
       try {
@@ -161,7 +163,10 @@ export function WorktreeReviewPanel({
         const actives = res.worktrees.filter((w) => w.status === "active");
         onActiveCountChange?.(actives.length);
         if (opts?.autoSelectFirstActive && actives.length > 0) {
-          void loadDiff(actives[0].id);
+          const target =
+            (opts.preferredWorktreeId ? actives.find((w) => w.id === opts.preferredWorktreeId) : null) ??
+            actives[0];
+          void loadDiff(target.id);
         }
       } catch (err) {
         onToast(err instanceof Error ? err.message : "加载 Git 沙箱失败");
@@ -175,7 +180,10 @@ export function WorktreeReviewPanel({
   useEffect(() => {
     setSelectedId(null);
     setDiff(null);
-    void loadList({ autoSelectFirstActive: Boolean(autoSelectSeq && autoSelectSeq > 0) });
+    void loadList({
+      autoSelectFirstActive: Boolean(autoSelectSeq && autoSelectSeq > 0),
+      preferredWorktreeId: autoSelectWorktreeId,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId, workDir]);
 
@@ -186,8 +194,8 @@ export function WorktreeReviewPanel({
 
   useEffect(() => {
     if (!autoSelectSeq) return;
-    void loadList({ autoSelectFirstActive: true });
-  }, [autoSelectSeq, loadList]);
+    void loadList({ autoSelectFirstActive: true, preferredWorktreeId: autoSelectWorktreeId });
+  }, [autoSelectSeq, autoSelectWorktreeId, loadList]);
 
   const handleInitGit = async () => {
     setInitBusy(true);
