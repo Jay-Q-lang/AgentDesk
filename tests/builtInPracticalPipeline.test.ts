@@ -372,3 +372,110 @@ test("Captain single-worker pipeline auto-rejects placeholder report at 0 quota,
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Project verifyCommand gate persists verifyGate on subtask and forces auto-rework on FAIL until PASS", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-e2e-verify-gate-"));
+  const projDir = path.join(dir, "calc-proj");
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.writeFileSync(path.join(projDir, "calc.js"), "module.exports = (x) => x;\n", "utf8");
+  fs.writeFileSync(
+    path.join(projDir, "test_calc.js"),
+    `const calc = require("./calc.js");\nif (calc(100) !== 92) { console.error("expected 92 got " + calc(100)); process.exit(1); }\nconsole.log("PASS 92");\n`,
+    "utf8"
+  );
+
+  let workerCalls = 0;
+  let workerSawVerifyHint = false;
+  const adapters: Partial<Record<AgentId, CliAdapter>> = {
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ cwd, prompt, onEvent }) => {
+        if (prompt.includes("plan-json")) {
+          onEvent({
+            type: "done",
+            finalText:
+              "派豆包修 calc.js。\n```plan-json\n" +
+              JSON.stringify({
+                intent: "work",
+                reason: "修复计算逻辑",
+                subtasks: [
+                  {
+                    agentId: "doubao",
+                    role: "executor",
+                    capability: "work_chat",
+                    title: "修复 calc.js",
+                    instructions: "把 8% 抽成算进去",
+                    ownedPaths: ["calc.js"],
+                  },
+                ],
+              }) +
+              "\n```",
+          });
+          return;
+        }
+        if (prompt.includes("verdict-json")) {
+          // Even if Captain approves round 1, failing verifyCommand must force round 2!
+          onEvent({
+            type: "done",
+            finalText:
+              "已复核。\n```verdict-json\n" +
+              JSON.stringify({ summary: "验收完成", lockedItems: ["修复 calc.js"], reworkItems: [] }) +
+              "\n```",
+          });
+          return;
+        }
+        workerCalls += 1;
+        if (prompt.includes("node test_calc.js")) workerSawVerifyHint = true;
+        if (workerCalls === 1) {
+          // Round 1 leaves bug unfixed
+          fs.writeFileSync(path.join(cwd, "calc.js"), "module.exports = (x) => x - 1;\n", "utf8");
+          onEvent({ type: "done", finalText: "第一版改好了" });
+        } else {
+          // Round 2 fixes bug properly after automatic verify gate rejection
+          fs.writeFileSync(path.join(cwd, "calc.js"), "module.exports = (x) => Math.round(x * 0.92);\n", "utf8");
+          onEvent({ type: "done", finalText: "已按 8% 抽成修好并自测通过" });
+        }
+      },
+    },
+  };
+
+  const cfgPath = path.join(dir, "config.json");
+  const cfg = loadConfig(cfgPath);
+  const gate = new PowerGate(cfgPath, cfg);
+  gate.setPower("doubao", "on");
+  const db = new HubDb(path.join(dir, "hub.sqlite3"), projDir);
+  const bus = new EventBus();
+  const chat = new ChatEngine({
+    db,
+    powerGate: gate,
+    events: bus,
+    uploadsRoot: path.join(dir, "uploads"),
+    runsDir: path.join(dir, "runs"),
+    adapterResolver: (id) => adapters[id] ?? null,
+  });
+  const moderator = new ModeratorEngine({ db, powerGate: gate, events: bus, chatEngine: chat });
+  const orch = new LeadOrchestrator({ db, powerGate: gate, events: bus, chatEngine: chat, moderator });
+
+  try {
+    const proj = db.createProject({ name: "核算项目", workDir: projDir, verifyCommand: "node test_calc.js" });
+    const conv = db.createConversation({ title: "核算修复", workDir: projDir, projectId: proj.id });
+    const run = await orch.start(conv.id, {
+      facilitatorId: "doubao",
+      goal: "修好 calc.js",
+      requireApproval: false,
+    });
+
+    assert.equal(workerSawVerifyHint, true, "Worker prompt should include project verifyCommand hint");
+    assert.equal(workerCalls, 2, "Failing project verifyCommand must force round 2 rework even if Captain approves");
+    assert.equal(run.phase, "concluded");
+    assert.equal(run.round, 2);
+    assert.equal(run.subtasks[0]?.verifyGate?.command, "node test_calc.js");
+    assert.equal(run.subtasks[0]?.verifyGate?.ok, true);
+    assert.equal(run.subtasks[0]?.verifyGate?.exitCode, 0);
+  } finally {
+    bus.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

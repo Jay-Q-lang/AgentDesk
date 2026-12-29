@@ -487,6 +487,13 @@ export interface OrchestrationSubtask {
   locked?: boolean;
   worktreeId?: string | null;
   worktreeBranch?: string | null;
+  verifyGate?: {
+    command: string;
+    ok: boolean;
+    exitCode: number | null;
+    durationMs: number;
+    output?: string;
+  } | null;
 }
 
 export interface OrchestrationVerdict {

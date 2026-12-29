@@ -407,6 +407,56 @@ export function WorktreeReviewPanel({
         </div>
       )}
 
+      {/* Always-visible Project Automatic Verify Gate Config (before or after sandboxes exist!) */}
+      {directLoopback && project && (
+        <div
+          className="space-y-1.5 rounded-xl border p-2.5"
+          style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text)" }}>
+              🛡️ 项目自动验证门禁
+            </span>
+            <span
+              className="rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
+              style={
+                project.verifyCommand
+                  ? { background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
+                  : { background: "var(--hub-surface)", color: "var(--hub-text-muted)" }
+              }
+            >
+              {project.verifyCommand ? "已启用" : "未设置"}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              value={verifyCmd}
+              onChange={(e) => setVerifyCmd(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleSaveVerifyGate();
+              }}
+              placeholder="如 node test_calc.js / npm test"
+              className="min-w-0 flex-1 rounded-lg border px-2 py-1 font-mono text-[10.5px] outline-none"
+              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
+            />
+            <button
+              type="button"
+              disabled={savingVerify}
+              onClick={() => void handleSaveVerifyGate()}
+              title="保存为本项目自动验证门禁（主理人验收与双人赛马会自动执行）"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[10.5px] font-medium text-white disabled:opacity-50"
+              style={{ background: "var(--hub-accent)" }}
+            >
+              {savingVerify ? <Loader2 size={10} className="animate-spin" /> : <Save size={10} />}
+              保存
+            </button>
+          </div>
+          <div className="text-[10px] leading-snug" style={{ color: "var(--hub-text-muted)" }}>
+            主理人验收与双人赛马会自动在沙箱运行此命令，未通过则自动打回返工。
+          </div>
+        </div>
+      )}
+
       {/* New Isolated Sandbox / Horse-Race Form */}
       {git?.isGitRepo && creating && (
         <div

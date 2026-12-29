@@ -346,6 +346,31 @@ export function OrchestrationCard({
                     </div>
                   )}
 
+                  {/* Project Verify Gate deterministic badge */}
+                  {st.verifyGate && (
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]"
+                      style={
+                        st.verifyGate.ok
+                          ? { borderColor: "rgba(16, 185, 129, 0.35)", background: "rgba(16, 185, 129, 0.08)", color: "#047857" }
+                          : { borderColor: "rgba(239, 68, 68, 0.35)", background: "var(--hub-danger-soft)", color: "var(--hub-danger)" }
+                      }
+                    >
+                      <span className="inline-flex flex-wrap items-center gap-1.5 font-medium">
+                        <span>🛡️ 项目自动验证门禁</span>
+                        <code className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10.5px]">
+                          {st.verifyGate.command}
+                        </code>
+                        <span>·</span>
+                        <span className="font-semibold">
+                          {st.verifyGate.ok
+                            ? `✅ PASS (${st.verifyGate.durationMs}ms)`
+                            : `❌ FAIL (exit ${st.verifyGate.exitCode ?? "?"} · ${st.verifyGate.durationMs}ms)`}
+                        </span>
+                      </span>
+                    </div>
+                  )}
+
                   {/* Conflict warning */}
                   {st.conflictPaths.length > 0 && (
                     <div

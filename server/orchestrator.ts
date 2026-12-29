@@ -478,6 +478,9 @@ export class LeadOrchestrator {
     // Auto-detect Git repo: if initialized with commits, isolate every work_chat worker in its own Git Worktree!
     const gitInfo = await inspectGitRepo(conv.workDir).catch(() => null);
     const canIsolateWorktree = Boolean(gitInfo?.isGitRepo && gitInfo.hasCommits && gitInfo.repoRoot);
+    const preLinkedProj =
+      (conv.projectId ? this.db.getProject(conv.projectId) : null) ?? this.db.findProjectByWorkDir(conv.workDir);
+    const preVerifyCmd = preLinkedProj?.verifyCommand?.trim() || "";
 
     // Build other agents' ownedPaths so each worker knows what NOT to touch
     const otherOwnedBySubtask = (selfId: string): string[] =>
@@ -545,6 +548,9 @@ export class LeadOrchestrator {
           `【你的角色】${st.role === "critic" ? "复核挑刺官 (Critic)" : st.role === "thinker" ? "方案智囊" : "执行干将"}`,
           `【具体要求】${st.instructions}`,
           workDirOverride ? `【独立 Git 沙箱分支】${activeWorktreeBranch}（工作目录已自动隔离，放心修改并自测，不会污染主干）` : "",
+          st.capability === "work_chat" && preVerifyCmd
+            ? `【项目自动验证门禁】完成后系统将在你的工作目录自动执行 \`${preVerifyCmd}\` 实测验收，请确保你的代码能直接通过该验证。`
+            : "",
           st.ownedPaths.length > 0 ? `【允许你负责修改的文件范围】${st.ownedPaths.join(", ")}` : "",
           forbiddenOthers.length > 0 ? `【禁止修改以下由其他成员负责的文件】${forbiddenOthers.join(", ")}` : "",
         ]
@@ -608,6 +614,10 @@ export class LeadOrchestrator {
     const verifyCmd = linkedProj?.verifyCommand?.trim() || "";
 
     const deliverableHardFailures = new Map<string, string>();
+    const verifyGateResults = new Map<
+      string,
+      { command: string; ok: boolean; exitCode: number | null; durationMs: number; output?: string }
+    >();
     const reportLines = await Promise.all(
       run.subtasks.map(async (st) => {
         const name = this.powerGate.getAgent(st.agentId).name;
@@ -632,11 +642,25 @@ export class LeadOrchestrator {
             } catch {
               // ignore diff failure
             }
-            if (verifyCmd) {
-              const vr = await runShellCommand(wt.worktreePath, verifyCmd, 60_000);
-              const outPreview = `${vr.stdout}\n${vr.stderr}`.trim().slice(-2000);
-              verifyBlock = `\n  [项目自动验证门禁 \`${verifyCmd}\` · 结果: ${vr.ok ? "✅ PASS (exit 0)" : `❌ FAIL (exit ${vr.exitCode})`} · ${vr.durationMs}ms]${outPreview ? `\n\`\`\`\n${outPreview}\n\`\`\`` : ""}`;
-            }
+          }
+        }
+
+        if (verifyCmd && st.capability === "work_chat" && st.status === "done" && fs.existsSync(checkRoot)) {
+          const vr = await runShellCommand(checkRoot, verifyCmd, 60_000);
+          const outPreview = `${vr.stdout}\n${vr.stderr}`.trim().slice(-2000);
+          verifyGateResults.set(st.id, {
+            command: verifyCmd,
+            ok: vr.ok,
+            exitCode: vr.exitCode,
+            durationMs: vr.durationMs,
+            output: outPreview || undefined,
+          });
+          verifyBlock = `\n  [项目自动验证门禁 \`${verifyCmd}\` · 结果: ${vr.ok ? "✅ PASS (exit 0)" : `❌ FAIL (exit ${vr.exitCode})`} · ${vr.durationMs}ms]${outPreview ? `\n\`\`\`\n${outPreview}\n\`\`\`` : ""}`;
+          if (!vr.ok) {
+            deliverableHardFailures.set(
+              st.id,
+              `项目自动验证门禁 \`${verifyCmd}\` 未通过（exit ${vr.exitCode}）。报错摘要：\n${outPreview || "（无输出）"}\n请直接修复并确保重新运行 \`${verifyCmd}\` 返回 exit 0！`
+            );
           }
         }
 
@@ -667,10 +691,9 @@ export class LeadOrchestrator {
                     : []),
                 ].join("；");
                 deliverableBlock = `\n  [0 额度交付物真图与反占位符硬检 · ❌ FAIL] ${reasonText}`;
-                deliverableHardFailures.set(
-                  st.id,
-                  `交付物未通过本地真图与反占位符硬检（${reasonText}）。请使用 capture-cmd / capture-web 采集真实非空截图、删除所有占位符，并用 build-docx / verify-deliverable 重新编译校验通过！`
-                );
+                const prevFail = deliverableHardFailures.get(st.id);
+                const docFail = `交付物未通过本地真图与反占位符硬检（${reasonText}）。请使用 capture-cmd / capture-web 采集真实非空截图、删除所有占位符，并用 build-docx / verify-deliverable 重新编译校验通过！`;
+                deliverableHardFailures.set(st.id, prevFail ? `${prevFail}；${docFail}` : docFail);
               }
             } catch {
               // ignore verification errors on non-report markdown files
@@ -681,6 +704,14 @@ export class LeadOrchestrator {
         return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}${verifyBlock}${deliverableBlock}${diffBlock}`;
       })
     );
+
+    if (verifyGateResults.size > 0) {
+      const withVerify = run.subtasks.map((s) =>
+        verifyGateResults.has(s.id) ? { ...s, verifyGate: verifyGateResults.get(s.id)! } : s
+      );
+      run = this.db.updateOrchestration(orchId, { subtasks: withVerify })!;
+      this.emit(run);
+    }
 
     const MAX_AUTO_REWORK_ROUNDS = 8;
     const verdictPrompt = this.chatEngine.buildContextPrompt(conv, run.facilitatorId, "chat_only", {
@@ -737,7 +768,7 @@ export class LeadOrchestrator {
       const prev = reworkReasonsBySubtask.get(subId);
       if (!prev) {
         reworkReasonsBySubtask.set(subId, hardReason);
-      } else if (!prev.includes("反占位符硬检")) {
+      } else if (!prev.includes("反占位符硬检") && !prev.includes("项目自动验证门禁")) {
         reworkReasonsBySubtask.set(subId, `${prev}；${hardReason}`);
       }
     }

@@ -331,7 +331,7 @@ export function RightWorkspace({
                   key={tab.id}
                   type="button"
                   onClick={() => setSubTab(tab.id)}
-                  className="inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-all"
+                  className="inline-flex items-center justify-center gap-0.5 whitespace-nowrap rounded-lg px-1 py-1.5 text-[11px] font-medium transition-all"
                   style={
                     active
                       ? {
