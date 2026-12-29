@@ -795,9 +795,10 @@ export class ChatEngine {
     return conv;
   }
 
-  listBusyAgents(): AgentId[] {
+  listBusyAgents(conversationId?: string): AgentId[] {
     const set = new Set<AgentId>();
     for (const run of this.activeRuns.values()) {
+      if (conversationId && run.conversationId !== conversationId) continue;
       set.add(run.agentId);
     }
     return [...set];

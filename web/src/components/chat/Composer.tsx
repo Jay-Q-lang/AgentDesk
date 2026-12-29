@@ -489,13 +489,13 @@ export function Composer({
         </button>
       </div>
 
-      {/* Lower Layer: Integrated Command Toolbar */}
+      {/* Lower Layer: Integrated Single-Row Command Toolbar (never wraps or jumps height on mode switch) */}
       <div
-        className="flex flex-wrap items-center justify-between gap-1.5 border-t px-2 py-1.5"
+        className="flex flex-wrap items-center justify-between gap-1 border-t px-2 py-1.5 sm:flex-nowrap"
         style={{ borderColor: "var(--hub-border-subtle)" }}
       >
         {/* Left: Attach + Slash + Mention + Mode Switcher */}
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
           <input
             ref={fileRef}
             type="file"
@@ -512,12 +512,12 @@ export function Composer({
           <button
             type="button"
             onClick={() => fileRef.current?.click()}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{ color: "var(--hub-text-secondary)" }}
             title="上传附件或截图"
           >
             <Paperclip size={14} />
-            <span className="hidden sm:inline">附件</span>
+            <span className="hidden lg:inline">附件</span>
           </button>
 
           <button
@@ -527,7 +527,7 @@ export function Composer({
               setSlashForced((v) => !v);
               areaRef.current?.focus();
             }}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{
               color: slashForced || slashMatch !== null ? "var(--hub-accent)" : "var(--hub-text-secondary)",
               background: slashForced || slashMatch !== null ? "var(--hub-accent-soft)" : "transparent",
@@ -535,7 +535,7 @@ export function Composer({
             title="命令与本地技能 (/)"
           >
             <Slash size={13} />
-            <span className="hidden sm:inline">技能</span>
+            <span className="hidden lg:inline">技能</span>
           </button>
 
           <button
@@ -545,7 +545,7 @@ export function Composer({
               setMentionForced((v) => !v);
               areaRef.current?.focus();
             }}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{
               color: mentionForced || mentionMatch !== null ? "var(--hub-accent)" : "var(--hub-text-secondary)",
               background: mentionForced || mentionMatch !== null ? "var(--hub-accent-soft)" : "transparent",
@@ -553,20 +553,20 @@ export function Composer({
             title="点名在线 AI 成员 (@)"
           >
             <AtSign size={13} />
-            <span className="hidden sm:inline">成员</span>
+            <span className="hidden lg:inline">成员</span>
           </button>
 
           <span className="mx-0.5 hidden h-4 w-px sm:inline-block" style={{ background: "var(--hub-border)" }} />
 
-          {/* Clean 3-Segment Mode Switcher: Direct Concurrent vs Smart Captain vs Dual-Worker Horse Race */}
-          <div className="inline-flex rounded-xl p-0.5 text-[11px]" style={{ background: "var(--hub-surface-soft)" }}>
+          {/* Compact Single-Row 3-Segment Mode Switcher */}
+          <div className="inline-flex shrink-0 rounded-xl p-0.5 text-[11px]" style={{ background: "var(--hub-surface-soft)" }}>
             {(
               [
-                ["chat", "自由并发", Zap],
-                ["captain", "主理人托管", Crown],
-                ["race", "双人赛马", Flag],
+                ["chat", "直聊", Zap, "自由并发直聊：多 AI 同时回复或 @点名"],
+                ["captain", "主理人", Crown, "主理人智能托管：自动拆单省额度执行与验收"],
+                ["race", "赛马", Flag, "双人赛马：豆包 + WorkBuddy 双沙箱同时写并实测打分"],
               ] as const
-            ).map(([k, label, Icon]) => {
+            ).map(([k, label, Icon, tip]) => {
               const on = mode === k;
               const activeBg = k === "race" ? "#059669" : "var(--hub-accent)";
               const activeShadow =
@@ -576,12 +576,8 @@ export function Composer({
                   key={k}
                   type="button"
                   onClick={() => onModeChange(k)}
-                  title={
-                    k === "race"
-                      ? "豆包 + WorkBuddy 在两个独立 Git 沙箱同时实现同一需求，自动跑实测门禁并由大脑评分推荐赢家"
-                      : undefined
-                  }
-                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-all"
+                  title={tip}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium transition-all"
                   style={
                     on
                       ? { background: activeBg, color: "#fff", boxShadow: activeShadow }
@@ -596,15 +592,15 @@ export function Composer({
           </div>
         </div>
 
-        {/* Right: Member Model Picker Pill (always for regular AI members; Captain stays exclusively in TopBar) + Send */}
-        <div className="flex items-center gap-1.5">
+        {/* Right: Member Model Picker Pill + Polish + Voice + Send (always single-row, fixed compact width) */}
+        <div className="flex shrink-0 items-center gap-1">
           {activePickerAgent && !activePickerAgent.locked && activePickerAgent.power === "on" && (
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setModelPickerOpen((v) => !v)}
                 title="切换普通聊天 / 干活成员的模型"
-                className="inline-flex max-w-[180px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+                className="inline-flex max-w-[132px] items-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }}
               >
                 <AgentBrandIcon id={activePickerAgent.id} size={15} />
@@ -814,7 +810,7 @@ export function Composer({
             disabled={sending || (!text.trim() && pendingUploads.length === 0)}
             onClick={() => void submit(false)}
             title={sendShortcut === "ctrl_enter" ? "Ctrl+Enter 发送" : "Enter 发送（Shift+Enter 换行）"}
-            className="inline-flex h-8 items-center gap-1.5 rounded-xl px-3.5 text-xs font-medium text-white transition-opacity disabled:opacity-35"
+            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-3 text-xs font-medium text-white transition-opacity disabled:opacity-35"
             style={{ background: !moderatorStatus.running && mode === "race" ? "#059669" : "var(--hub-accent)" }}
           >
             <SendHorizontal size={13} />
@@ -822,9 +818,9 @@ export function Composer({
               {moderatorStatus.running
                 ? "插话"
                 : mode === "captain"
-                  ? "交主理人"
+                  ? "派单"
                   : mode === "race"
-                    ? "发起赛马"
+                    ? "开赛"
                     : "发送"}
             </span>
           </button>

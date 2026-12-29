@@ -411,6 +411,7 @@ async function connect(force = false) {
     const openProviders = await listOpenProviders();
     sendToServer({
       type: "bridge:hello",
+      clientId: chrome.runtime.id,
       version: chrome.runtime.getManifest().version,
       providers: Object.keys(PROVIDERS),
       openProviders,
@@ -752,6 +753,9 @@ function toWebSocketUrl(serverUrl, token) {
   url.pathname = "/api/bridge/ws";
   url.search = "";
   url.searchParams.set("token", token.trim());
+  if (chrome.runtime?.id) {
+    url.searchParams.set("clientId", chrome.runtime.id);
+  }
   return url.toString();
 }
 

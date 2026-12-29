@@ -148,3 +148,76 @@ test("BrowserBridgeHub replies bridge:pong to bridge:ping and supports POST /api
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("BrowserBridgeHub allows multiple coexisting bridge clients (e.g. 2 browser profiles) without kicking each other off", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bridge-multi-"));
+  const workDir = path.join(dir, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+  const hub = createHubServer({ dataDir: path.join(dir, "data"), defaultWorkDir: workDir, port: 0 });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", resolve));
+  const addr = hub.server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    await fetch(`${baseUrl}/api/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ browserBridgeEnabled: true }),
+    });
+    hub.powerGate.setPower("gemini", "on");
+    hub.powerGate.setPower("chatgpt", "on");
+    const statusRes = (await (await fetch(`${baseUrl}/api/bridge/status`)).json()) as { bridgeToken: string };
+    const wsUrl = `ws://127.0.0.1:${addr.port}/api/bridge/ws?token=${encodeURIComponent(statusRes.bridgeToken)}`;
+
+    let ws1Closed = false;
+    let ws2Closed = false;
+    const ws1 = new WebSocket(wsUrl);
+    const ws2 = new WebSocket(wsUrl);
+    ws1.addEventListener("close", () => { ws1Closed = true; });
+    ws2.addEventListener("close", () => { ws2Closed = true; });
+    await Promise.all([
+      new Promise<void>((resolve, reject) => {
+        ws1.addEventListener("open", () => resolve(), { once: true });
+        ws1.addEventListener("error", () => reject(new Error("ws1 failed")), { once: true });
+      }),
+      new Promise<void>((resolve, reject) => {
+        ws2.addEventListener("open", () => resolve(), { once: true });
+        ws2.addEventListener("error", () => reject(new Error("ws2 failed")), { once: true });
+      }),
+    ]);
+
+    ws1.send(JSON.stringify({ type: "bridge:hello", version: "1.1.4", openProviders: ["gemini"] }));
+    ws2.send(JSON.stringify({ type: "bridge:hello", version: "1.1.4", openProviders: ["chatgpt"] }));
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Neither client was kicked!
+    assert.equal(ws1Closed, false, "ws1 must NOT be kicked when ws2 connects");
+    assert.equal(ws2Closed, false, "ws2 must stay open");
+    const st = hub.browserBridge.getStatus();
+    assert.equal(st.connected, true);
+    assert.deepEqual(st.openProviders.sort(), ["chatgpt", "gemini"]);
+
+    // Route gemini strictly to ws1 (which has gemini open)
+    ws1.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { type?: string; id?: string; provider?: string };
+      if (msg.type === "bridge:run" && msg.id && msg.provider === "gemini") {
+        ws1.send(JSON.stringify({ type: "bridge:chunk", id: msg.id, text: "来自客户端1的Gemini回复" }));
+        ws1.send(JSON.stringify({ type: "bridge:complete", id: msg.id, text: "来自客户端1的Gemini回复" }));
+      }
+    });
+
+    const { done } = await hub.chatEngine.sendUserMessage("hall", {
+      text: "@Gemini 测多客户端路由",
+      targetAgents: ["gemini"],
+    });
+    const replies = await done;
+    assert.equal(replies[0].status, "done");
+    assert.equal(replies[0].content, "来自客户端1的Gemini回复");
+
+    ws1.close();
+    ws2.close();
+  } finally {
+    await hub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -59,7 +59,7 @@ function createFakeAcpChild(onPrompt: (text: string, writeObj: (o: unknown) => v
   return child;
 }
 
-test("buildDoubaoAcpArgs enforces plan mode in chat_only and bypass_permissions in work_chat", () => {
+test("buildDoubaoAcpArgs enforces default (read-only ask) mode in chat_only and bypass_permissions in work_chat", () => {
   const chatArgs = buildDoubaoAcpArgs({
     cwd: "D:\\work",
     capability: "chat_only",
@@ -69,7 +69,7 @@ test("buildDoubaoAcpArgs enforces plan mode in chat_only and bypass_permissions 
   });
   assert.deepEqual(chatArgs.slice(0, 4), ["acp", "serve", "-C", "D:\\sandbox"]);
   assert.ok(chatArgs.includes("--permission-mode"));
-  assert.equal(chatArgs[chatArgs.indexOf("--permission-mode") + 1], "plan");
+  assert.equal(chatArgs[chatArgs.indexOf("--permission-mode") + 1], "default");
   assert.equal(chatArgs[chatArgs.indexOf("--effort") + 1], "low");
 
   const workArgs = buildDoubaoAcpArgs({

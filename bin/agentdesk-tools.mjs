@@ -84,7 +84,13 @@ async function runParse(positionals, flags) {
     fail(`无法加载文档解析模块 server/docParser.ts: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  const fn = mod.parseDocumentFile || mod.parseDocument || mod.parseFile || mod.extractDocumentText || mod.default;
+  const fn =
+    mod.parseLocalFile ||
+    mod.parseDocumentFile ||
+    mod.parseDocument ||
+    mod.parseFile ||
+    mod.extractDocumentText ||
+    mod.default;
   if (typeof fn !== "function") {
     fail("server/docParser.ts 未导出可用的解析函数");
   }

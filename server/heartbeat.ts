@@ -504,6 +504,12 @@ export class HeartbeatService {
     for (const conv of this.db.listConversations()) {
       if (!conv.heartbeatEnabled) continue;
       if (this.runningConvIds.has(conv.id)) continue;
+      // Never interrupt an active AI turn or active Captain orchestration!
+      if (this.chatEngine.listBusyAgents(conv.id).length > 0) continue;
+      const hasActiveOrch = this.db
+        .listOrchestrations(conv.id)
+        .some((o) => o.phase === "decomposing" || o.phase === "executing" || o.phase === "reviewing");
+      if (hasActiveOrch) continue;
       const updatedMs = Date.parse(conv.updatedAt || "");
       const lastHbMs = conv.lastHeartbeatAt ? Date.parse(conv.lastHeartbeatAt) : 0;
       if (!Number.isFinite(updatedMs)) continue;

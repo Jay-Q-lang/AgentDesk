@@ -1724,9 +1724,10 @@ export function verifyDeliverable(opts: VerifyDeliverableOptions): DeliverableCh
  * compose local parsing, real command/web capture, Word compilation, and quality gating.
  */
 export function AGENTDESK_TOOLS_HINT(hubDir: string): string {
+  const tsxCli = path.join(hubDir, "node_modules", "tsx", "dist", "cli.mjs");
   const cli = path.join(hubDir, "bin", "agentdesk-tools.mjs");
   return [
-    `[AgentDesk 本地通用工具箱] 按需自由组合调用：node --import tsx "${cli}" <子命令>`,
+    `[AgentDesk 本地通用工具箱] 在任意目录均可直接调用（无需 cd）：node "${tsxCli}" "${cli}" <子命令>`,
     `1. 解析文档转 Markdown：parse <filePath> [--max-chars 12000]（支持 pptx/docx/xlsx/pdf/文本）`,
     `2. 真实执行命令并截终端图：capture-cmd --cwd <dir> --out <png> --cmd "<command>" [--title "标题"]`,
     `3. 网页/本地 HTML 真实截图：capture-web --target <url或html> --out <png> [--width 1280] [--height 820]`,

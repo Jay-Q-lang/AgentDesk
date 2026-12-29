@@ -143,13 +143,16 @@ export function buildDoubaoAcpArgs(opts: {
   sandboxDir: string;
 }): string[] {
   const effectiveCwd = opts.capability === "chat_only" ? opts.sandboxDir : opts.cwd;
+  // Use "default" (Always Ask) instead of "plan" in chat_only mode:
+  // "plan" mode instructs Doubao CLI to write .plans/*.md files and blocks waiting on permission!
+  // With "default" + immediate ACP permission rejection + isolated empty sandboxDir, chat_only replies in seconds with zero writes.
   const args = [
     "acp",
     "serve",
     "-C",
     effectiveCwd,
     "--permission-mode",
-    opts.capability === "chat_only" ? "plan" : "bypass_permissions",
+    opts.capability === "chat_only" ? "default" : "bypass_permissions",
   ];
   if (opts.model) args.push("--model", opts.model);
   if (opts.effort) args.push("--effort", opts.effort);
@@ -383,6 +386,43 @@ export class DoubaoAdapter implements CliAdapter {
           p.reject(new Error(asStr(errObj.message) || JSON.stringify(errObj)));
         } else {
           p.resolve(obj.result);
+        }
+        return;
+      }
+
+      // Immediately answer ACP server->client permission requests so Doubao NEVER hangs 300s waiting for approval!
+      if (obj.method === "session/request_permission" && (typeof obj.id === "number" || typeof obj.id === "string")) {
+        const params = asObj(obj.params);
+        const optionsArr = Array.isArray(params?.options) ? params.options : [];
+        const wantReject = opts.capability === "chat_only";
+        let chosenOptionId: string | null = null;
+        for (const rawOpt of optionsArr) {
+          const o = asObj(rawOpt);
+          const optId = asStr(o?.optionId);
+          const kind = asStr(o?.kind) ?? "";
+          if (!optId) continue;
+          if (wantReject && (kind.startsWith("reject") || optId.includes("reject"))) {
+            chosenOptionId = optId;
+            break;
+          }
+          if (!wantReject && (kind.startsWith("allow") || optId.includes("allow"))) {
+            chosenOptionId = optId;
+            break;
+          }
+        }
+        const reply = {
+          jsonrpc: "2.0",
+          id: obj.id,
+          result: {
+            outcome: chosenOptionId
+              ? { outcome: "selected", optionId: chosenOptionId }
+              : { outcome: "cancelled" },
+          },
+        };
+        try {
+          child.stdin?.write(`${JSON.stringify(reply)}\n`);
+        } catch {
+          /* ignore */
         }
         return;
       }
