@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ChatEngine } from "./chatEngine.ts";
 import { HubDb } from "./db.ts";
+import { verifyDeliverable } from "./deliverableTools.ts";
 import { EventBus } from "./events.ts";
 import type { ModeratorEngine } from "./moderator.ts";
 import { PowerGate } from "./powerGate.ts";
@@ -260,6 +261,12 @@ export class LeadOrchestrator {
     const facilitatorModel = input.facilitatorModel?.trim() || undefined;
     const facilitatorEffort = input.facilitatorEffort?.trim() || undefined;
 
+    await this.chatEngine.prepareForeignBrainBriefIfNeeded(
+      conv,
+      [input.facilitatorId, ...participants],
+      effectiveGoal
+    );
+
     let run = this.db.insertOrchestration({
       conversationId,
       round: 1,
@@ -294,7 +301,8 @@ export class LeadOrchestrator {
         `用户输入：${effectiveGoal}`,
         `智能意图判断规则：`,
         `A. 如果用户在探讨方案、辩论、头脑风暴、对比利弊、聊观点，不需要写代码改文件 → 必须判定 intent="discuss"（自动进入纯 Chat 多轮来回交锋）。默认把所有未禁言的在线成员（包括你自己同名成员）都放进 speakers 一起参与发言，如果用户指定了立场（如正方/反方），填进 stances！`,
-        `B. 如果用户明确要求写代码、改文件、生成脚本/文档、代码审计等干活任务 → 判定 intent="work"（拆解互不重叠的并发子任务，在 ownedPaths 划清文件边界）。`,
+        `B. 如果用户明确要求写代码、改文件、生成脚本/文档/实验报告、代码审计等干活任务 → 判定 intent="work"。`,
+        `【省额度与高准确度分工铁律】干活型任务默认只派 1 位最合适的国内干将（doubao 或 workbuddy，capability="work_chat"）一气呵成完成实操（读文档 → 跑脚本/实验 → 采集真实截图 → 编译成品），严禁让两位干将重复干同一份活浪费额度！只有在确实存在多个完全独立、互不重叠的模块时才拆多路并发（并在 ownedPaths 划清文件边界）；其余成员或国外大脑可按需设为 role="critic", capability="chat_only" 做独立挑刺复核。`,
         `回复末尾必须附带严格 JSON 代码块（二选一）：`,
         `讨论/辩论型：\n\`\`\`plan-json\n{"intent":"discuss","reason":"一句话原因","focus":"首轮交锋焦点","speakers":["doubao","workbuddy"],"stances":{"doubao":"正方（如适用）","workbuddy":"反方（如适用）"}}\n\`\`\``,
         `干活型：\n\`\`\`plan-json\n{"intent":"work","reason":"一句话分工思路","subtasks":[{"agentId":"doubao","role":"executor","capability":"work_chat","title":"简短任务名","instructions":"给该成员的清晰指令","ownedPaths":["示例.ts"]}]}\n\`\`\``,
@@ -384,24 +392,29 @@ export class LeadOrchestrator {
             artifactIds: [],
             conflictPaths: [],
           }))
-        : participants.map((id, idx) => {
-            const a = this.powerGate.getAgent(id);
-            const isCritic = idx > 0 && participants.length > 1;
-            return {
-              id: crypto.randomUUID(),
-              agentId: id,
-              role: isCritic ? "critic" : "executor",
-              capability: isCritic ? "chat_only" : a.capability,
-              title: isCritic ? "交叉复核与盲点检查" : "核心方案实现",
-              instructions: isCritic
-                ? `请以复核官（Critic）身份审查需求「${goal}」的风险、边界条件与改进建议。`
-                : `请完成用户需求：${goal}`,
-              ownedPaths: [],
-              status: "pending",
-              artifactIds: [],
-              conflictPaths: [],
-            };
-          });
+        : (() => {
+            let assignedPrimaryExecutor = false;
+            return participants.map((id) => {
+              const a = this.powerGate.getAgent(id);
+              const canExecute = a.capability === "work_chat" && !assignedPrimaryExecutor;
+              if (canExecute) assignedPrimaryExecutor = true;
+              const isCritic = !canExecute;
+              return {
+                id: crypto.randomUUID(),
+                agentId: id,
+                role: isCritic ? ("critic" as const) : ("executor" as const),
+                capability: isCritic ? ("chat_only" as const) : a.capability,
+                title: isCritic ? "交叉复核与盲点检查" : "核心方案实现",
+                instructions: isCritic
+                  ? `请以复核官（Critic）身份审查需求「${goal}」的风险、边界条件与改进建议。`
+                  : `请完成用户需求：${goal}`,
+                ownedPaths: [],
+                status: "pending" as const,
+                artifactIds: [],
+                conflictPaths: [],
+              };
+            });
+          })();
 
     run = this.db.updateOrchestration(run.id, {
       phase: input.requireApproval ? "awaiting_approval" : "executing",
@@ -594,15 +607,19 @@ export class LeadOrchestrator {
       (conv.projectId ? this.db.getProject(conv.projectId) : null) ?? this.db.findProjectByWorkDir(conv.workDir);
     const verifyCmd = linkedProj?.verifyCommand?.trim() || "";
 
+    const deliverableHardFailures = new Map<string, string>();
     const reportLines = await Promise.all(
       run.subtasks.map(async (st) => {
         const name = this.powerGate.getAgent(st.agentId).name;
         const conflictNote = st.conflictPaths.length ? ` ⚠️越界冲突文件: ${st.conflictPaths.join(", ")}` : "";
         let diffBlock = "";
         let verifyBlock = "";
+        let deliverableBlock = "";
+        let checkRoot = conv.workDir;
         if (st.worktreeId) {
           const wt = this.db.getWorktree(st.worktreeId);
           if (wt && wt.status === "active" && fs.existsSync(wt.worktreePath)) {
+            checkRoot = wt.worktreePath;
             try {
               const d = await getWorktreeDiff(wt.worktreePath, wt.baseBranch);
               if (!d.clean) {
@@ -622,7 +639,46 @@ export class LeadOrchestrator {
             }
           }
         }
-        return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}${verifyBlock}${diffBlock}`;
+
+        // Automatic 0-quota Hard Deliverable Verification for newly produced .md / .docx deliverables
+        if (st.capability === "work_chat" && st.artifactIds.length > 0) {
+          const stArts = st.artifactIds
+            .map((aid) => this.db.getArtifact(aid))
+            .filter((a): a is NonNullable<typeof a> => Boolean(a));
+          const mdArts = stArts.filter((a) => /\.md$/i.test(a.name) && fs.existsSync(a.path));
+          const docxArts = stArts.filter((a) => /\.docx$/i.test(a.name) && fs.existsSync(a.path));
+          if (mdArts.length > 0 || docxArts.length > 0) {
+            const primaryMd = mdArts[0]?.path;
+            const primaryDocx = docxArts[0]?.path;
+            try {
+              const dc = verifyDeliverable({
+                markdownPath: primaryMd,
+                markdown: primaryMd ? undefined : "",
+                baseDir: primaryMd ? path.dirname(primaryMd) : checkRoot,
+                docxPath: primaryDocx,
+              });
+              if (dc.ok) {
+                deliverableBlock = `\n  [0 额度交付物真图与反占位符硬检 · ✅ PASS] 已校验 ${dc.verifiedImageCount}/${dc.imageCount} 张真实非白屏图片${dc.docxValid ? "，Word(.docx) 结构完整" : ""}，零违规占位符`;
+              } else {
+                const reasonText = [
+                  ...dc.issues,
+                  ...(dc.placeholderHits.length > 0
+                    ? [`包含违规占位符：${dc.placeholderHits.join(", ")}`]
+                    : []),
+                ].join("；");
+                deliverableBlock = `\n  [0 额度交付物真图与反占位符硬检 · ❌ FAIL] ${reasonText}`;
+                deliverableHardFailures.set(
+                  st.id,
+                  `交付物未通过本地真图与反占位符硬检（${reasonText}）。请使用 capture-cmd / capture-web 采集真实非空截图、删除所有占位符，并用 build-docx / verify-deliverable 重新编译校验通过！`
+                );
+              }
+            } catch {
+              // ignore verification errors on non-report markdown files
+            }
+          }
+        }
+
+        return `- [${st.id}] ${name} (${st.title}) 状态:${st.status}${conflictNote}\n  摘要: ${st.summary ?? "无"}${verifyBlock}${deliverableBlock}${diffBlock}`;
       })
     );
 
@@ -674,6 +730,15 @@ export class LeadOrchestrator {
       if (matched) {
         const prev = reworkReasonsBySubtask.get(matched.id);
         reworkReasonsBySubtask.set(matched.id, prev ? `${prev}；${rw.reason}` : rw.reason);
+      }
+    }
+
+    for (const [subId, hardReason] of deliverableHardFailures.entries()) {
+      const prev = reworkReasonsBySubtask.get(subId);
+      if (!prev) {
+        reworkReasonsBySubtask.set(subId, hardReason);
+      } else if (!prev.includes("反占位符硬检")) {
+        reworkReasonsBySubtask.set(subId, `${prev}；${hardReason}`);
       }
     }
 

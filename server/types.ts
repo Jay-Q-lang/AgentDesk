@@ -248,6 +248,61 @@ export interface HorseRaceRun {
   updatedAt: string;
 }
 
+export type ParsedDocKind = "pptx" | "docx" | "xlsx" | "pdf" | "text" | "image" | "binary";
+
+export interface ContextPackFileEntry {
+  relativePath: string;
+  name: string;
+  ext: string;
+  kind: ParsedDocKind;
+  size: number;
+  mtimeMs: number;
+  included: boolean;
+  chars: number;
+  summary?: string;
+  warning?: string;
+}
+
+export interface ContextPackSnapshot {
+  workDir: string;
+  generatedAt: string;
+  selectedPaths: string[];
+  totalFilesScanned: number;
+  includedCount: number;
+  totalChars: number;
+  estimatedTokens: number;
+  maxChars: number;
+  truncated: boolean;
+  briefText?: string | null;
+  briefGeneratedBy?: AgentId | null;
+  files: ContextPackFileEntry[];
+  packText: string;
+}
+
+export interface DeliverableImageCheck {
+  ref: string;
+  resolvedPath: string | null;
+  exists: boolean;
+  format?: "png" | "jpeg" | "webp" | "gif" | "unknown";
+  width?: number;
+  height?: number;
+  bytes?: number;
+  looksBlank?: boolean;
+  issue?: string;
+}
+
+export interface DeliverableCheckResult {
+  ok: boolean;
+  sourcePath: string;
+  docxPath?: string | null;
+  docxValid?: boolean;
+  imageCount: number;
+  verifiedImageCount: number;
+  images: DeliverableImageCheck[];
+  placeholderHits: string[];
+  issues: string[];
+}
+
 export interface Conversation {
   id: string;
   title: string;

@@ -20,6 +20,7 @@ import { BROWSER_BRIDGE_AGENTS, BrowserBridgeHub } from "./browserBridge.ts";
 import { ChatEngine } from "./chatEngine.ts";
 import { detectTraeBinary, getWorkbuddyCheckinStatus, openDirInTrae, runAllCheckins } from "./checkin.ts";
 import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
+import { ContextPackManager } from "./contextPack.ts";
 import { HubDb } from "./db.ts";
 import { getAutostartStatus, sendDesktopNotification, setAutostartEnabled } from "./desktopNotify.ts";
 import { EventBus } from "./events.ts";
@@ -259,6 +260,9 @@ export function createHubServer(options: HubServerOptions = {}) {
     return adapterResolver(id);
   };
   const auth = new AuthManager(() => powerGate.getConfig());
+  const contextPacks = new ContextPackManager({
+    storePath: path.join(dataDir, "context-packs.json"),
+  });
   const chatEngine = new ChatEngine({
     db,
     powerGate,
@@ -266,6 +270,7 @@ export function createHubServer(options: HubServerOptions = {}) {
     uploadsRoot: uploadsDir,
     runsDir,
     adapterResolver: effectiveAdapterResolver,
+    contextPacks,
   });
   const projectMemory = new ProjectMemoryStore(path.join(dataDir, "project-memories"));
   const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });

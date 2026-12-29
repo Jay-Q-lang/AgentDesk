@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { CliAdapter } from "./adapters/types.ts";
 import { diffWorkDir, snapshotWorkDir } from "./artifacts.ts";
+import { buildOneShotBriefPrompt, ContextPackManager } from "./contextPack.ts";
 import { HALL_ID, HubDb } from "./db.ts";
+import { AGENTDESK_TOOLS_HINT } from "./deliverableTools.ts";
 import { EventBus } from "./events.ts";
 import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
 import type {
@@ -67,6 +70,8 @@ export interface ChatEngineDeps {
   uploadsRoot: string;
   runsDir: string;
   adapterResolver: (id: AgentId) => CliAdapter | null;
+  contextPacks?: ContextPackManager;
+  hubRootDir?: string;
 }
 
 export interface SendMessageInput {
@@ -102,6 +107,9 @@ interface ActiveRun {
   controller: AbortController;
 }
 
+const FOREIGN_BRAIN_SET: ReadonlySet<AgentId> = new Set(["chatgpt", "claude", "gemini", "grok"]);
+const DEFAULT_HUB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
 export class ChatEngine {
   private readonly db: HubDb;
   private readonly powerGate: PowerGate;
@@ -109,6 +117,8 @@ export class ChatEngine {
   private readonly uploadsRoot: string;
   private readonly runsDir: string;
   private readonly adapterResolver: (id: AgentId) => CliAdapter | null;
+  private readonly contextPacks: ContextPackManager;
+  private readonly hubRootDir: string;
   private readonly activeRuns = new Map<string, ActiveRun>();
 
   constructor(deps: ChatEngineDeps) {
@@ -118,6 +128,53 @@ export class ChatEngine {
     this.uploadsRoot = deps.uploadsRoot;
     this.runsDir = deps.runsDir;
     this.adapterResolver = deps.adapterResolver;
+    this.contextPacks = deps.contextPacks ?? new ContextPackManager();
+    this.hubRootDir = deps.hubRootDir ?? DEFAULT_HUB_ROOT;
+  }
+
+  /**
+   * Quota-saver: when a foreign free web brain is about to be called on a folder containing
+   * large PPTX/DOCX/PDF/XLSX documents (>5500 chars), silently condense them ONCE via an
+   * already-powered-ON domestic high-quota worker (doubao / workbuddy) and cache by file mtime!
+   * Strictly NEVER wakes any OFF agent.
+   */
+  async prepareForeignBrainBriefIfNeeded(
+    conv: Conversation,
+    targetAgents: readonly AgentId[],
+    goalHint?: string
+  ): Promise<void> {
+    if (!targetAgents.some((id) => FOREIGN_BRAIN_SET.has(id))) return;
+    if (this.contextPacks.get(conv.id)) return;
+
+    const inspected = this.contextPacks.inspectAutoFolder(conv.workDir);
+    if (!inspected.sig || !inspected.fullRichPack || inspected.fullRichPack.totalChars <= 5500) {
+      return;
+    }
+    if (this.contextPacks.getAutoBrief(inspected.sig)) return;
+
+    const compressorId: AgentId | undefined = (["doubao", "workbuddy"] as const).find((id) => {
+      try {
+        const a = this.powerGate.getAgent(id);
+        return !a.locked && a.power === "on";
+      } catch {
+        return false;
+      }
+    });
+    if (!compressorId) return;
+
+    try {
+      const prompt = buildOneShotBriefPrompt(inspected.fullRichPack, goalHint);
+      const res = await this.runSilentPrompt({
+        conversationId: conv.id,
+        agentId: compressorId,
+        prompt,
+      });
+      if (res.status === "done" && res.content.trim().length >= 80) {
+        this.contextPacks.setAutoBrief(inspected.sig, res.content.trim().slice(0, 3200), compressorId);
+      }
+    } catch {
+      // Fall back seamlessly to direct local 0-quota extraction
+    }
   }
 
   private agentDisplayName(id: AgentId): string {
@@ -143,7 +200,12 @@ export class ChatEngine {
     parts.push(
       capability === "chat_only"
         ? `你是「${agentName}」，正在一个实时多 AI 群聊中（纯 Chat 模式，严禁修改任何本地文件或执行写命令）。\n【群聊说话风格铁律】像真人在微信/群聊里说话一样自然、直接、有观点！日常闲聊/讨论/辩论每次控制在 3~6 句话（约 120~260 字），禁止写长篇大论、禁止套「一、前置定义 / 二、核心论点」这种论文/汇报模板和大表格（除非用户明确要求写长文）。`
-        : `你是「${agentName}」，正在一个实时多 AI 群聊中（拥有 Work+Chat 工具权限，工作目录：${conv.workDir}）。\n【群聊说话风格铁律】① 先判断用户意图：如果用户只是聊天、问看法、讨论或辩论，并没有让你改文件或写代码，就**像真人群聊一样自然简短地聊（控制在 3~6 句话、约 120~260 字）**，千万别端着工作汇报腔写两三千字长文！② 只有当用户明确要求写代码、改文件、生成文档或排查项目时，才调用工具干活，并在聊天里精炼汇报改了什么和核心结论。`
+        : [
+            `你是「${agentName}」，正在一个实时多 AI 群聊中（拥有 Work+Chat 工具权限，工作目录：${conv.workDir}）。`,
+            `【群聊说话风格铁律】① 先判断用户意图：如果用户只是聊天、问看法、讨论或辩论，并没有让你改文件或写代码，就**像真人群聊一样自然简短地聊（控制在 3~6 句话、约 120~260 字）**，千万别端着工作汇报腔写两三千字长文！② 只有当用户明确要求写代码、改文件、生成文档或排查项目时，才调用工具干活，并在聊天里精炼汇报改了什么和核心结论。`,
+            AGENTDESK_TOOLS_HINT(this.hubRootDir),
+            `【真实取证与成稿铁律】遇到 .pptx/.docx/.xlsx/.pdf 请用 parse 读取真实内容，严禁盲猜；若任务需要运行截图、网页/图表截图或生成 Word(.docx) 报告，必须真实运行并用 capture-cmd / capture-web 产出真图、用 build-docx 编译并用 verify-deliverable 校验通过，严禁写「[此处请自行插入截图]」等任何占位符或编造假路径！`,
+          ].join("\n")
     );
 
     const memories = this.db.listMemories(conv.id);
@@ -201,6 +263,17 @@ export class ChatEngine {
         (isIncremental ? "【自你上次发言后的增量新消息】\n" : "【群聊上下文】\n") +
           transcriptLines.join("\n\n")
       );
+    }
+
+    const isForeignBrain = FOREIGN_BRAIN_SET.has(targetAgentId);
+    const autoFolderCtx = this.contextPacks.getAutoContextForTurn({
+      conversationId: conv.id,
+      workDir: conv.workDir,
+      isForeignBrain,
+      isIncrementalDomestic: isIncremental && !isForeignBrain,
+    });
+    if (autoFolderCtx) {
+      parts.push(autoFolderCtx);
     }
 
     if (opts.quoteMessageId) {
@@ -612,6 +685,9 @@ export class ChatEngine {
       this.events.publish({ type: "artifact.created", artifact: art });
     }
     const attachmentPaths = attached.map((a) => a.path);
+
+    // Silently pre-condense large PPT/Word/PDF/Excel folders via domestic AI before hitting foreign web brains
+    await this.prepareForeignBrainBriefIfNeeded(conv, targets, text);
 
     const recordedTurnFiles = new Set<string>();
     const promises = targets.map((agentId) => {
