@@ -19,6 +19,7 @@ import {
   buildContextPack,
   buildOneShotBriefPrompt,
   ContextPackManager,
+  extractQueryKeywords,
   scanProjectFiles,
 } from "../server/contextPack.ts";
 
@@ -397,5 +398,114 @@ test("buildContextPack blocks path traversal, enforces budget, and ContextPackMa
     assert.equal(reloaded.get("conv-1"), null);
   } finally {
     fs.rmSync(outerDir, { recursive: true, force: true });
+  }
+});
+
+function buildTwentySlidePptx(): Buffer {
+  const entries: Array<{ name: string; data: string }> = [];
+  for (let i = 1; i <= 20; i += 1) {
+    const body =
+      i === 18
+        ? "第18页核心结论：净利润公式 = 营业收入 - 渠道成本 - 税费支出（核心考核指标 PROFIT_FORMULA_V2）"
+        : `常规背景说明第 ${i} 页：` + "项目背景介绍与常规数据汇总。".repeat(30);
+    entries.push({
+      name: `ppt/slides/slide${i}.xml`,
+      data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody>
+    <a:p><a:r><a:t>议题 ${i}</a:t></a:r></a:p>
+    <a:p><a:r><a:t>${body}</a:t></a:r></a:p>
+  </p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>`,
+    });
+  }
+  return createZipBuffer(entries);
+}
+
+test("buildContextPack & getAutoContextForTurn prioritize files and slice matching slides/windows by query keywords", () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-query-pack-"));
+  fs.mkdirSync(path.join(workDir, "src"), { recursive: true });
+
+  try {
+    // 1. Long 20-slide PPTX (~9000+ chars) with target formula on Slide 18
+    fs.writeFileSync(path.join(workDir, "annual_deck.pptx"), buildTwentySlidePptx());
+
+    // 2. Unrelated newer markdown file
+    fs.writeFileSync(
+      path.join(workDir, "README.md"),
+      "# Generic Overview\n" + "Unrelated boilerplate paragraph.\n".repeat(80),
+      "utf8"
+    );
+
+    // 3. Long code file (~7000 chars) where target function is near line 180
+    const codeLines: string[] = ["// calc_profit module header"];
+    for (let i = 1; i <= 170; i += 1) {
+      codeLines.push(`export function helper_${i}(x: number) { return x + ${i}; } // filler line padding`);
+    }
+    codeLines.push("export function computeTaxRounding(revenue: number, taxRate: number) {");
+    codeLines.push("  // TARGET_TAX_ROUNDING_FIX: bank rounding precision check");
+    codeLines.push("  return Math.round(revenue * taxRate * 100) / 100;");
+    codeLines.push("}");
+    for (let i = 171; i <= 210; i += 1) {
+      codeLines.push(`export function tail_${i}(x: number) { return x * ${i}; }`);
+    }
+    fs.writeFileSync(path.join(workDir, "src", "calc_profit.js"), codeLines.join("\n"), "utf8");
+
+    // Verify extractQueryKeywords captures filenames, EN tokens, slide numbers, and CN chunks minus stopwords
+    const kw = extractQueryKeywords("请帮我看看 annual_deck.pptx 第 18 页里的净利润公式和 calc_profit.js 的 taxRate");
+    assert.ok(kw.slideNumbers.includes(18));
+    assert.ok(kw.filenames.includes("annual_deck.pptx"));
+    assert.ok(kw.filenames.includes("calc_profit.js"));
+    assert.ok(kw.tokens.includes("taxrate"));
+    assert.ok(kw.tokens.some((t) => t.includes("净利润") || t.includes("公式")));
+
+    // Test A: Long PPTX query hits Slide 18 even with tight perFileMaxChars=1800
+    const slidePack = buildContextPack(workDir, {
+      maxChars: 3200,
+      perFileMaxChars: 1800,
+      query: "帮我分析一下 PPT 第 18 页里的净利润公式",
+    });
+    assert.equal(slidePack.selectedPaths[0], "annual_deck.pptx");
+    assert.ok(slidePack.totalChars <= 3200);
+    assert.match(slidePack.packText, /第 18 页/);
+    assert.match(slidePack.packText, /PROFIT_FORMULA_V2/);
+    assert.equal(slidePack.truncated, true);
+
+    // Test B: Code file query ranks calc_profit.js #1 above PPTX and slices the matching window deep in the file
+    const codePack = buildContextPack(workDir, {
+      maxChars: 3200,
+      perFileMaxChars: 1600,
+      query: "fix calc_profit.js computeTaxRounding taxRate rounding",
+    });
+    assert.equal(codePack.selectedPaths[0], "src/calc_profit.js");
+    assert.ok(codePack.totalChars <= 3200);
+    assert.match(codePack.packText, /TARGET_TAX_ROUNDING_FIX/);
+    assert.match(codePack.packText, /computeTaxRounding/);
+
+    // Test C: getAutoContextForTurn for Foreign Brain deterministically returns 0-quota query-sliced context (docs + code)
+    const mgr = new ContextPackManager();
+    const foreignCtx = mgr.getAutoContextForTurn({
+      conversationId: "conv-foreign",
+      workDir,
+      isForeignBrain: true,
+      isIncrementalDomestic: false,
+      query: "检查 calc_profit.js 里的 taxRate 舍入逻辑和第18页净利润公式",
+    });
+    assert.match(foreignCtx, /项目资料包（本地 0 额度提取/);
+    assert.match(foreignCtx, /TARGET_TAX_ROUNDING_FIX/);
+    assert.match(foreignCtx, /PROFIT_FORMULA_V2/);
+    assert.ok(foreignCtx.length <= 12_500);
+
+    // Incremental domestic turn still skips redundant re-injection
+    const incDomestic = mgr.getAutoContextForTurn({
+      conversationId: "conv-dom",
+      workDir,
+      isForeignBrain: false,
+      isIncrementalDomestic: true,
+      query: "继续改一下",
+    });
+    assert.equal(incDomestic, "");
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 });

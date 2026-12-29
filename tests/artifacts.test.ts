@@ -88,8 +88,9 @@ test("GET /api/artifacts/:id/content supports HTTP Range 206 requests for audio/
   const { port } = hub.server.address() as { port: number };
   const base = `http://127.0.0.1:${port}`;
   try {
+    const conv = hub.db.createConversation({ title: "音频Range测试", workDir });
     const payload = Buffer.from("0123456789ABCDEF");
-    const upRes = await fetch(`${base}/api/conversations/hall/uploads`, {
+    const upRes = await fetch(`${base}/api/conversations/${conv.id}/uploads`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: "voice.mp3", dataBase64: payload.toString("base64") }),

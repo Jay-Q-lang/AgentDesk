@@ -49,18 +49,16 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 }
 
 const AUTO_SEND_KEY = "hub_voice_auto_send";
-const AUTO_POLISH_KEY = "hub_voice_auto_polish";
 const AUTO_SEND_DELAY_MS = 1800;
 
 export interface UseVoiceInputOptions {
   currentText: string;
   onChangeText: (next: string) => void;
-  onAutoSend: (finalText: string, opts: { autoPolish: boolean }) => void;
-  onSpeechDone?: (finalText: string) => void;
+  onAutoSend: (finalText: string) => void;
   disabled?: boolean;
 }
 
-export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechDone, disabled }: UseVoiceInputOptions) {
+export function useVoiceInput({ currentText, onChangeText, onAutoSend, disabled }: UseVoiceInputOptions) {
   const supported = getSpeechRecognitionCtor() !== null;
   const [listening, setListening] = useState(false);
   const [interimText, setInterimText] = useState("");
@@ -73,34 +71,21 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
       return false;
     }
   });
-  const [autoPolish, setAutoPolishState] = useState<boolean>(() => {
-    try {
-      // Enabled by default so fast speech / stuttering is auto-cleaned for user review
-      return localStorage.getItem(AUTO_POLISH_KEY) !== "0";
-    } catch {
-      return true;
-    }
-  });
 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   const baseTextRef = useRef("");
   const committedRef = useRef("");
   const latestMergedRef = useRef("");
-  const hadSpeechRef = useRef(false);
   const autoSendRef = useRef(autoSend);
-  const autoPolishRef = useRef(autoPolish);
   const autoSendTimerRef = useRef<number | null>(null);
   const currentTextRef = useRef(currentText);
   const onChangeTextRef = useRef(onChangeText);
   const onAutoSendRef = useRef(onAutoSend);
-  const onSpeechDoneRef = useRef(onSpeechDone);
 
   currentTextRef.current = currentText;
   onChangeTextRef.current = onChangeText;
   onAutoSendRef.current = onAutoSend;
-  onSpeechDoneRef.current = onSpeechDone;
   autoSendRef.current = autoSend;
-  autoPolishRef.current = autoPolish;
 
   const clearAutoSendTimer = useCallback(() => {
     if (autoSendTimerRef.current !== null) {
@@ -124,42 +109,23 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
     [clearAutoSendTimer]
   );
 
-  const setAutoPolish = useCallback((next: boolean) => {
-    setAutoPolishState(next);
-    autoPolishRef.current = next;
-    try {
-      localStorage.setItem(AUTO_POLISH_KEY, next ? "1" : "0");
-    } catch {
-      // ignore storage errors
+  const stop = useCallback(() => {
+    clearAutoSendTimer();
+    const rec = recRef.current;
+    recRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
     }
-  }, []);
-
-  const stop = useCallback(
-    (opts?: { triggerPolish?: boolean }) => {
-      clearAutoSendTimer();
-      const rec = recRef.current;
-      recRef.current = null;
-      const shouldPolish = Boolean(opts?.triggerPolish && hadSpeechRef.current && autoPolishRef.current);
-      const captured = latestMergedRef.current.trim();
-      hadSpeechRef.current = false;
-      if (rec) {
-        rec.onresult = null;
-        rec.onerror = null;
-        rec.onend = null;
-        try {
-          rec.stop();
-        } catch {
-          // ignore
-        }
-      }
-      setListening(false);
-      setInterimText("");
-      if (shouldPolish && captured) {
-        onSpeechDoneRef.current?.(captured);
-      }
-    },
-    [clearAutoSendTimer]
-  );
+    setListening(false);
+    setInterimText("");
+  }, [clearAutoSendTimer]);
 
   const start = useCallback(() => {
     if (disabled) return;
@@ -187,7 +153,6 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
     baseTextRef.current = currentTextRef.current;
     committedRef.current = "";
     latestMergedRef.current = currentTextRef.current;
-    hadSpeechRef.current = false;
 
     rec.onstart = () => {
       setListening(true);
@@ -197,7 +162,6 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
     rec.onresult = (event) => {
       let finalChunk = "";
       let interimChunk = "";
-      // Rebuild full transcript from results[0..n] to avoid mobile/Edge duplicate index bugs
       for (let i = 0; i < event.results.length; i++) {
         const res = event.results[i];
         const piece = res[0]?.transcript ?? "";
@@ -208,9 +172,6 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
 
       const normalizedFinal = normalizeVoiceText(finalChunk);
       const normalizedInterim = normalizeVoiceText(interimChunk);
-      if (normalizedFinal.trim() || normalizedInterim.trim()) {
-        hadSpeechRef.current = true;
-      }
       committedRef.current = normalizedFinal;
       setInterimText(normalizedInterim);
 
@@ -225,8 +186,8 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
           autoSendTimerRef.current = null;
           setAutoSendPending(false);
           const toSend = latestMergedRef.current.trim();
-          stop({ triggerPolish: false });
-          if (toSend) onAutoSendRef.current(toSend, { autoPolish: autoPolishRef.current });
+          stop();
+          if (toSend) onAutoSendRef.current(toSend);
         }, AUTO_SEND_DELAY_MS);
       }
     };
@@ -252,14 +213,8 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
       if (recRef.current === rec) {
         recRef.current = null;
         clearAutoSendTimer();
-        const shouldPolish = Boolean(hadSpeechRef.current && autoPolishRef.current);
-        const captured = latestMergedRef.current.trim();
-        hadSpeechRef.current = false;
         setListening(false);
         setInterimText("");
-        if (shouldPolish && captured) {
-          onSpeechDoneRef.current?.(captured);
-        }
       }
     };
 
@@ -273,13 +228,12 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
   }, [clearAutoSendTimer, disabled, stop]);
 
   const toggle = useCallback(() => {
-    if (listening) stop({ triggerPolish: true });
+    if (listening) stop();
     else start();
   }, [listening, start, stop]);
 
   const clearError = useCallback(() => setError(null), []);
 
-  // Desktop hands-free shortcut: Alt + V toggles voice dictation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "v") {
@@ -301,8 +255,6 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
     autoSend,
     autoSendPending,
     setAutoSend,
-    autoPolish,
-    setAutoPolish,
     start,
     stop,
     toggle,

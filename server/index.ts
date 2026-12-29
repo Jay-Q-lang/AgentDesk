@@ -15,25 +15,22 @@ import {
   validateWorkDir,
 } from "./artifacts.ts";
 import { AuthManager, checkCsrf, clientRateKey, isDirectLoopback, isHttpsRequest } from "./auth.ts";
-import { BOT_TEMPLATES, BotManager } from "./bots.ts";
 import { BROWSER_BRIDGE_AGENTS, BrowserBridgeHub } from "./browserBridge.ts";
 import { ChatEngine } from "./chatEngine.ts";
-import { detectTraeBinary, getWorkbuddyCheckinStatus, openDirInTrae, runAllCheckins } from "./checkin.ts";
-import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, loadConfig, updatePin } from "./config.ts";
-import { ContextPackManager } from "./contextPack.ts";
+import { claimWorkbuddyCheckin, getWorkbuddyCheckinStatus } from "./checkin.ts";
+import { ALL_AGENT_IDS, DEFAULT_WORK_DIR, DOMESTIC_AGENTS, loadConfig, updatePin } from "./config.ts";
+import { ContextPackManager, inspectSingleUploadedFile } from "./contextPack.ts";
 import { HubDb } from "./db.ts";
 import { getAutostartStatus, sendDesktopNotification, setAutostartEnabled } from "./desktopNotify.ts";
 import { EventBus } from "./events.ts";
-import { HeartbeatService } from "./heartbeat.ts";
 import { HorseRaceEngine } from "./horseRace.ts";
 import { HubMcpServer } from "./mcp.ts";
-import { ModeratorEngine } from "./moderator.ts";
 import { discoverNetworkUrls } from "./network.ts";
-import { LeadOrchestrator } from "./orchestrator.ts";
-import { polishText } from "./polish.ts";
+import { buildOfficePreview, readDocxMediaEntry } from "./officePreview.ts";
 import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
 import { ProjectMemoryStore } from "./projectMemory.ts";
 import { scanLocalSkills } from "./skills.ts";
+import { TerminalManager } from "./terminal.ts";
 import {
   createWorktree,
   discardWorktree,
@@ -48,15 +45,14 @@ import type {
   AgentId,
   AgentPowerState,
   AgentRolePreset,
-  BotSuggestionStatus,
+  ConversationKind,
   DomesticAgentId,
-  LedgerTaskStatus,
-  ModeratorConfig,
-  OrchestrationDefaults,
-  PolishMode,
+  SendShortcut,
+  UploadedParseMeta,
 } from "./types.ts";
 
 const MAX_BODY_BYTES = 18 * 1024 * 1024; // 18MB (covers ~12MB base64 file uploads)
+const MAX_PROJECT_MEMORY_BYTES = 32 * 1024;
 
 export interface HubServerOptions {
   dataDir?: string;
@@ -126,6 +122,10 @@ async function readJson<T = Record<string, unknown>>(req: IncomingMessage): Prom
 
 function isAgentId(v: string): v is AgentId {
   return (ALL_AGENT_IDS as readonly string[]).includes(v);
+}
+
+function isDomesticAgentId(v: unknown): v is DomesticAgentId {
+  return v === "doubao" || v === "workbuddy";
 }
 
 const EXECUTABLE_EXTS = new Set([".ps1", ".cmd", ".bat", ".exe", ".com", ".vbs", ".js", ".mjs", ".cjs", ".lnk", ".msi", ".scr"]);
@@ -249,8 +249,10 @@ export function createHubServer(options: HubServerOptions = {}) {
     }
   }
   const powerGate = new PowerGate(configPath, initialConfig);
-  const db = new HubDb(dbPath, defaultWorkDir);
+  const projectMemory = new ProjectMemoryStore(path.join(dataDir, "project-memories"));
+  const db = new HubDb(dbPath, defaultWorkDir, projectMemory);
   const events = new EventBus();
+  const terminalManager = new TerminalManager(events);
   const browserBridge = new BrowserBridgeHub(events, () => powerGate.getConfig().bridgeToken);
   const effectiveAdapterResolver = (id: AgentId): CliAdapter | null => {
     if (options.adapterResolver) return options.adapterResolver(id);
@@ -271,17 +273,6 @@ export function createHubServer(options: HubServerOptions = {}) {
     runsDir,
     adapterResolver: effectiveAdapterResolver,
     contextPacks,
-  });
-  const projectMemory = new ProjectMemoryStore(path.join(dataDir, "project-memories"));
-  const moderator = new ModeratorEngine({ db, powerGate, events, chatEngine });
-  const orchestrator = new LeadOrchestrator({ db, powerGate, events, chatEngine, moderator, projectMemory });
-  const heartbeat = new HeartbeatService({ db, powerGate, events, chatEngine });
-  const bots = new BotManager({
-    botsRoot: path.join(dataDir, "bots"),
-    db,
-    powerGate,
-    events,
-    chatEngine,
     projectMemory,
   });
   const horseRace = new HorseRaceEngine({
@@ -297,44 +288,32 @@ export function createHubServer(options: HubServerOptions = {}) {
     powerGate,
     events,
     chatEngine,
-    orchestrator,
-    heartbeat,
     browserBridge,
-    bots,
+    projectMemory,
+    forbiddenRoots: internalForbiddenRoots,
   });
-  heartbeat.start();
-  bots.startScheduler();
-  if (!options.adapterResolver && process.env.HUB_DISABLE_PREWARM !== "1") {
-    events.onEvent((ev) => {
-      void bots.handleHubEvent(ev);
-    });
-  }
+
+  const pickDefaultPrimaryWorker = (): DomesticAgentId => {
+    const online = powerGate.onlineAgentIds();
+    const firstOnline = DOMESTIC_AGENTS.find((id) => online.includes(id));
+    return firstOnline ?? "doubao";
+  };
 
   const prewarmEnabled = !options.adapterResolver && process.env.HUB_DISABLE_PREWARM !== "1";
   const prewarmTimers: Array<ReturnType<typeof setTimeout>> = [];
-  const prewarmDomesticAgent = (id: "doubao" | "workbuddy") => {
+  const prewarmDomesticAgent = (id: DomesticAgentId) => {
     if (!prewarmEnabled) return;
     const cfg = powerGate.getConfig();
     const agent = cfg.agents[id];
     if (!agent || agent.locked || agent.power !== "on") return;
     const adapter = effectiveAdapterResolver(id);
     if (!adapter?.warmUp) return;
-    const hallConv = db.getConversation("hall");
-    const workDir = hallConv?.workDir || cfg.defaultWorkDir;
-    // 1. Prewarm fast polish session (0 tokens!)
+    const latestConv = db.listConversations()[0];
+    const workDir = latestConv?.workDir || cfg.defaultWorkDir;
+    const sessionKey = latestConv ? `${latestConv.id}:${id}` : `default:${id}`;
     void adapter
       .warmUp({
-        sessionKey: `polish:${id}`,
-        cwd: workDir,
-        capability: "chat_only",
-        model: agent.model,
-        effort: agent.effort || "low",
-      })
-      .catch(() => {});
-    // 2. Prewarm main Hall chat session (0 tokens!)
-    void adapter
-      .warmUp({
-        sessionKey: `hall:${id}`,
+        sessionKey,
         cwd: workDir,
         capability: agent.capability,
         model: agent.model,
@@ -352,6 +331,38 @@ export function createHubServer(options: HubServerOptions = {}) {
     prewarmTimers.push(t);
   }
 
+  const resolveAllowedWorkDir = (rawDir: string | null | undefined): string => {
+    const cfg = powerGate.getConfig();
+    const candidate = rawDir?.trim() || cfg.defaultWorkDir;
+    const allowedRoots = [
+      ...cfg.workDirWhitelist,
+      cfg.defaultWorkDir,
+      ...db.listProjects().map((p) => p.workDir),
+    ];
+    return validateWorkDir(candidate, allowedRoots, internalForbiddenRoots);
+  };
+
+  const resolveSafeArtifactPath = (artId: string): { art: NonNullable<ReturnType<HubDb["getArtifact"]>>; safePath: string } | { status: number; error: string } => {
+    const art = db.getArtifact(artId);
+    if (!art) return { status: 404, error: "产物不存在" };
+    const conv = db.getConversation(art.conversationId);
+    if (!conv) return { status: 404, error: "关联会话不存在" };
+    const convUploadDir = path.join(uploadsDir, conv.id);
+    const allowedRoots = art.kind === "upload" ? [convUploadDir] : [conv.workDir, convUploadDir];
+    const forbiddenForThis =
+      art.kind === "upload" ? internalForbiddenRoots.filter((r) => r !== dataDir) : internalForbiddenRoots;
+    let safePath: string;
+    try {
+      safePath = assertPathWithin(art.path, allowedRoots, forbiddenForThis);
+    } catch {
+      return { status: 403, error: "禁止访问工作目录之外的路径" };
+    }
+    if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
+      return { status: 404, error: "磁盘文件不存在" };
+    }
+    return { art, safePath };
+  };
+
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
     resAcceptEncoding.set(res, String(req.headers["accept-encoding"] ?? ""));
@@ -360,7 +371,7 @@ export function createHubServer(options: HubServerOptions = {}) {
       const url = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
       const pathname = url.pathname;
 
-      // Streamable HTTP Remote MCP Server (strictly Bearer-token authenticated, e.g. for Meta Muse)
+      // Streamable HTTP Remote MCP Server (strictly Bearer-token authenticated, e.g. for Muse)
       if (pathname === "/mcp") {
         await mcpServer.handleRequest(req, res);
         return;
@@ -481,7 +492,7 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
-      // Settings
+      // Settings (V2)
       if (pathname === "/api/settings" && method === "GET") {
         const cfg = powerGate.getConfig();
         const direct = isDirectLoopback(req);
@@ -495,11 +506,9 @@ export function createHubServer(options: HubServerOptions = {}) {
           bridgeToken: direct ? cfg.bridgeToken : undefined,
           mcpToken: direct ? cfg.mcpToken : undefined,
           desktopNotifications: cfg.desktopNotifications,
-          polishEngine: cfg.polishEngine,
-          polishMode: cfg.polishMode,
           requireSafeIpForForeign: cfg.requireSafeIpForForeign,
           prewarmDomesticOnBoot: cfg.prewarmDomesticOnBoot,
-          orchestration: cfg.orchestration,
+          sendShortcut: cfg.sendShortcut,
           accessPin: direct ? cfg.accessPin : undefined,
           directLoopback: direct,
         });
@@ -508,9 +517,12 @@ export function createHubServer(options: HubServerOptions = {}) {
       if (pathname === "/api/warm/status" && method === "GET") {
         const dbAdapter = effectiveAdapterResolver("doubao");
         const wbAdapter = effectiveAdapterResolver("workbuddy");
+        const latestConv = db.listConversations()[0];
+        const dbKey = latestConv ? `${latestConv.id}:doubao` : "default:doubao";
+        const wbKey = latestConv ? `${latestConv.id}:workbuddy` : "default:workbuddy";
         sendJson(res, 200, {
-          doubao: Boolean(dbAdapter?.hasWarmSession?.("polish:doubao") || dbAdapter?.hasWarmSession?.("hall:doubao")),
-          workbuddy: Boolean(wbAdapter?.hasWarmSession?.("polish:workbuddy") || wbAdapter?.hasWarmSession?.("hall:workbuddy")),
+          doubao: Boolean(dbAdapter?.hasWarmSession?.(dbKey) || dbAdapter?.hasWarmSession?.("default:doubao")),
+          workbuddy: Boolean(wbAdapter?.hasWarmSession?.(wbKey) || wbAdapter?.hasWarmSession?.("default:workbuddy")),
         });
         return;
       }
@@ -522,43 +534,19 @@ export function createHubServer(options: HubServerOptions = {}) {
           powerOffAllOnBoot?: boolean;
           browserBridgeEnabled?: boolean;
           desktopNotifications?: boolean;
-          polishEngine?: AgentId;
-          polishMode?: PolishMode;
           requireSafeIpForForeign?: boolean;
           prewarmDomesticOnBoot?: boolean;
-          orchestration?: Partial<OrchestrationDefaults>;
+          sendShortcut?: SendShortcut;
           newPin?: string;
         }>(req);
         let next = { ...powerGate.getConfig() };
         if (body.theme === "light" || body.theme === "dark") next.theme = body.theme;
         if (typeof body.powerOffAllOnBoot === "boolean") next.powerOffAllOnBoot = body.powerOffAllOnBoot;
         if (typeof body.desktopNotifications === "boolean") next.desktopNotifications = body.desktopNotifications;
-        if (body.polishEngine && isAgentId(body.polishEngine)) next.polishEngine = body.polishEngine;
-        if (body.polishMode === "clean" || body.polishMode === "expand") next.polishMode = body.polishMode;
         if (typeof body.requireSafeIpForForeign === "boolean") next.requireSafeIpForForeign = body.requireSafeIpForForeign;
         if (typeof body.prewarmDomesticOnBoot === "boolean") next.prewarmDomesticOnBoot = body.prewarmDomesticOnBoot;
-        if (body.orchestration && typeof body.orchestration === "object") {
-          next.orchestration = {
-            ...next.orchestration,
-            ...(body.orchestration.defaultFacilitator && isAgentId(body.orchestration.defaultFacilitator)
-              ? { defaultFacilitator: body.orchestration.defaultFacilitator }
-              : {}),
-            ...(typeof body.orchestration.facilitatorModel === "string"
-              ? { facilitatorModel: body.orchestration.facilitatorModel.trim() }
-              : {}),
-            ...(typeof body.orchestration.facilitatorEffort === "string"
-              ? { facilitatorEffort: body.orchestration.facilitatorEffort.trim() }
-              : {}),
-            ...(typeof body.orchestration.requireApprovalBeforeDispatch === "boolean"
-              ? { requireApprovalBeforeDispatch: body.orchestration.requireApprovalBeforeDispatch }
-              : {}),
-            ...(typeof body.orchestration.defaultMaxRounds === "number"
-              ? { defaultMaxRounds: Math.max(1, Math.min(12, Math.round(body.orchestration.defaultMaxRounds))) }
-              : {}),
-            ...(body.orchestration.sendShortcut === "enter" || body.orchestration.sendShortcut === "ctrl_enter"
-              ? { sendShortcut: body.orchestration.sendShortcut }
-              : {}),
-          };
+        if (body.sendShortcut === "enter" || body.sendShortcut === "ctrl_enter") {
+          next.sendShortcut = body.sendShortcut;
         }
         if (typeof body.defaultWorkDir === "string" && body.defaultWorkDir.trim()) {
           if (!isDirectLoopback(req)) {
@@ -614,7 +602,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         const updated = powerGate.setPower(id, body.power, () => chatEngine.abortAgent(id));
-        if (body.power === "on" && (id === "doubao" || id === "workbuddy")) {
+        if (body.power === "on" && isDomesticAgentId(id)) {
           prewarmDomesticAgent(id);
         }
         events.publish({ type: "agents.changed", agents: powerGate.listAgents() });
@@ -759,7 +747,9 @@ export function createHubServer(options: HubServerOptions = {}) {
         let conversation = null;
         if (body.openConversation !== false) {
           conversation = db.createConversation({
-            title: `${project.name} · 协作`,
+            title: `${project.name} · 任务`,
+            kind: "task",
+            primaryWorker: pickDefaultPrimaryWorker(),
             projectId: project.id,
             workDir: project.workDir,
           });
@@ -809,280 +799,56 @@ export function createHubServer(options: HubServerOptions = {}) {
         }
       }
 
-      // Standing Bots (Orca Bots style: SOUL.md + MEMORY.md + schedules + event triggers)
+      // Unified Project Rules / Memory (PROJECT_MEMORY.md stored safely inside Hub's dataDir;
+      // authenticated PIN+CSRF mobile/remote clients can read/write/append for whitelisted workDirs!)
       if (pathname === "/api/project-memory" && method === "GET") {
-        const wd = url.searchParams.get("workDir")?.trim() || powerGate.getConfig().defaultWorkDir;
-        sendJson(res, 200, { workDir: wd, content: projectMemory.read(wd) });
+        let safeWd: string;
+        try {
+          safeWd = resolveAllowedWorkDir(url.searchParams.get("workDir"));
+        } catch (e) {
+          sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在允许范围" });
+          return;
+        }
+        sendJson(res, 200, { workDir: safeWd, content: projectMemory.read(safeWd) });
         return;
       }
       if (pathname === "/api/project-memory" && method === "PUT") {
-        if (!isDirectLoopback(req)) {
-          sendJson(res, 403, { error: "修改项目共享记忆仅允许本机操作" });
-          return;
-        }
         const body = await readJson<{ workDir?: string; content?: string }>(req);
-        const wd = body.workDir?.trim() || powerGate.getConfig().defaultWorkDir;
-        const saved = projectMemory.write(wd, String(body.content ?? ""));
-        sendJson(res, 200, { workDir: wd, content: saved });
-        return;
-      }
-
-      if (pathname === "/api/bots" && method === "GET") {
-        sendJson(res, 200, { bots: bots.listBots(), templates: BOT_TEMPLATES });
-        return;
-      }
-      if (pathname === "/api/bots" && method === "POST") {
-        if (!isDirectLoopback(req)) {
-          sendJson(res, 403, { error: "创建常驻 Bot 仅允许本机操作" });
-          return;
-        }
-        const body = await readJson<{
-          name?: string;
-          emoji?: string;
-          description?: string;
-          agentId?: "doubao" | "workbuddy" | "trae";
-          capability?: "chat_only" | "work_chat";
-          conversationId?: string;
-          workDir?: string;
-          scheduleMinutes?: number;
-          triggerEvents?: Array<"worktree_ready" | "orchestration_concluded">;
-          enabled?: boolean;
-          soul?: string;
-          memory?: string;
-        }>(req);
-        const cfg = powerGate.getConfig();
-        let safeDir = cfg.defaultWorkDir;
-        if (body.workDir?.trim()) {
-          try {
-            safeDir = ensureProjectWorkDir(body.workDir);
-          } catch (e) {
-            sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录无效或被禁止" });
-            return;
-          }
-        }
+        let safeWd: string;
         try {
-          const created = bots.createBot({
-            name: body.name?.trim() || "常驻助手",
-            emoji: body.emoji,
-            description: body.description,
-            agentId: body.agentId,
-            capability: body.capability,
-            conversationId: body.conversationId,
-            workDir: safeDir,
-            scheduleMinutes: body.scheduleMinutes,
-            triggerEvents: body.triggerEvents,
-            enabled: body.enabled,
-            soul: body.soul,
-            memory: body.memory,
-          });
-          sendJson(res, 201, { bot: created });
+          safeWd = resolveAllowedWorkDir(body.workDir);
         } catch (e) {
-          sendJson(res, 400, { error: e instanceof Error ? e.message : "创建 Bot 失败" });
+          sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在允许范围" });
+          return;
         }
+        const capped = String(body.content ?? "").slice(-MAX_PROJECT_MEMORY_BYTES);
+        const saved = projectMemory.write(safeWd, capped);
+        events.publish({ type: "memory.changed", workDir: safeWd });
+        sendJson(res, 200, { workDir: safeWd, content: saved });
         return;
       }
-
-      const botRunMatch = /^\/api\/bots\/([^/]+)\/run$/.exec(pathname);
-      if (botRunMatch && method === "POST") {
-        const botId = decodeURIComponent(botRunMatch[1]);
+      if (pathname === "/api/project-memory/append" && method === "POST") {
+        const body = await readJson<{ workDir?: string; entry?: string; author?: string }>(req);
+        const entry = String(body.entry ?? "").trim();
+        if (!entry) {
+          sendJson(res, 400, { error: "规则内容不能为空" });
+          return;
+        }
+        let safeWd: string;
         try {
-          const result = await bots.runBot(botId, "manual");
-          sendJson(res, 200, result);
+          safeWd = resolveAllowedWorkDir(body.workDir);
         } catch (e) {
-          sendJson(res, 400, { error: e instanceof Error ? e.message : "执行 Bot 失败" });
+          sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在允许范围" });
+          return;
         }
+        const author = typeof body.author === "string" && body.author.trim() ? body.author.trim().slice(0, 32) : "用户";
+        let saved = projectMemory.append(safeWd, author, entry);
+        if (saved.length > MAX_PROJECT_MEMORY_BYTES) {
+          saved = projectMemory.write(safeWd, saved.slice(-MAX_PROJECT_MEMORY_BYTES));
+        }
+        events.publish({ type: "memory.changed", workDir: safeWd });
+        sendJson(res, 200, { workDir: safeWd, content: saved });
         return;
-      }
-
-      const botTidyMatch = /^\/api\/bots\/([^/]+)\/tidy-memory$/.exec(pathname);
-      if (botTidyMatch && method === "POST") {
-        if (!isDirectLoopback(req)) {
-          sendJson(res, 403, { error: "整理 Bot 记忆仅允许本机操作" });
-          return;
-        }
-        const botId = decodeURIComponent(botTidyMatch[1]);
-        try {
-          const result = await bots.tidyBotMemory(botId);
-          sendJson(res, 200, result);
-        } catch (e) {
-          sendJson(res, 400, { error: e instanceof Error ? e.message : "整理 MEMORY.md 失败" });
-        }
-        return;
-      }
-
-      // Orca-style Bot Suggestions Inbox (list / accept -> Captain / dismiss / delete)
-      if (pathname === "/api/bot-suggestions" && method === "GET") {
-        const convId = url.searchParams.get("conversationId") || undefined;
-        const botId = url.searchParams.get("botId") || undefined;
-        const rawStatus = url.searchParams.get("status");
-        const status: BotSuggestionStatus | "all" =
-          rawStatus === "open" || rawStatus === "started" || rawStatus === "dismissed" || rawStatus === "all"
-            ? rawStatus
-            : "all";
-        sendJson(res, 200, {
-          suggestions: bots.listSuggestions({ conversationId: convId, botId, status }),
-        });
-        return;
-      }
-
-      const sugAcceptMatch = /^\/api\/bot-suggestions\/([^/]+)\/accept$/.exec(pathname);
-      if (sugAcceptMatch && method === "POST") {
-        const sugId = decodeURIComponent(sugAcceptMatch[1]);
-        const sug = bots.suggestions.get(sugId);
-        if (!sug) {
-          sendJson(res, 404, { error: "建议不存在" });
-          return;
-        }
-        if (sug.status !== "open") {
-          sendJson(res, 409, { error: "该建议已处理，无需重复交办" });
-          return;
-        }
-        const targetConv = db.getConversation(sug.conversationId) ?? db.getConversation("hall");
-        if (!targetConv) {
-          sendJson(res, 404, { error: "目标话题不存在" });
-          return;
-        }
-        const body = await readJson<{
-          facilitatorId?: AgentId;
-          facilitatorModel?: string;
-          facilitatorEffort?: string;
-        }>(req).catch(() => ({} as { facilitatorId?: AgentId; facilitatorModel?: string; facilitatorEffort?: string }));
-        const cfg = powerGate.getConfig();
-        const online = powerGate.onlineAgentIds();
-        const facId =
-          body.facilitatorId && online.includes(body.facilitatorId)
-            ? body.facilitatorId
-            : online.includes(cfg.orchestration.defaultFacilitator)
-              ? cfg.orchestration.defaultFacilitator
-              : online[0];
-        if (!facId) {
-          sendJson(res, 403, { error: "当前没有在线 AI，请先在电源总闸启动成员", code: "AGENT_POWER_OFF" });
-          return;
-        }
-        powerGate.assertCallable(facId);
-        const inheritFacDefaults = facId === cfg.orchestration.defaultFacilitator;
-        const updated = bots.markSuggestionStarted(sug.id);
-        const goal = [
-          `[${sug.botEmoji} ${sug.botName} 建议] ${sug.title}`,
-          sug.why ? `依据：${sug.why}` : "",
-          `执行要求：${sug.ask}`,
-          sug.link ? `相关文件/路径：${sug.link}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n");
-        void orchestrator
-          .start(targetConv.id, {
-            facilitatorId: facId,
-            facilitatorModel:
-              typeof body.facilitatorModel === "string"
-                ? body.facilitatorModel
-                : inheritFacDefaults
-                  ? cfg.orchestration.facilitatorModel
-                  : undefined,
-            facilitatorEffort:
-              typeof body.facilitatorEffort === "string"
-                ? body.facilitatorEffort
-                : inheritFacDefaults
-                  ? cfg.orchestration.facilitatorEffort
-                  : undefined,
-            goal,
-            requireApproval: cfg.orchestration.requireApprovalBeforeDispatch,
-          })
-          .then((run) => {
-            if (run?.id) bots.markSuggestionStarted(sug.id, run.id);
-          })
-          .catch((err) => {
-            const rolledBack = bots.suggestions.updateStatus(sug.id, "open");
-            if (rolledBack) events.publish({ type: "bot.suggestion.upsert", suggestion: rolledBack });
-            events.publish({
-              type: "notify",
-              title: "建议交办启动失败",
-              body: err instanceof Error ? err.message : "主理人启动失败，建议已退回待处理",
-              conversationId: targetConv.id,
-              kind: "heartbeat",
-            });
-          });
-        sendJson(res, 202, { ok: true, suggestion: updated ?? sug });
-        return;
-      }
-
-      const sugDismissMatch = /^\/api\/bot-suggestions\/([^/]+)\/dismiss$/.exec(pathname);
-      if (sugDismissMatch && method === "POST") {
-        const sugId = decodeURIComponent(sugDismissMatch[1]);
-        const body = await readJson<{ reason?: string }>(req).catch(() => ({} as { reason?: string }));
-        const updated = bots.dismissSuggestion(sugId, body.reason);
-        if (!updated) {
-          sendJson(res, 404, { error: "建议不存在" });
-          return;
-        }
-        sendJson(res, 200, { ok: true, suggestion: updated });
-        return;
-      }
-
-      const sugDeleteMatch = /^\/api\/bot-suggestions\/([^/]+)$/.exec(pathname);
-      if (sugDeleteMatch && method === "DELETE") {
-        const sugId = decodeURIComponent(sugDeleteMatch[1]);
-        const ok = bots.deleteSuggestion(sugId);
-        if (!ok) {
-          sendJson(res, 404, { error: "建议不存在" });
-          return;
-        }
-        sendJson(res, 200, { ok: true });
-        return;
-      }
-
-      const botDetailMatch = /^\/api\/bots\/([^/]+)$/.exec(pathname);
-      if (botDetailMatch) {
-        const botId = decodeURIComponent(botDetailMatch[1]);
-        if (method === "PATCH") {
-          if (!isDirectLoopback(req)) {
-            sendJson(res, 403, { error: "修改常驻 Bot 仅允许本机操作" });
-            return;
-          }
-          const body = await readJson<{
-            name?: string;
-            emoji?: string;
-            description?: string;
-            agentId?: "doubao" | "workbuddy" | "trae";
-            capability?: "chat_only" | "work_chat";
-            conversationId?: string;
-            workDir?: string;
-            scheduleMinutes?: number;
-            triggerEvents?: Array<"worktree_ready" | "orchestration_concluded">;
-            enabled?: boolean;
-            soul?: string;
-            memory?: string;
-          }>(req);
-          let nextDir: string | undefined;
-          if (body.workDir !== undefined && body.workDir.trim()) {
-            try {
-              nextDir = ensureProjectWorkDir(body.workDir);
-            } catch (e) {
-              sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录无效或被禁止" });
-              return;
-            }
-          }
-          try {
-            const updated = bots.updateBot(botId, { ...body, workDir: nextDir });
-            if (!updated) {
-              sendJson(res, 404, { error: "Bot 不存在" });
-              return;
-            }
-            sendJson(res, 200, { bot: updated });
-          } catch (e) {
-            sendJson(res, 400, { error: e instanceof Error ? e.message : "修改 Bot 失败" });
-          }
-          return;
-        }
-        if (method === "DELETE") {
-          if (!isDirectLoopback(req)) {
-            sendJson(res, 403, { error: "删除常驻 Bot 仅允许本机操作" });
-            return;
-          }
-          bots.deleteBot(botId);
-          sendJson(res, 200, { ok: true });
-          return;
-        }
       }
 
       // Conversations
@@ -1091,7 +857,14 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       if (pathname === "/api/conversations" && method === "POST") {
-        const body = await readJson<{ title?: string; workDir?: string; isPinned?: boolean; projectId?: string }>(req);
+        const body = await readJson<{
+          title?: string;
+          workDir?: string;
+          isPinned?: boolean;
+          projectId?: string;
+          kind?: ConversationKind;
+          primaryWorker?: DomesticAgentId;
+        }>(req);
         const cfg = powerGate.getConfig();
         let chosenWorkDir = cfg.defaultWorkDir;
         const linkedProject = body.projectId ? db.getProject(body.projectId) : null;
@@ -1110,8 +883,13 @@ export function createHubServer(options: HubServerOptions = {}) {
             return;
           }
         }
+        const primaryWorker = isDomesticAgentId(body.primaryWorker) ? body.primaryWorker : pickDefaultPrimaryWorker();
+        const kind: ConversationKind =
+          body.kind === "task" || body.kind === "quick" ? body.kind : linkedProject ? "task" : "quick";
         const conv = db.createConversation({
-          title: body.title?.trim() || (linkedProject ? `${linkedProject.name} · 新话题` : "新话题"),
+          title: body.title?.trim() || (linkedProject ? `${linkedProject.name} · 新任务` : "新任务"),
+          kind,
+          primaryWorker,
           projectId: linkedProject?.id ?? null,
           workDir: chosenWorkDir,
           isPinned: Boolean(body.isPinned),
@@ -1134,11 +912,8 @@ export function createHubServer(options: HubServerOptions = {}) {
             conversation: conv,
             messages: db.listMessages(id),
             artifacts: db.listArtifacts(id),
-            memories: db.listMemories(id),
             tasks: db.listTasks(id),
-            orchestrations: db.listOrchestrations(id),
             races: horseRace.listRaces(id),
-            moderatorStatus: moderator.getStatus(id),
           });
           return;
         }
@@ -1147,10 +922,10 @@ export function createHubServer(options: HubServerOptions = {}) {
             title?: string;
             isPinned?: boolean;
             workDir?: string;
+            primaryWorker?: DomesticAgentId;
+            projectId?: string | null;
+            kind?: ConversationKind;
             activeAgents?: AgentId[];
-            mutedAgents?: AgentId[];
-            board?: string | null;
-            heartbeatEnabled?: boolean;
           }>(req);
           if (body.workDir !== undefined) {
             if (!isDirectLoopback(req)) {
@@ -1163,6 +938,10 @@ export function createHubServer(options: HubServerOptions = {}) {
               sendJson(res, 403, { error: e instanceof Error ? e.message : "工作目录不在白名单或被禁止" });
               return;
             }
+          }
+          if (body.primaryWorker !== undefined && !isDomesticAgentId(body.primaryWorker)) {
+            sendJson(res, 400, { error: "主力干将仅支持 doubao 或 workbuddy" });
+            return;
           }
           const prevConv = db.getConversation(id);
           const updated = db.updateConversation(id, body);
@@ -1178,13 +957,12 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         if (method === "DELETE") {
-          moderator.stop(id);
-          orchestrator.stopByConversation(id);
           for (const r of horseRace.listRaces(id)) {
             if (r.phase === "racing" || r.phase === "verifying" || r.phase === "judging") {
               horseRace.stopRace(r.id);
             }
           }
+          terminalManager.stop(id);
           chatEngine.abortConversation(id);
           chatEngine.resetWarmSessions(id);
           const activeWts = db.listWorktrees(id).filter((w) => w.status === "active");
@@ -1202,47 +980,56 @@ export function createHubServer(options: HubServerOptions = {}) {
         }
       }
 
-      // Send message
+      // Send message (strictly single-worker default, or explicit targetAgentId for on-demand Foreign Brain)
       const convMsgsMatch = /^\/api\/conversations\/([^/]+)\/messages$/.exec(pathname);
       if (convMsgsMatch && method === "POST") {
         const id = decodeURIComponent(convMsgsMatch[1]);
         const body = await readJson<{
           text?: string;
-          targetAgents?: AgentId[];
+          targetAgentId?: AgentId;
+          includeDiff?: boolean;
           quoteMessageId?: string | null;
           attachmentIds?: string[];
           skillPrompt?: string;
           sourceChannel?: "web" | "mobile";
         }>(req);
+        const explicitTarget =
+          typeof body.targetAgentId === "string" && isAgentId(body.targetAgentId) ? body.targetAgentId : undefined;
         const result = await chatEngine.sendUserMessage(id, {
           text: String(body.text ?? ""),
-          targetAgents: body.targetAgents,
+          targetAgentId: explicitTarget,
+          includeDiff: Boolean(body.includeDiff),
           quoteMessageId: body.quoteMessageId,
           attachmentIds: body.attachmentIds,
           skillPrompt: body.skillPrompt,
           sourceChannel: body.sourceChannel ?? "web",
         });
-        // Detach promise errors cleanly (errors are persisted per message)
         void result.done.catch(() => {});
         sendJson(res, 202, { userMessage: result.userMessage, targets: result.targets });
         return;
       }
 
-      // QQ-style 1v1 DM conversation with any AI
-      const dmMatch = /^\/api\/conversations\/dm\/([a-z]+)$/.exec(pathname);
-      if (dmMatch && method === "POST") {
-        const agentId = dmMatch[1] as AgentId;
-        const conv = chatEngine.ensureDmConversation(agentId);
-        sendJson(res, 200, { conversation: conv });
-        return;
-      }
-
-      // Muse-style proactive heartbeat check on demand
-      const hbMatch = /^\/api\/conversations\/([^/]+)\/heartbeat$/.exec(pathname);
-      if (hbMatch && method === "POST") {
-        const id = decodeURIComponent(hbMatch[1]);
-        const result = await heartbeat.runCheck(id);
-        sendJson(res, 200, result);
+      // Mid-flight steer (abort running turn + inject steering instruction + resume same agent)
+      const convSteerMatch = /^\/api\/conversations\/([^/]+)\/steer$/.exec(pathname);
+      if (convSteerMatch && method === "POST") {
+        const id = decodeURIComponent(convSteerMatch[1]);
+        const body = await readJson<{
+          text?: string;
+          attachmentIds?: string[];
+          sourceChannel?: "web" | "mobile";
+        }>(req);
+        const result = await chatEngine.steerConversation(id, {
+          text: String(body.text ?? ""),
+          attachmentIds: body.attachmentIds,
+          sourceChannel: body.sourceChannel ?? "web",
+        });
+        void result.done.catch(() => {});
+        sendJson(res, 202, {
+          userMessage: result.userMessage,
+          targets: result.targets,
+          steered: result.steered,
+          interruptedMessageIds: result.interruptedMessageIds,
+        });
         return;
       }
 
@@ -1266,194 +1053,22 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
-      // One-click handoff: pass a Brain/discussion bubble to a Worker AI (Doubao/WorkBuddy)
+      // One-click handoff: pass a Foreign Brain message straight to primaryWorker (Doubao/WorkBuddy)
       const msgHandoffMatch = /^\/api\/messages\/([^/]+)\/handoff$/.exec(pathname);
       if (msgHandoffMatch && method === "POST") {
         const msgId = decodeURIComponent(msgHandoffMatch[1]);
-        const body = await readJson<{ targetAgentId?: AgentId }>(req);
-        const target = (body.targetAgentId || "doubao") as AgentId;
+        const body = await readJson<{ targetAgentId?: AgentId }>(req).catch(() => ({} as { targetAgentId?: AgentId }));
+        const explicit = body.targetAgentId && isAgentId(body.targetAgentId) ? body.targetAgentId : undefined;
+        const srcMsg = db.getMessage(msgId);
+        const conv = srcMsg ? db.getConversation(srcMsg.conversationId) : null;
+        const target = explicit ?? conv?.primaryWorker ?? "doubao";
         const run = chatEngine.handoffMessageToWorker(msgId, target);
         void run.done.catch(() => {});
         sendJson(res, 202, { ok: true, targetAgentId: target });
         return;
       }
 
-      // Peer review
-      const peerMatch = /^\/api\/conversations\/([^/]+)\/peer-review$/.exec(pathname);
-      if (peerMatch && method === "POST") {
-        const id = decodeURIComponent(peerMatch[1]);
-        const body = await readJson<{ anchorMessageId?: string }>(req);
-        const run = chatEngine.triggerPeerReview(id, body.anchorMessageId);
-        void run.done.catch(() => {});
-        sendJson(res, 202, { ok: true });
-        return;
-      }
-
-      // Split hall to topic
-      const splitMatch = /^\/api\/conversations\/([^/]+)\/split$/.exec(pathname);
-      if (splitMatch && method === "POST") {
-        const body = await readJson<{ fromMessageId?: string; title?: string }>(req);
-        const topic = chatEngine.splitHallToTopic(body.fromMessageId, body.title);
-        sendJson(res, 201, { conversation: topic });
-        return;
-      }
-
-      // Branch from conversation with memory inheritance
-      const branchMatch = /^\/api\/conversations\/([^/]+)\/branch$/.exec(pathname);
-      if (branchMatch && method === "POST") {
-        const id = decodeURIComponent(branchMatch[1]);
-        const body = await readJson<{ anchorMessageId?: string; title?: string }>(req);
-        const branch = chatEngine.branchFromConversation(id, body.anchorMessageId, body.title);
-        sendJson(res, 201, { conversation: branch });
-        return;
-      }
-
-      // Moderator start / interject / stop
-      const modStartMatch = /^\/api\/conversations\/([^/]+)\/moderator\/start$/.exec(pathname);
-      if (modStartMatch && method === "POST") {
-        const id = decodeURIComponent(modStartMatch[1]);
-        const body = await readJson<{ config: ModeratorConfig; topic?: string }>(req);
-        if (!body.config) {
-          sendJson(res, 400, { error: "缺少主理人配置" });
-          return;
-        }
-        // Validate facilitator & unmuted participants upfront so errors return 403/400 synchronously
-        powerGate.assertCallable(body.config.facilitator);
-        const modConv = db.getConversation(id);
-        if (!modConv) {
-          sendJson(res, 404, { error: "会话不存在" });
-          return;
-        }
-        const modMuted = new Set(modConv.mutedAgents ?? []);
-        const modOnline = powerGate.onlineAgentIds();
-        const modCandidates = (body.config.participants?.length ? body.config.participants : modOnline).filter(
-          (aid) => modOnline.includes(aid) && !modMuted.has(aid)
-        );
-        if (modCandidates.length === 0) {
-          sendJson(res, 400, { error: "当前没有未禁言的在线 AI，请先解除禁言或在电源总闸启动成员" });
-          return;
-        }
-        void moderator.start(id, body.config, body.topic).catch(() => {});
-        sendJson(res, 202, { ok: true, status: moderator.getStatus(id) });
-        return;
-      }
-
-      const modInterjectMatch = /^\/api\/conversations\/([^/]+)\/moderator\/interject$/.exec(pathname);
-      if (modInterjectMatch && method === "POST") {
-        const id = decodeURIComponent(modInterjectMatch[1]);
-        const body = await readJson<{ text?: string; mode?: "gentle" | "force"; attachmentIds?: string[] }>(req);
-        moderator.interject(id, String(body.text ?? ""), body.mode === "force" ? "force" : "gentle", body.attachmentIds);
-        sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
-        return;
-      }
-
-      const modStopMatch = /^\/api\/conversations\/([^/]+)\/moderator\/stop$/.exec(pathname);
-      if (modStopMatch && method === "POST") {
-        const id = decodeURIComponent(modStopMatch[1]);
-        moderator.stop(id);
-        sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
-        return;
-      }
-
-      const modConcludeMatch = /^\/api\/conversations\/([^/]+)\/moderator\/conclude$/.exec(pathname);
-      if (modConcludeMatch && method === "POST") {
-        const id = decodeURIComponent(modConcludeMatch[1]);
-        moderator.concludeNow(id);
-        sendJson(res, 200, { ok: true, status: moderator.getStatus(id) });
-        return;
-      }
-
-      // Grok-style Smart Unified Lead Orchestration endpoint
-      const orchStartMatch = /^\/api\/conversations\/([^/]+)\/orchestrate$/.exec(pathname);
-      if (orchStartMatch && method === "POST") {
-        const id = decodeURIComponent(orchStartMatch[1]);
-        const body = await readJson<{
-          facilitatorId?: AgentId;
-          facilitatorModel?: string;
-          facilitatorEffort?: string;
-          goal?: string;
-          requireApproval?: boolean;
-          participants?: AgentId[];
-          attachmentIds?: string[];
-          sourceChannel?: "web" | "mobile";
-        }>(req);
-        const cfg = powerGate.getConfig();
-        const online = powerGate.onlineAgentIds();
-        const facId =
-          body.facilitatorId && online.includes(body.facilitatorId)
-            ? body.facilitatorId
-            : online.includes(cfg.orchestration.defaultFacilitator)
-              ? cfg.orchestration.defaultFacilitator
-              : online[0];
-        if (!facId) {
-          sendJson(res, 403, { error: "当前没有在线 AI，请先在电源总闸启动成员", code: "AGENT_POWER_OFF" });
-          return;
-        }
-        powerGate.assertCallable(facId);
-        const orchConv = db.getConversation(id);
-        if (!orchConv) {
-          sendJson(res, 404, { error: "会话不存在" });
-          return;
-        }
-        const orchMuted = new Set(orchConv.mutedAgents ?? []);
-        const orchParticipants = (body.participants?.length ? body.participants : online).filter(
-          (aid) => online.includes(aid) && !orchMuted.has(aid)
-        );
-        if (orchParticipants.length === 0) {
-          sendJson(res, 400, { error: "当前没有未禁言的在线 AI，请先解除禁言或在电源总闸启动成员" });
-          return;
-        }
-        void orchestrator
-          .start(id, {
-            facilitatorId: facId,
-            facilitatorModel:
-              typeof body.facilitatorModel === "string" ? body.facilitatorModel : cfg.orchestration.facilitatorModel,
-            facilitatorEffort:
-              typeof body.facilitatorEffort === "string" ? body.facilitatorEffort : cfg.orchestration.facilitatorEffort,
-            goal: String(body.goal ?? ""),
-            requireApproval:
-              typeof body.requireApproval === "boolean"
-                ? body.requireApproval
-                : cfg.orchestration.requireApprovalBeforeDispatch,
-            participants: body.participants,
-            attachmentIds: body.attachmentIds,
-            sourceChannel: body.sourceChannel,
-          })
-          .catch(() => {});
-        sendJson(res, 202, { ok: true });
-        return;
-      }
-
-      const orchApproveMatch = /^\/api\/orchestrations\/([^/]+)\/approve$/.exec(pathname);
-      if (orchApproveMatch && method === "POST") {
-        const orchId = decodeURIComponent(orchApproveMatch[1]);
-        void orchestrator.approve(orchId).catch(() => {});
-        sendJson(res, 202, { ok: true });
-        return;
-      }
-
-      const orchReworkMatch = /^\/api\/orchestrations\/([^/]+)\/rework$/.exec(pathname);
-      if (orchReworkMatch && method === "POST") {
-        const orchId = decodeURIComponent(orchReworkMatch[1]);
-        const body = await readJson<{ subtaskId?: string; note?: string }>(req);
-        if (!body.subtaskId) {
-          sendJson(res, 400, { error: "缺少 subtaskId" });
-          return;
-        }
-        void orchestrator.reworkSubtask(orchId, body.subtaskId, body.note).catch(() => {});
-        sendJson(res, 202, { ok: true });
-        return;
-      }
-
-      const orchStopMatch = /^\/api\/orchestrations\/([^/]+)\/stop$/.exec(pathname);
-      if (orchStopMatch && method === "POST") {
-        const orchId = decodeURIComponent(orchStopMatch[1]);
-        const stopped = orchestrator.stop(orchId);
-        sendJson(res, 200, { orchestration: stopped });
-        return;
-      }
-
-      // Free Dual-Worker Horse Race (豆包 vs WorkBuddy isolated worktrees + Verify Gate + Brain Judge)
+      // Free Dual-Worker Horse Race (豆包 vs WorkBuddy isolated worktrees + Verify Gate + Brain/Objective Judge)
       const raceListMatch = /^\/api\/conversations\/([^/]+)\/races$/.exec(pathname);
       if (raceListMatch && method === "GET") {
         const convId = decodeURIComponent(raceListMatch[1]);
@@ -1488,13 +1103,7 @@ export function createHubServer(options: HubServerOptions = {}) {
         }
         const requestedRacers =
           Array.isArray(body.racers) && body.racers.length > 0
-            ? Array.from(
-                new Set(
-                  body.racers.filter(
-                    (r): r is DomesticAgentId => r === "doubao" || r === "workbuddy" || r === "trae"
-                  )
-                )
-              )
+            ? Array.from(new Set(body.racers.filter((r): r is DomesticAgentId => isDomesticAgentId(r))))
             : undefined;
         let onlineRacers: DomesticAgentId[];
         try {
@@ -1509,40 +1118,19 @@ export function createHubServer(options: HubServerOptions = {}) {
         const attachmentIds = Array.isArray(body.attachmentIds)
           ? body.attachmentIds.filter((aid): aid is string => typeof aid === "string" && aid.trim().length > 0)
           : undefined;
-        const cfg = powerGate.getConfig();
-        const judgeAgentId =
-          body.judgeAgentId && isAgentId(body.judgeAgentId) ? body.judgeAgentId : cfg.orchestration.defaultFacilitator;
-        const inheritJudgeDefaults = judgeAgentId === cfg.orchestration.defaultFacilitator;
+        const judgeAgentId = body.judgeAgentId && isAgentId(body.judgeAgentId) ? body.judgeAgentId : undefined;
         void horseRace
           .startRace(convId, {
             goal,
             racers: onlineRacers,
             judgeAgentId,
-            judgeModel:
-              typeof body.judgeModel === "string"
-                ? body.judgeModel
-                : inheritJudgeDefaults
-                  ? cfg.orchestration.facilitatorModel
-                  : undefined,
-            judgeEffort:
-              typeof body.judgeEffort === "string"
-                ? body.judgeEffort
-                : inheritJudgeDefaults
-                  ? cfg.orchestration.facilitatorEffort
-                  : undefined,
+            judgeModel: typeof body.judgeModel === "string" ? body.judgeModel : undefined,
+            judgeEffort: typeof body.judgeEffort === "string" ? body.judgeEffort : undefined,
             verifyCommand:
               isDirectLoopback(req) && typeof body.verifyCommand === "string" ? body.verifyCommand : undefined,
             attachmentIds,
           })
-          .catch((err) => {
-            events.publish({
-              type: "notify",
-              title: "双人赛马启动失败",
-              body: err instanceof Error ? err.message : "双人赛马执行异常",
-              conversationId: convId,
-              kind: "heartbeat",
-            });
-          });
+          .catch(() => {});
         sendJson(res, 202, { ok: true });
         return;
       }
@@ -1580,7 +1168,7 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
-      // Uploads (JSON base64 for simplicity across desktop & mobile browsers)
+      // Uploads (JSON base64; returns lightweight local zero-quota parseMeta!)
       const uploadMatch = /^\/api\/conversations\/([^/]+)\/uploads$/.exec(pathname);
       if (uploadMatch && method === "POST") {
         const convId = decodeURIComponent(uploadMatch[1]);
@@ -1605,7 +1193,13 @@ export function createHubServer(options: HubServerOptions = {}) {
           kind: "upload",
         });
         events.publish({ type: "artifact.created", artifact });
-        sendJson(res, 201, { artifact });
+        let parseMeta: UploadedParseMeta | undefined;
+        try {
+          parseMeta = inspectSingleUploadedFile(saved.path);
+        } catch {
+          parseMeta = undefined;
+        }
+        sendJson(res, 201, { artifact, parseMeta });
         return;
       }
 
@@ -1668,27 +1262,92 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
-      // Built-in lightweight Project Terminal runner (localhost only!)
-      const termRunMatch = /^\/api\/conversations\/([^/]+)\/terminal\/run$/.exec(pathname);
-      if (termRunMatch && method === "POST") {
+      // Main Working Tree Git Diff (for Right Workspace Tab 2 "改动与门禁")
+      const gitDiffMatch = /^\/api\/conversations\/([^/]+)\/git-diff$/.exec(pathname);
+      if (gitDiffMatch && method === "GET") {
+        const convId = decodeURIComponent(gitDiffMatch[1]);
+        const conv = db.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const repoInfo = await inspectGitRepo(conv.workDir);
+        if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
+          sendJson(res, 200, {
+            isGitRepo: false,
+            repoRoot: null,
+            branch: null,
+            clean: true,
+            files: [],
+            totalAdditions: 0,
+            totalDeletions: 0,
+            rawDiff: "",
+            truncated: false,
+          });
+          return;
+        }
+        const diff = await getWorktreeDiff(repoInfo.repoRoot, "HEAD");
+        sendJson(res, 200, {
+          isGitRepo: true,
+          repoRoot: repoInfo.repoRoot,
+          branch: repoInfo.branch,
+          ...diff,
+        });
+        return;
+      }
+
+      // Streaming Project Terminal (strictly directLoopback + auth + CSRF!)
+      const termSnapMatch = /^\/api\/conversations\/([^/]+)\/terminal$/.exec(pathname);
+      if (termSnapMatch && method === "GET") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "内置终端仅允许在本机电脑端使用" });
+          return;
+        }
+        const convId = decodeURIComponent(termSnapMatch[1]);
+        if (!db.getConversation(convId)) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        sendJson(res, 200, { snapshot: terminalManager.getSnapshot(convId) });
+        return;
+      }
+
+      const termStartMatch = /^\/api\/conversations\/([^/]+)\/terminal\/start$/.exec(pathname);
+      if (termStartMatch && method === "POST") {
         if (!isDirectLoopback(req)) {
           sendJson(res, 403, { error: "内置终端命令仅允许在本机电脑端执行" });
           return;
         }
-        const convId = decodeURIComponent(termRunMatch[1]);
+        const convId = decodeURIComponent(termStartMatch[1]);
         const conv = db.getConversation(convId);
         if (!conv) {
           sendJson(res, 404, { error: "会话不存在" });
           return;
         }
         const body = await readJson<{ command?: string }>(req);
-        const cmd = body.command?.trim() || "";
+        const cmd = String(body.command ?? "").trim();
         if (!cmd) {
           sendJson(res, 400, { error: "请输入要运行的命令" });
           return;
         }
-        const result = await runShellCommand(conv.workDir, cmd, 60_000);
-        sendJson(res, 200, { result });
+        const snapshot = terminalManager.start(convId, conv.workDir, cmd);
+        sendJson(res, 200, { snapshot });
+        return;
+      }
+
+      const termStopMatch = /^\/api\/conversations\/([^/]+)\/terminal\/stop$/.exec(pathname);
+      if (termStopMatch && method === "POST") {
+        if (!isDirectLoopback(req)) {
+          sendJson(res, 403, { error: "内置终端仅允许在本机电脑端操作" });
+          return;
+        }
+        const convId = decodeURIComponent(termStopMatch[1]);
+        if (!db.getConversation(convId)) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const snapshot = terminalManager.stop(convId);
+        sendJson(res, 200, { snapshot });
         return;
       }
 
@@ -1731,34 +1390,65 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
+      // Artifact Office Preview (.docx with embedded images, .pptx, .xlsx)
+      const artPreviewMatch = /^\/api\/artifacts\/([^/]+)\/preview$/.exec(pathname);
+      if (artPreviewMatch && method === "GET") {
+        const artId = decodeURIComponent(artPreviewMatch[1]);
+        const resolved = resolveSafeArtifactPath(artId);
+        if ("error" in resolved) {
+          sendJson(res, resolved.status, { error: resolved.error });
+          return;
+        }
+        try {
+          const preview = buildOfficePreview(resolved.art.id, resolved.safePath);
+          sendJson(res, 200, preview);
+        } catch (e) {
+          sendJson(res, 400, { error: e instanceof Error ? e.message : "预览解析失败" });
+        }
+        return;
+      }
+
+      // Artifact DOCX Embedded Media Stream
+      const artMediaMatch = /^\/api\/artifacts\/([^/]+)\/media\/([^/]+)$/.exec(pathname);
+      if (artMediaMatch && method === "GET") {
+        const artId = decodeURIComponent(artMediaMatch[1]);
+        let mediaName: string;
+        try {
+          mediaName = decodeURIComponent(artMediaMatch[2]);
+        } catch {
+          sendJson(res, 400, { error: "无效的图片名称" });
+          return;
+        }
+        const resolved = resolveSafeArtifactPath(artId);
+        if ("error" in resolved) {
+          sendJson(res, resolved.status, { error: resolved.error });
+          return;
+        }
+        const entry = readDocxMediaEntry(resolved.safePath, mediaName);
+        if (!entry) {
+          sendJson(res, 404, { error: "文档内嵌图片不存在或格式不支持" });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": entry.mime,
+          "Content-Length": String(entry.buffer.length),
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, max-age=300",
+        });
+        res.end(entry.buffer);
+        return;
+      }
+
       // Artifact content & host open
       const artContentMatch = /^\/api\/artifacts\/([^/]+)\/content$/.exec(pathname);
       if (artContentMatch && method === "GET") {
         const artId = decodeURIComponent(artContentMatch[1]);
-        const art = db.getArtifact(artId);
-        if (!art) {
-          sendJson(res, 404, { error: "产物不存在" });
+        const resolved = resolveSafeArtifactPath(artId);
+        if ("error" in resolved) {
+          sendJson(res, resolved.status, { error: resolved.error });
           return;
         }
-        const conv = db.getConversation(art.conversationId);
-        if (!conv) {
-          sendJson(res, 404, { error: "关联会话不存在" });
-          return;
-        }
-        const convUploadDir = path.join(uploadsDir, conv.id);
-        const allowedRoots = art.kind === "upload" ? [convUploadDir] : [conv.workDir, convUploadDir];
-        const forbiddenForThis = art.kind === "upload" ? internalForbiddenRoots.filter((r) => r !== dataDir) : internalForbiddenRoots;
-        let safePath: string;
-        try {
-          safePath = assertPathWithin(art.path, allowedRoots, forbiddenForThis);
-        } catch {
-          sendJson(res, 403, { error: "禁止访问工作目录之外的路径" });
-          return;
-        }
-        if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
-          sendJson(res, 404, { error: "磁盘文件不存在" });
-          return;
-        }
+        const { art, safePath } = resolved;
         const download = url.searchParams.get("download") === "1";
         const ext = path.extname(art.name).toLowerCase();
         const extraSecurityHeaders: Record<string, string> = {
@@ -1826,22 +1516,12 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         const artId = decodeURIComponent(artOpenHostMatch[1]);
-        const art = db.getArtifact(artId);
-        if (!art) {
-          sendJson(res, 404, { error: "产物不存在" });
+        const resolved = resolveSafeArtifactPath(artId);
+        if ("error" in resolved) {
+          sendJson(res, resolved.status, { error: resolved.error });
           return;
         }
-        const conv = db.getConversation(art.conversationId);
-        if (!conv) {
-          sendJson(res, 404, { error: "会话不存在" });
-          return;
-        }
-        const convUploadDir = path.join(uploadsDir, conv.id);
-        const safePath = assertPathWithin(
-          art.path,
-          [conv.workDir, convUploadDir],
-          art.kind === "upload" ? internalForbiddenRoots.filter((r) => r !== dataDir) : internalForbiddenRoots
-        );
+        const { safePath } = resolved;
         const ext = path.extname(safePath).toLowerCase();
         const explorerArgs = EXECUTABLE_EXTS.has(ext) ? [`/select,${safePath}`] : [safePath];
         spawn("explorer.exe", explorerArgs, { detached: true, stdio: "ignore", windowsHide: true }).unref();
@@ -1849,145 +1529,7 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
-      // Composer AI Polish (isolated chat_only prompt, respects PowerGate!)
-      if (pathname === "/api/polish" && method === "POST") {
-        const body = await readJson<{ text?: string; mode?: PolishMode; engine?: AgentId }>(req);
-        const result = await polishText(
-          {
-            powerGate,
-            adapterResolver: effectiveAdapterResolver,
-            workDir: powerGate.getConfig().defaultWorkDir,
-            runsDir,
-          },
-          {
-            text: String(body.text ?? ""),
-            mode: body.mode === "expand" ? "expand" : "clean",
-            engine: body.engine && isAgentId(body.engine) ? body.engine : undefined,
-          }
-        );
-        sendJson(res, 200, result);
-        return;
-      }
-
-      // Task Ledger CRUD, AI Extract, Snooze & One-Click Resume
-      if (pathname === "/api/ledger" && method === "GET") {
-        const rawFilter = url.searchParams.get("status");
-        const filter = rawFilter === "open" || rawFilter === "done" ? rawFilter : "all";
-        sendJson(res, 200, { items: db.listLedgerTasks(filter) });
-        return;
-      }
-      if (pathname === "/api/ledger" && method === "POST") {
-        const body = await readJson<{
-          title?: string;
-          conversationId?: string | null;
-          sourceMessageId?: string | null;
-          status?: LedgerTaskStatus;
-          assignee?: AgentId | "user" | null;
-          nextAction?: string | null;
-          blocker?: string | null;
-          staleAfterHours?: number;
-        }>(req);
-        const item = db.insertLedgerTask({
-          title: String(body.title ?? ""),
-          conversationId: body.conversationId ?? null,
-          sourceMessageId: body.sourceMessageId ?? null,
-          status: body.status,
-          assignee: body.assignee ?? null,
-          nextAction: body.nextAction ?? null,
-          blocker: body.blocker ?? null,
-          staleAfterHours: body.staleAfterHours,
-        });
-        events.publish({ type: "ledger.upsert", item });
-        sendJson(res, 201, { item });
-        return;
-      }
-      if (pathname === "/api/ledger/extract" && method === "POST") {
-        const body = await readJson<{ conversationId?: string }>(req);
-        const result = await heartbeat.extractTasksFromConversation(body.conversationId || "hall");
-        sendJson(res, 200, result);
-        return;
-      }
-      const ledgerSnoozeMatch = /^\/api\/ledger\/([^/]+)\/snooze$/.exec(pathname);
-      if (ledgerSnoozeMatch && method === "POST") {
-        const id = decodeURIComponent(ledgerSnoozeMatch[1]);
-        const body = await readJson<{ hours?: number }>(req).catch(() => ({} as { hours?: number }));
-        const hours = typeof body.hours === "number" && Number.isFinite(body.hours) ? Math.max(1, Math.min(168, body.hours)) : 24;
-        const snoozedUntil = new Date(Date.now() + hours * 3600_000).toISOString();
-        const item = db.updateLedgerTask(id, { snoozedUntil });
-        if (!item) {
-          sendJson(res, 404, { error: "任务不存在" });
-          return;
-        }
-        events.publish({ type: "ledger.upsert", item });
-        sendJson(res, 200, { item });
-        return;
-      }
-      const ledgerResumeMatch = /^\/api\/ledger\/([^/]+)\/resume$/.exec(pathname);
-      if (ledgerResumeMatch && method === "POST") {
-        const id = decodeURIComponent(ledgerResumeMatch[1]);
-        const body = await readJson<{ conversationId?: string }>(req).catch(() => ({} as { conversationId?: string }));
-        const result = await heartbeat.resumeLedgerTask(id, body.conversationId);
-        void result.done.catch(() => {});
-        sendJson(res, 202, { item: result.item, conversationId: result.conversationId, targets: result.targets });
-        return;
-      }
-      const ledgerItemMatch = /^\/api\/ledger\/([^/]+)$/.exec(pathname);
-      if (ledgerItemMatch) {
-        const id = decodeURIComponent(ledgerItemMatch[1]);
-        if (method === "PATCH") {
-          const body = await readJson<{
-            title?: string;
-            status?: LedgerTaskStatus;
-            assignee?: AgentId | "user" | null;
-            nextAction?: string | null;
-            blocker?: string | null;
-            snoozedUntil?: string | null;
-            staleAfterHours?: number;
-          }>(req);
-          const item = db.updateLedgerTask(id, body);
-          if (!item) {
-            sendJson(res, 404, { error: "任务不存在" });
-            return;
-          }
-          events.publish({ type: "ledger.upsert", item });
-          sendJson(res, 200, { item });
-          return;
-        }
-        if (method === "DELETE") {
-          db.deleteLedgerTask(id);
-          events.publish({ type: "ledger.delete", id });
-          sendJson(res, 200, { ok: true });
-          return;
-        }
-      }
-
-      // Wake-Up Morning Briefing & Clarify Today's Focus
-      if (pathname === "/api/briefing" && method === "GET") {
-        sendJson(res, 200, heartbeat.getBriefingPayload());
-        return;
-      }
-      if (pathname === "/api/briefing/refresh" && method === "POST") {
-        const body = await readJson<{ useAiSummary?: boolean; notify?: boolean }>(req).catch(() => ({} as { useAiSummary?: boolean; notify?: boolean }));
-        await heartbeat.generateBriefing("manual", {
-          useAiSummary: body.useAiSummary !== false,
-          notify: Boolean(body.notify),
-        });
-        sendJson(res, 200, heartbeat.getBriefingPayload());
-        return;
-      }
-      if (pathname === "/api/briefing/dismiss" && method === "POST") {
-        const briefing = heartbeat.dismissBriefing();
-        sendJson(res, 200, { briefing });
-        return;
-      }
-      if (pathname === "/api/briefing/clarify" && method === "POST") {
-        const body = await readJson<{ conversationId?: string }>(req).catch(() => ({} as { conversationId?: string }));
-        const resClarify = await heartbeat.clarifyTodayFocus(body.conversationId || "hall");
-        sendJson(res, 200, resClarify);
-        return;
-      }
-
-      // Git Worktree Sandbox & Diff Review API (Orca-style isolated parallel execution)
+      // Git Worktree Sandbox & Diff Review API
       const wtListMatch = /^\/api\/conversations\/([^/]+)\/worktrees$/.exec(pathname);
       if (wtListMatch && method === "GET") {
         const convId = decodeURIComponent(wtListMatch[1]);
@@ -2009,7 +1551,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         const body = await readJson<{ agentId?: string; title?: string; prompt?: string }>(req);
-        const agentId = body.agentId && isAgentId(body.agentId) ? body.agentId : "doubao";
+        const agentId = body.agentId && isDomesticAgentId(body.agentId) ? body.agentId : conv.primaryWorker;
         const title = String(body.title ?? "").trim() || `${agentId} 沙箱任务`;
         const created = await createWorktree({ repoDir: conv.workDir, agentId, title });
         const record = db.insertWorktree({
@@ -2030,7 +1572,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             conversationId: convId,
             role: "user",
             status: "done",
-            content: `[Git 沙箱 ${record.branch}] @${powerGate.getAgent(agentId).name} ${promptText}`,
+            content: `[Git 沙箱 ${record.branch}] ${promptText}`,
           });
           events.publish({ type: "message.upsert", message: userMsg });
           void chatEngine
@@ -2041,7 +1583,7 @@ export function createHubServer(options: HubServerOptions = {}) {
               capabilityOverride: "work_chat",
               prompt: () =>
                 chatEngine.buildContextPrompt(conv, agentId, "work_chat", {
-                  extraInstruction: `你正在独立的 Git Worktree 沙箱目录（${record.worktreePath}，分支 ${record.branch}）中干活，不会影响主干或其他并发 AI。请直接在此目录完成需求并说明修改摘要：\n${promptText}`,
+                  extraInstruction: `你正在独立的 Git Worktree 沙箱目录（${record.worktreePath}，分支 ${record.branch}）中干活，不会影响主干。请直接在此目录完成需求并说明修改摘要：\n${promptText}`,
                   excludeMessageId: userMsg.id,
                 }),
             })
@@ -2127,7 +1669,7 @@ export function createHubServer(options: HubServerOptions = {}) {
           conversationId: conv.id,
           role: "user",
           status: "done",
-          content: `[沙箱返工 ${wt.branch}] @${powerGate.getAgent(wt.agentId).name} ${note}`,
+          content: `[沙箱返工 ${wt.branch}] ${note}`,
         });
         events.publish({ type: "message.upsert", message: userMsg });
         void chatEngine
@@ -2188,44 +1730,15 @@ export function createHubServer(options: HubServerOptions = {}) {
         return;
       }
 
-      // Domestic daily points 1-click check-in (WorkBuddy local auth in RAM, zero desktop app launch)
+      // WorkBuddy direct API daily points check-in (honest, zero desktop app launch)
       if (pathname === "/api/checkin/status" && method === "GET") {
-        const workbuddy = await getWorkbuddyCheckinStatus();
-        sendJson(res, 200, {
-          workbuddy,
-          doubao: {
-            mode: "manual_web",
-            url: "https://www.doubao.com/",
-            note: "豆包桌面端采用系统加密 Cookie，建议点快捷按钮在客户端领取（不触碰加密隐私库）",
-          },
-          traeInstalled: Boolean(detectTraeBinary()),
-        });
+        const status = await getWorkbuddyCheckinStatus();
+        sendJson(res, 200, status);
         return;
       }
       if (pathname === "/api/checkin/claim" && method === "POST") {
-        const body = await readJson<{ target?: "all" | "workbuddy" | "doubao" | "trae" }>(req);
-        const t = body.target;
-        const targets: Array<"workbuddy" | "doubao" | "trae"> =
-          t === "workbuddy" || t === "doubao" || t === "trae" ? [t] : ["workbuddy", "doubao", "trae"];
-        const result = await runAllCheckins({
-          targets,
-          webCheckin: (target) => browserBridge.runWebCheckin(target),
-        });
+        const result = await claimWorkbuddyCheckin();
         sendJson(res, 200, result);
-        return;
-      }
-
-      // Open active conversation workspace directly in TRAE CN (direct loopback only)
-      if (pathname === "/api/workspace/open-trae" && method === "POST") {
-        if (!isDirectLoopback(req)) {
-          sendJson(res, 403, { error: "仅允许在电脑本机打开 TRAE CN" });
-          return;
-        }
-        const body = await readJson<{ conversationId?: string }>(req);
-        const conv = db.getConversation(body.conversationId || "hall");
-        const targetDir = conv?.workDir || powerGate.getConfig().defaultWorkDir;
-        const launched = openDirInTrae(targetDir);
-        sendJson(res, launched.ok ? 200 : 500, { ...launched, workDir: targetDir });
         return;
       }
 
@@ -2235,9 +1748,8 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 403, { error: "测试桌面提醒仅允许本机操作" });
           return;
         }
-        const title = "☀️ AI 协作室 · 右下角提醒测试成功";
-        const body = "当主理人主动巡检或电脑唤醒补跑早报时，就会在这里轻声提醒你。";
-        events.publish({ type: "notify", title, body, kind: "briefing" });
+        const title = "AgentDesk · 桌面提醒测试成功";
+        const body = "当双人赛马评审完成或重要任务结束时，系统会在这里轻声提醒你。";
         sendDesktopNotification(title, body);
         sendJson(res, 200, { ok: true });
         return;
@@ -2259,35 +1771,6 @@ export function createHubServer(options: HubServerOptions = {}) {
         const actualPort = (server.address() as { port?: number } | null)?.port ?? port;
         const status = setAutostartEnabled(Boolean(body.enabled), actualPort);
         sendJson(res, 200, status);
-        return;
-      }
-
-      // Memories
-      if (pathname === "/api/memories" && method === "GET") {
-        const convId = url.searchParams.get("conversationId") ?? undefined;
-        sendJson(res, 200, { memories: db.listMemories(convId) });
-        return;
-      }
-      if (pathname === "/api/memories" && method === "POST") {
-        const body = await readJson<{ scope?: "global" | "conversation"; conversationId?: string; content?: string }>(req);
-        if (!body.content?.trim()) {
-          sendJson(res, 400, { error: "记忆内容不能为空" });
-          return;
-        }
-        const mem = db.insertMemory({
-          scope: body.scope === "global" ? "global" : "conversation",
-          conversationId: body.conversationId ?? null,
-          content: body.content.trim(),
-        });
-        events.publish({ type: "memory.changed", conversationId: mem.conversationId });
-        sendJson(res, 201, { memory: mem });
-        return;
-      }
-      const memDelMatch = /^\/api\/memories\/([^/]+)$/.exec(pathname);
-      if (memDelMatch && method === "DELETE") {
-        db.deleteMemory(decodeURIComponent(memDelMatch[1]));
-        events.publish({ type: "memory.changed" });
-        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -2334,8 +1817,7 @@ export function createHubServer(options: HubServerOptions = {}) {
 
   const close = async () => {
     for (const t of prewarmTimers) clearTimeout(t);
-    heartbeat.stop();
-    bots.stopScheduler();
+    terminalManager.stopAll();
     effectiveAdapterResolver("doubao")?.closeAll?.();
     effectiveAdapterResolver("workbuddy")?.closeAll?.();
     browserBridge.close();
@@ -2345,7 +1827,7 @@ export function createHubServer(options: HubServerOptions = {}) {
     db.close();
   };
 
-  return { server, db, powerGate, events, browserBridge, chatEngine, moderator, orchestrator, close };
+  return { server, db, powerGate, events, browserBridge, chatEngine, horseRace, terminalManager, projectMemory, close };
 }
 
 // Direct CLI entrypoint
@@ -2357,11 +1839,11 @@ if (isMain) {
 
   hub.server.listen(port, host, () => {
     const net = discoverNetworkUrls(port);
-    console.log(`[AI 协作室 Hub] 已启动，监听 ${host}:${port}`);
+    console.log(`[AgentDesk V2 Hub] 已启动，监听 ${host}:${port}`);
     console.log(`  本机访问: ${net.localUrl}`);
     if (net.tailscaleUrls.length) console.log(`  Tailscale: ${net.tailscaleUrls.join(", ")}`);
     if (net.lanUrls.length) console.log(`  局域网:    ${net.lanUrls.join(", ")}`);
-    console.log("  远程访问口令 (PIN): 请在本机打开设置页「手机 / Tailscale 联动」查看");
+    console.log("  远程访问口令 (PIN): 请在本机打开设置页「手机 / MCP 联动」查看");
   });
 
   const shutdown = () => {

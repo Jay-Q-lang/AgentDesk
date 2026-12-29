@@ -1,6 +1,8 @@
-export type AgentId = "doubao" | "workbuddy" | "trae" | "claude" | "chatgpt" | "gemini" | "grok";
+export type DomesticAgentId = "doubao" | "workbuddy";
 
-export type DomesticAgentId = "doubao" | "workbuddy" | "trae";
+export type ForeignAgentId = "claude" | "chatgpt" | "gemini" | "grok";
+
+export type AgentId = DomesticAgentId | ForeignAgentId;
 
 export type AgentGroup = "worker" | "brain";
 
@@ -11,6 +13,8 @@ export type AgentPowerState = "off" | "on";
 export type SourceChannel = "web" | "mobile" | "feishu" | "qq" | "wechat";
 
 export type AgentRolePreset = "executor" | "critic" | "thinker";
+
+export type SendShortcut = "enter" | "ctrl_enter";
 
 export interface AgentConfig {
   id: AgentId;
@@ -25,51 +29,11 @@ export interface AgentConfig {
   favoriteModels?: string[];
 }
 
-export interface OrchestrationDefaults {
-  defaultFacilitator: AgentId;
-  facilitatorModel?: string;
-  facilitatorEffort?: string;
-  requireApprovalBeforeDispatch: boolean;
-  defaultMaxRounds: number;
-  sendShortcut: "enter" | "ctrl_enter";
-}
-
 export interface BrowserBridgeStatus {
   connected: boolean;
   extensionVersion: string | null;
   openProviders: AgentId[];
   lastSeenAt: string | null;
-}
-
-export type PolishMode = "clean" | "expand";
-
-export type LedgerTaskStatus = "todo" | "doing" | "stuck" | "done";
-
-export interface LedgerTask {
-  id: string;
-  conversationId?: string | null;
-  sourceMessageId?: string | null;
-  title: string;
-  status: LedgerTaskStatus;
-  assignee?: AgentId | "user" | null;
-  nextAction?: string | null;
-  blocker?: string | null;
-  snoozedUntil?: string | null;
-  staleAfterHours: number;
-  lastTouchedAt: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export type BriefingReason = "boot" | "wake" | "daily" | "manual";
-
-export interface BriefingSnapshot {
-  generatedAt: string;
-  reason: BriefingReason;
-  summary: string;
-  stalledCount: number;
-  openCount: number;
-  dismissedAt?: string | null;
 }
 
 export interface HubConfig {
@@ -83,31 +47,14 @@ export interface HubConfig {
   bridgeToken: string;
   mcpToken: string;
   desktopNotifications: boolean;
-  polishEngine: AgentId;
-  polishMode: PolishMode;
   requireSafeIpForForeign: boolean;
   prewarmDomesticOnBoot: boolean;
-  orchestration: OrchestrationDefaults;
+  sendShortcut: SendShortcut;
   accessPin: string;
   pinHash: string;
   pinSalt: string;
   sessionSecret: string;
   agents: Record<AgentId, AgentConfig>;
-}
-
-export interface ModeratorConfig {
-  enabled: boolean;
-  facilitator: AgentId;
-  facilitatorModel?: string;
-  facilitatorEffort?: string;
-  participants: AgentId[];
-  maxRounds: number;
-  allowWrite: boolean;
-  goal?: string;
-  stances?: Partial<Record<AgentId, string>>;
-  initialSpeakers?: AgentId[];
-  initialFocus?: string;
-  attachmentPaths?: string[];
 }
 
 export interface Project {
@@ -117,69 +64,6 @@ export interface Project {
   verifyCommand?: string | null;
   createdAt: string;
   updatedAt: string;
-}
-
-export type BotTriggerEvent = "worktree_ready" | "orchestration_concluded";
-
-export interface StandingBot {
-  id: string;
-  name: string;
-  emoji: string;
-  description: string;
-  agentId: DomesticAgentId;
-  capability: AgentCapability;
-  conversationId: string;
-  workDir: string;
-  scheduleMinutes: number;
-  triggerEvents?: BotTriggerEvent[];
-  enabled: boolean;
-  lastRunAt?: string | null;
-  lastRunStatus?: "ok" | "error" | "skipped" | null;
-  lastRunSummary?: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface StandingBotDetail extends StandingBot {
-  soul: string;
-  memory: string;
-}
-
-export type BotSuggestionStatus = "open" | "started" | "dismissed";
-
-export interface BotSuggestion {
-  id: string;
-  botId: string;
-  botName: string;
-  botEmoji: string;
-  conversationId: string;
-  workDir: string;
-  title: string;
-  why: string;
-  ask: string;
-  link?: string | null;
-  status: BotSuggestionStatus;
-  dismissReason?: string | null;
-  orchestrationId?: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface MemoryTidyOp {
-  op: "merge" | "retire" | "demote";
-  lines: string[];
-  replacement?: string;
-  reason?: string;
-}
-
-export interface MemoryTidyResult {
-  ok: boolean;
-  skippedReason?: string;
-  beforeCount: number;
-  afterCount: number;
-  appliedOps: number;
-  protectedCount: number;
-  memory: string;
 }
 
 export type HorseRacePhase =
@@ -223,6 +107,7 @@ export interface HorseRaceRacer {
 }
 
 export interface HorseRaceVerdict {
+  judgeAgentId?: AgentId | null;
   winnerAgentId: DomesticAgentId | null;
   summary: string;
   reason: string;
@@ -236,7 +121,7 @@ export interface HorseRaceRun {
   repoDir: string;
   baseBranch: string;
   verifyCommand?: string | null;
-  judgeAgentId: AgentId;
+  judgeAgentId: AgentId | null;
   judgeModel?: string | null;
   phase: HorseRacePhase;
   racers: HorseRaceRacer[];
@@ -249,6 +134,25 @@ export interface HorseRaceRun {
 }
 
 export type ParsedDocKind = "pptx" | "docx" | "xlsx" | "pdf" | "text" | "image" | "binary";
+
+export interface UploadedParseMeta {
+  path: string;
+  name: string;
+  kind: ParsedDocKind;
+  parsed: boolean;
+  chars: number;
+  truncated: boolean;
+  warning?: string;
+}
+
+export interface OfficePreviewResult {
+  kind: "docx" | "pptx" | "xlsx";
+  name: string;
+  markdown: string;
+  mediaCount: number;
+  truncated: boolean;
+  warning?: string;
+}
 
 export interface ContextPackFileEntry {
   relativePath: string;
@@ -303,23 +207,17 @@ export interface DeliverableCheckResult {
   issues: string[];
 }
 
+export type ConversationKind = "task" | "quick";
+
 export interface Conversation {
   id: string;
   title: string;
-  kind?: "hall" | "topic" | "dm";
-  dmAgentId?: AgentId | null;
+  kind: ConversationKind;
+  primaryWorker: DomesticAgentId;
   projectId?: string | null;
-  isHall: boolean;
   isPinned: boolean;
   workDir: string;
   activeAgents: AgentId[];
-  mutedAgents?: AgentId[];
-  parentConversationId?: string | null;
-  branchSummary?: string | null;
-  board?: string | null;
-  heartbeatEnabled?: boolean;
-  lastHeartbeatAt?: string | null;
-  moderatorConfig?: ModeratorConfig | null;
   createdAt: string;
   updatedAt: string;
   artifactCount?: number;
@@ -343,10 +241,12 @@ export interface MessageStep {
   text: string;
 }
 
-export interface ModeratorMessageMeta {
-  round: number;
-  part: "open" | "speak" | "facilitate" | "conclude";
-  focus?: string;
+export interface MessageVerifyGate {
+  command: string;
+  passed: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  output: string;
 }
 
 export interface Message {
@@ -362,12 +262,11 @@ export interface Message {
   thinking?: string | null;
   quoteMessageId?: string | null;
   isInterject: boolean;
-  isProactive?: boolean;
   usage?: MessageUsage | null;
   steps: MessageStep[];
+  verifyGate?: MessageVerifyGate | null;
   errorText?: string | null;
   durationMs?: number | null;
-  moderatorMeta?: ModeratorMessageMeta | null;
   sourceChannel: SourceChannel;
   createdAt: string;
 }
@@ -386,14 +285,6 @@ export interface Artifact {
   createdAt: string;
 }
 
-export interface Memory {
-  id: string;
-  scope: "global" | "conversation";
-  conversationId?: string | null;
-  content: string;
-  createdAt: string;
-}
-
 export interface TaskRun {
   id: string;
   conversationId: string;
@@ -404,14 +295,6 @@ export interface TaskRun {
   logPath?: string | null;
   startedAt: string;
   finishedAt?: string | null;
-}
-
-export interface HallArchive {
-  id: string;
-  boundaryMessageId: string;
-  targetConversationId: string;
-  title: string;
-  createdAt: string;
 }
 
 export interface ModelOption {
@@ -450,76 +333,6 @@ export interface EgressIpInfo {
   checkedAt: string;
 }
 
-export interface ModeratorStatus {
-  conversationId: string;
-  running: boolean;
-  round: number;
-  maxRounds: number;
-  facilitator?: AgentId;
-  currentSpeaker?: AgentId | null;
-  phase?: "speaking" | "checking" | "concluding";
-  pendingInterject?: boolean;
-}
-
-export type OrchestrationPhase =
-  | "decomposing"
-  | "awaiting_approval"
-  | "executing"
-  | "reviewing"
-  | "concluded"
-  | "stopped"
-  | "error";
-
-export interface OrchestrationSubtask {
-  id: string;
-  agentId: AgentId;
-  role: AgentRolePreset;
-  capability: AgentCapability;
-  title: string;
-  instructions: string;
-  ownedPaths: string[];
-  status: "pending" | "running" | "done" | "error" | "stopped";
-  messageId?: string | null;
-  summary?: string | null;
-  artifactIds: string[];
-  conflictPaths: string[];
-  durationMs?: number | null;
-  locked?: boolean;
-  worktreeId?: string | null;
-  worktreeBranch?: string | null;
-  verifyGate?: {
-    command: string;
-    ok: boolean;
-    exitCode: number | null;
-    durationMs: number;
-    output?: string;
-  } | null;
-}
-
-export interface OrchestrationVerdict {
-  summary: string;
-  lockedItems: string[];
-  reworkItems: Array<{ subtaskId?: string; agentId?: AgentId; reason: string }>;
-  nextSuggestions?: Array<{ label: string; prompt: string }>;
-}
-
-export interface OrchestrationRun {
-  id: string;
-  conversationId: string;
-  round: number;
-  phase: OrchestrationPhase;
-  intent?: "work" | "discuss";
-  facilitatorId: AgentId;
-  facilitatorModel?: string | null;
-  goal: string;
-  requireApproval: boolean;
-  subtasks: OrchestrationSubtask[];
-  verdict?: OrchestrationVerdict | null;
-  errorText?: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface WorktreeRecord {
   id: string;
   conversationId: string;
@@ -534,6 +347,20 @@ export interface WorktreeRecord {
   updatedAt: string;
 }
 
+export type TerminalStatus = "idle" | "running" | "exited" | "stopped" | "error";
+
+export interface TerminalSnapshot {
+  conversationId: string;
+  status: TerminalStatus;
+  command: string | null;
+  cwd: string | null;
+  output: string;
+  detectedUrls: string[];
+  exitCode: number | null;
+  durationMs: number | null;
+  startedAt: string | null;
+}
+
 export type HubEvent =
   | { type: "conversation.upsert"; conversation: Conversation }
   | { type: "conversation.delete"; conversationId: string }
@@ -542,17 +369,11 @@ export type HubEvent =
   | { type: "message.thinking"; conversationId: string; messageId: string; delta: string }
   | { type: "message.step"; conversationId: string; messageId: string; step: MessageStep }
   | { type: "artifact.created"; artifact: Artifact }
-  | { type: "memory.changed"; conversationId?: string | null }
+  | { type: "memory.changed"; conversationId?: string | null; workDir?: string | null }
   | { type: "task.upsert"; task: TaskRun }
   | { type: "agents.changed"; agents: AgentConfig[] }
-  | { type: "moderator.status"; status: ModeratorStatus }
-  | { type: "orchestration.upsert"; orchestration: OrchestrationRun }
   | { type: "bridge.changed"; status: BrowserBridgeStatus }
-  | { type: "ledger.upsert"; item: LedgerTask }
-  | { type: "ledger.delete"; id: string }
-  | { type: "briefing.updated"; briefing: BriefingSnapshot }
   | { type: "worktree.upsert"; worktree: WorktreeRecord }
-  | { type: "bot.suggestion.upsert"; suggestion: BotSuggestion }
-  | { type: "bot.suggestion.delete"; id: string }
   | { type: "race.upsert"; race: HorseRaceRun }
-  | { type: "notify"; title: string; body: string; conversationId?: string; kind: "heartbeat" | "briefing" | "stale" };
+  | { type: "terminal.output"; conversationId: string; chunk: string }
+  | { type: "terminal.state"; snapshot: TerminalSnapshot };

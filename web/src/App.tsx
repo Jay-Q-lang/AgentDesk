@@ -1,23 +1,21 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentCapability,
   AgentId,
   AgentPowerState,
-  AgentRolePreset,
   Artifact,
-  BotSuggestion,
   DomesticAgentId,
-  LedgerTask,
   Message,
-  PolishMode,
 } from "../../server/types";
 import { api, type LocalSkill } from "./api/client";
 import { AuthGate } from "./components/AuthGate";
-import { Composer, type ComposerMode, type UploadingFile } from "./components/chat/Composer";
+import { Composer, type PendingUploadItem, type UploadingFile } from "./components/chat/Composer";
 import { PowerPopover } from "./components/PowerPopover";
+import { ProjectRulesModal } from "./components/ProjectRulesModal";
 import type { SettingsSection } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
+import type { WorkspaceSubTab } from "./components/workspace/RightWorkspace";
 import { useHub } from "./hooks/useHub";
 
 const ChatArea = lazy(() => import("./components/chat/ChatArea").then((m) => ({ default: m.ChatArea })));
@@ -26,9 +24,6 @@ const RightWorkspace = lazy(() =>
 );
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
-);
-const BotsModal = lazy(() =>
-  import("./components/BotsModal").then((m) => ({ default: m.BotsModal }))
 );
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -47,23 +42,24 @@ export function App() {
   const [powerOpen, setPowerOpen] = useState(false);
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true));
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [botsOpen, setBotsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("agents");
+  const [rulesModal, setRulesModal] = useState<{ workDir: string; projectName?: string } | null>(null);
   const [requestedSubTab, setRequestedSubTab] = useState<{
-    tab: "room" | "files" | "review" | "tasks" | "skills";
+    tab: WorkspaceSubTab;
     seq: number;
     worktreeId?: string;
   } | null>(null);
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>("agents");
   const [checkingIp, setCheckingIp] = useState(false);
-  const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
   const [raceBusyId, setRaceBusyId] = useState<string | null>(null);
-  const [suggestionBusyId, setSuggestionBusyId] = useState<string | null>(null);
 
   const [quoteMessage, setQuoteMessage] = useState<Message | null>(null);
-  const [pendingUploads, setPendingUploads] = useState<Artifact[]>([]);
+  const [pendingUploads, setPendingUploads] = useState<PendingUploadItem[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState<UploadingFile[]>([]);
   const [wakingProvider, setWakingProvider] = useState<AgentId | null>(null);
   const [activeSkill, setActiveSkill] = useState<LocalSkill | null>(null);
+  const [uploadTriggerSeq, setUploadTriggerSeq] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
+
   const activeConvRef = useRef(hub.activeId);
   activeConvRef.current = hub.activeId;
 
@@ -77,10 +73,29 @@ export function App() {
     setPendingUploads([]);
   }, [hub.activeId]);
 
+  const runningAssistantMessages = useMemo(
+    () => hub.messages.filter((m) => m.role === "assistant" && (m.status === "running" || m.status === "queued")),
+    [hub.messages]
+  );
+  const hasRunningMessage = runningAssistantMessages.length > 0;
+
+  const activeProject = useMemo(() => {
+    if (!hub.activeConversation) return null;
+    return (
+      hub.projects.find((p) => p.id === hub.activeConversation?.projectId) ??
+      hub.projects.find(
+        (p) =>
+          hub.activeConversation?.workDir &&
+          p.workDir.toLowerCase() === hub.activeConversation.workDir.toLowerCase()
+      ) ??
+      null
+    );
+  }, [hub.projects, hub.activeConversation]);
+
   if (!hub.authChecked) {
     return (
       <div className="flex h-full w-full items-center justify-center text-xs" style={{ color: "var(--hub-text-muted)" }}>
-        正在连接 AI 协作室…
+        正在连接 AgentDesk…
       </div>
     );
   }
@@ -95,6 +110,17 @@ export function App() {
       />
     );
   }
+
+  const primaryWorkerId: DomesticAgentId = hub.activeConversation?.primaryWorker ?? "doubao";
+  const activeWorkDir = hub.activeConversation?.workDir || hub.settings?.defaultWorkDir || "";
+  const isMobileViewport = () => typeof window !== "undefined" && window.innerWidth < 768;
+
+  const ensureActiveConversationId = async (): Promise<string> => {
+    if (hub.activeId) return hub.activeId;
+    const res = await api.createConversation({ title: "新任务" });
+    await hub.selectConversation(res.conversation.id);
+    return res.conversation.id;
+  };
 
   const handleTogglePower = async (id: AgentId, power: AgentPowerState) => {
     try {
@@ -124,15 +150,6 @@ export function App() {
     }
   };
 
-  const handleChangeRole = async (id: AgentId, role: AgentRolePreset) => {
-    try {
-      const res = await api.patchAgent(id, { defaultRole: role });
-      hub.setAgents(res.agents);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "切换角色失败");
-    }
-  };
-
   const handleToggleFavorite = async (id: AgentId, modelId: string) => {
     try {
       const res = await api.patchAgent(id, { toggleFavoriteModel: modelId });
@@ -155,46 +172,40 @@ export function App() {
     }
   };
 
-  const handleCreateTopic = async () => {
+  const handleCreateTask = async () => {
     try {
-      const res = await api.createConversation({ title: "新话题" });
+      const res = await api.createConversation({ title: "新任务" });
       await hub.selectConversation(res.conversation.id);
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "创建话题失败");
+      hub.showToast(err instanceof Error ? err.message : "创建任务失败");
     }
   };
 
-  const handleBranch = async (sourceId: string, anchorMsgId?: string) => {
+  const handleChangePrimaryWorker = async (workerId: DomesticAgentId) => {
     try {
-      const res = await api.branchConversation(sourceId, anchorMsgId);
-      await hub.selectConversation(res.conversation.id);
-      hub.showToast(`已基于原记忆开启新枝「${res.conversation.title}」`);
+      const convId = await ensureActiveConversationId();
+      const res = await api.patchConversation(convId, { primaryWorker: workerId });
+      hub.upsertConversationLocal(res.conversation);
+      const name = hub.agents.find((a) => a.id === workerId)?.name ?? workerId;
+      hub.showToast(`本任务主力干将已切换为 ${name}`);
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "开新枝失败");
+      hub.showToast(err instanceof Error ? err.message : "切换主力干将失败");
     }
   };
 
-  const handleSplitHall = async (fromMessageId?: string, title?: string) => {
+  const handleSend = async (text: string, opts?: { targetAgentId?: AgentId; includeDiff?: boolean }) => {
     try {
-      const res = await api.splitHall(fromMessageId, title);
-      await hub.selectConversation(res.conversation.id);
-      hub.showToast(`已抽离为独立话题「${res.conversation.title}」`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "拆分话题失败");
-    }
-  };
-
-  const handleSend = async (text: string) => {
-    try {
-      const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
-      await api.sendMessage(hub.activeId, {
+      const convId = await ensureActiveConversationId();
+      await api.sendMessage(convId, {
         text,
+        targetAgentId: opts?.targetAgentId,
+        includeDiff: opts?.includeDiff,
         quoteMessageId: quoteMessage?.id ?? null,
-        attachmentIds: pendingUploads.map((u) => u.id),
+        attachmentIds: pendingUploads.map((u) => u.artifact.id),
         skillPrompt: activeSkill
           ? `使用技能「${activeSkill.name}」（说明：${activeSkill.description}，文件：${activeSkill.path}）`
           : undefined,
-        sourceChannel: isMobile ? "mobile" : "web",
+        sourceChannel: isMobileViewport() ? "mobile" : "web",
       });
       setQuoteMessage(null);
       setPendingUploads([]);
@@ -205,60 +216,62 @@ export function App() {
     }
   };
 
-  const captainId: AgentId = hub.settings?.orchestration.defaultFacilitator ?? "doubao";
-  const captainModel = hub.settings?.orchestration.facilitatorModel ?? "";
-  const captainEffort = hub.settings?.orchestration.facilitatorEffort ?? "";
-
-  const handleChangeCaptain = async (agentId: AgentId, model?: string, effort?: string) => {
+  const handleSteer = async (text: string) => {
     try {
-      await api.patchSettings({
-        orchestration: {
-          defaultFacilitator: agentId,
-          ...(model !== undefined ? { facilitatorModel: model } : {}),
-          ...(effort !== undefined ? { facilitatorEffort: effort } : {}),
-        },
+      const convId = await ensureActiveConversationId();
+      await api.steerConversation(convId, {
+        text,
+        attachmentIds: pendingUploads.map((u) => u.artifact.id),
+        sourceChannel: isMobileViewport() ? "mobile" : "web",
       });
-      await hub.refreshSettings();
-      const agentName = hub.agents.find((a) => a.id === agentId)?.name ?? agentId;
-      hub.showToast(`主理人已设为 ${agentName}${model ? ` · ${model}` : "（跟随成员模型）"}`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "切换主理人失败");
-    }
-  };
-
-  const handleStartCaptain = async (goal: string) => {
-    try {
-      const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
-      await api.startOrchestration(hub.activeId, {
-        facilitatorId: captainId,
-        facilitatorModel: captainModel || undefined,
-        facilitatorEffort: captainEffort || undefined,
-        goal,
-        requireApproval: hub.settings?.orchestration.requireApprovalBeforeDispatch,
-        attachmentIds: pendingUploads.map((u) => u.id),
-        sourceChannel: isMobile ? "mobile" : "web",
-      });
-      setPendingUploads([]);
       setQuoteMessage(null);
-      hub.showToast("已交给主理人智能研判并调度");
+      setPendingUploads([]);
+      setActiveSkill(null);
+      hub.showToast("⚡ 已插话微调，保留已有改动并按最新要求继续执行");
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "启动主理人失败");
+      hub.showToast(err instanceof Error ? err.message : "插话微调失败");
       throw err;
     }
   };
 
+  const handleStopRunning = () => {
+    for (const m of runningAssistantMessages) {
+      void api.stopMessage(m.id);
+    }
+  };
+
+  const handleSendToPrimaryWorker = (prompt: string) => {
+    void (async () => {
+      try {
+        const convId = await ensureActiveConversationId();
+        await api.sendMessage(convId, {
+          text: prompt,
+          targetAgentId: primaryWorkerId,
+          sourceChannel: isMobileViewport() ? "mobile" : "web",
+        });
+      } catch (err) {
+        hub.showToast(err instanceof Error ? err.message : "发送指令失败");
+      }
+    })();
+  };
+
+  const handleFixVerifyGate = (msg: Message) => {
+    const gate = msg.verifyGate;
+    if (!gate) return;
+    const prompt = `自动验证门禁未通过，请直接定位并修复后确保门禁通过：\n- 命令：\`${gate.command}\`\n- 退出码：${gate.exitCode ?? "非零"}\n- 输出日志：\n\`\`\`\n${(gate.output || "（无输出）").slice(-2500)}\n\`\`\``;
+    handleSendToPrimaryWorker(prompt);
+  };
+
   const handleStartRace = async (goal: string) => {
     try {
-      await api.startHorseRace(hub.activeId, {
+      const convId = await ensureActiveConversationId();
+      await api.startHorseRace(convId, {
         goal,
-        judgeAgentId: captainId,
-        judgeModel: captainModel || undefined,
-        judgeEffort: captainEffort || undefined,
-        attachmentIds: pendingUploads.map((u) => u.id),
+        attachmentIds: pendingUploads.map((u) => u.artifact.id),
       });
       setPendingUploads([]);
       setQuoteMessage(null);
-      hub.showToast("🏁 已发枪！豆包与 WorkBuddy 正在双沙箱并发赛马，完成后自动实测打分");
+      hub.showToast("🏁 已发枪！豆包与 WorkBuddy 正在双沙箱并发赛马，完成后自动实测评分");
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "发起双人赛马失败");
       throw err;
@@ -301,67 +314,8 @@ export function App() {
       .catch((e) => hub.showToast(e instanceof Error ? e.message : "停止失败"));
   };
 
-  const handleAcceptSuggestion = async (suggestion: BotSuggestion) => {
-    setSuggestionBusyId(suggestion.id);
-    try {
-      await api.acceptBotSuggestion(suggestion.id, {
-        facilitatorId: captainId,
-        facilitatorModel: captainModel || undefined,
-        facilitatorEffort: captainEffort || undefined,
-      });
-      if (suggestion.conversationId && suggestion.conversationId !== hub.activeId) {
-        await hub.selectConversation(suggestion.conversationId);
-      }
-      hub.showToast(`▶ 已把「${suggestion.title}」一键交给主理人开始执行`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "交办建议失败");
-      throw err;
-    } finally {
-      setSuggestionBusyId(null);
-    }
-  };
-
-  const handleDismissSuggestion = async (suggestion: BotSuggestion) => {
-    setSuggestionBusyId(suggestion.id);
-    try {
-      await api.dismissBotSuggestion(suggestion.id);
-      hub.showToast(`已忽略「${suggestion.title}」，Bot 后续巡检不会换个说法再提`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "忽略建议失败");
-    } finally {
-      setSuggestionBusyId(null);
-    }
-  };
-
-  const handleDeleteSuggestion = async (id: string) => {
-    setSuggestionBusyId(id);
-    try {
-      await api.deleteBotSuggestion(id);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "删除建议失败");
-    } finally {
-      setSuggestionBusyId(null);
-    }
-  };
-
-  const handleInterject = async (text: string, mode: "gentle" | "force") => {
-    try {
-      await api.interjectModerator(
-        hub.activeId,
-        text,
-        mode,
-        pendingUploads.map((u) => u.id)
-      );
-      setPendingUploads([]);
-      hub.showToast(mode === "force" ? "已打断当前发言并按新方向继续" : "已插话，当前 AI 说完立即切入");
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "插话失败");
-      throw err;
-    }
-  };
-
   const handleUploadFile = async (file: File) => {
-    const targetConvId = activeConvRef.current;
+    const targetConvId = await ensureActiveConversationId();
     const tempId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const isImage = file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg)$/i.test(file.name);
     let previewUrl: string | undefined;
@@ -375,9 +329,17 @@ export function App() {
       const b64 = await readFileAsBase64(file);
       const res = await api.uploadFile(targetConvId, file.name, b64);
       if (activeConvRef.current === targetConvId) {
-        setPendingUploads((prev) => [...prev, res.artifact]);
+        setPendingUploads((prev) => [...prev, { artifact: res.artifact, parseMeta: res.parseMeta }]);
       }
-      hub.showToast(`已添加附件：${file.name}`);
+      if (res.parseMeta?.parsed && res.parseMeta.chars > 0) {
+        const charsLabel =
+          res.parseMeta.chars >= 1000
+            ? `${(res.parseMeta.chars / 1000).toFixed(1)}k 字`
+            : `${res.parseMeta.chars} 字`;
+        hub.showToast(`已添加附件：${file.name}（本地零额度已解析 ${charsLabel}）`);
+      } else {
+        hub.showToast(`已添加附件：${file.name}`);
+      }
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "上传失败");
     } finally {
@@ -427,134 +389,56 @@ export function App() {
     }
   };
 
+  const openWorkspaceTab = (tab: WorkspaceSubTab, worktreeId?: string) => {
+    setRightOpen(true);
+    setActiveTabId("summary");
+    setRequestedSubTab({ tab, seq: Date.now(), worktreeId });
+  };
+
   const handleExecuteCommand = async (cmdId: string, argText: string) => {
-    if (cmdId === "cmd:artifacts") {
-      setActiveTabId("summary");
-      setRightOpen(true);
-    } else if (cmdId === "cmd:model") {
+    if (cmdId === "cmd:files") {
+      openWorkspaceTab("files");
+    } else if (cmdId === "cmd:review") {
+      openWorkspaceTab("review");
+    } else if (cmdId === "cmd:terminal") {
+      openWorkspaceTab("terminal");
+    } else if (cmdId === "cmd:power") {
       setPowerOpen(true);
     } else if (cmdId === "cmd:ip") {
       await handleCheckIp();
-    } else if (cmdId === "cmd:peer") {
+    } else if (cmdId === "cmd:rule") {
+      if (!activeWorkDir) return;
+      if (!argText) {
+        setRulesModal({ workDir: activeWorkDir, projectName: activeProject?.name });
+        return;
+      }
       try {
-        await api.peerReview(hub.activeId);
-        hub.showToast("已发起一轮在线 AI 互评");
+        await api.appendProjectMemory(activeWorkDir, argText);
+        hub.showToast("📝 已追加到本项目规则（PROJECT_MEMORY.md）");
       } catch (err) {
-        hub.showToast(err instanceof Error ? err.message : "互评失败");
-      }
-    } else if (cmdId === "cmd:topic") {
-      await handleSplitHall(undefined, argText || undefined);
-    } else if (cmdId === "cmd:branch") {
-      await handleBranch(hub.activeId);
-    } else if (cmdId === "cmd:memory") {
-      if (!argText) {
-        hub.showToast("用法：/记忆 你的偏好或规则");
-        return;
-      }
-      await api.addMemory("conversation", argText, hub.activeId);
-      hub.showToast("已记录到本话题相关记忆");
-    } else if (cmdId === "cmd:todo") {
-      if (!argText) {
-        hub.showToast("用法：/待办 要持续跟进的任务名称");
-        return;
-      }
-      await api.addLedgerTask({ title: argText, conversationId: hub.activeId });
-      hub.showToast(`📌 已记入任务账本：「${argText.slice(0, 28)}」`);
-    } else if (cmdId === "cmd:moderator") {
-      if (argText) {
-        await handleStartCaptain(argText);
-      } else {
-        setComposerMode("captain");
-        hub.showToast("已切换到「主理人托管」模式，直接输入需求或议题即可");
+        hub.showToast(err instanceof Error ? err.message : "保存项目规则失败");
       }
     }
   };
 
-  const handleAddLedgerTask = async (title: string, nextAction?: string) => {
-    try {
-      await api.addLedgerTask({ title, nextAction, conversationId: hub.activeId });
-      hub.showToast(`📌 已记入任务账本：「${title.slice(0, 28)}」`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "添加待办失败");
-    }
-  };
-
-  const handleResumeLedgerTask = async (task: LedgerTask) => {
-    try {
-      const res = await api.resumeLedgerTask(task.id, hub.activeId);
-      if (res.conversationId && res.conversationId !== hub.activeId) {
-        await hub.selectConversation(res.conversationId);
-      }
-      hub.showToast(`▶ 已把「${task.title.slice(0, 24)}」接回群聊继续推进`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "继续任务失败");
-    }
-  };
-
-  const handleSnoozeLedgerTask = async (task: LedgerTask) => {
-    try {
-      await api.snoozeLedgerTask(task.id, 24);
-      hub.showToast(`⏰ 「${task.title.slice(0, 24)}」已推迟 24 小时，明天再提醒`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "推迟失败");
-    }
-  };
-
-  const handleToggleLedgerDone = async (task: LedgerTask) => {
-    try {
-      const nextStatus = task.status === "done" ? "todo" : "done";
-      await api.updateLedgerTask(task.id, { status: nextStatus, snoozedUntil: null });
-      hub.showToast(nextStatus === "done" ? `✓ 已完成「${task.title.slice(0, 24)}」` : `已重新打开「${task.title.slice(0, 24)}」`);
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "更新状态失败");
-    }
-  };
-
-  const handleDeleteLedgerTask = async (id: string) => {
-    try {
-      await api.deleteLedgerTask(id);
-      hub.showToast("已删除该待办");
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "删除失败");
-    }
-  };
-
-  const handleExtractLedgerTasks = async () => {
-    try {
-      const res = await api.extractLedgerTasks(hub.activeId);
-      hub.showToast(
-        res.created.length > 0
-          ? `🔍 已从聊天提炼 ${res.created.length} 条新待办进账本`
-          : "扫描完成：当前聊天暂无新的未记录待办"
-      );
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "自动提炼待办失败");
-    }
-  };
-
-  const handleClarifyToday = async () => {
-    try {
-      await api.clarifyToday(hub.activeId);
-      hub.showToast("🧭 主理人已为你理出今天的 3 个优先切入点");
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "理清今日重点失败");
-    }
-  };
-
-  const handleChangePolishPrefs = async (patch: { polishEngine?: AgentId; polishMode?: PolishMode }) => {
-    try {
-      await api.patchSettings(patch);
-      await hub.refreshSettings();
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "保存润色偏好失败");
-    }
+  const handlePickWorkDir = () => {
+    if (!hub.directLoopback) return;
+    void api
+      .pickFolder(hub.activeConversation?.workDir)
+      .then(async (r) => {
+        if (!r.path) return;
+        const convId = await ensureActiveConversationId();
+        await api.patchConversation(convId, { workDir: r.path });
+        hub.showToast(`已切换工作目录：${r.path}`);
+      })
+      .catch((e) => hub.showToast(e instanceof Error ? e.message : "选择文件夹失败"));
   };
 
   const handleToggleAutostart = async (enabled: boolean) => {
     try {
       const st = await api.setAutostart(enabled);
       hub.setAutostart(st);
-      hub.showToast(enabled ? "已开启开机自启（静默后台启动 + 唤醒补跑早报）" : "已关闭开机自启");
+      hub.showToast(enabled ? "已开启开机后台静默启动" : "已关闭开机自启");
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "设置开机自启失败");
     }
@@ -566,16 +450,15 @@ export function App() {
         conversations={hub.conversations}
         projects={hub.projects}
         activeId={hub.activeId}
-        agents={hub.agents}
         hasTailscale={Boolean(hub.networkInfo?.tailscaleUrls.length)}
         directLoopback={hub.directLoopback}
         onSelect={(id) => void hub.selectConversation(id)}
-        onCreate={() => void handleCreateTopic()}
+        onCreate={() => void handleCreateTask()}
         onCreateInProject={(projectId) => {
           void api
             .createConversation({ projectId })
             .then((res) => hub.selectConversation(res.conversation.id))
-            .catch((e) => hub.showToast(e instanceof Error ? e.message : "在项目中新建话题失败"));
+            .catch((e) => hub.showToast(e instanceof Error ? e.message : "在项目中新建任务失败"));
         }}
         onAddProject={async (input) => {
           try {
@@ -584,12 +467,13 @@ export function App() {
             if (res.conversation) {
               await hub.selectConversation(res.conversation.id);
             }
-            hub.showToast(`已添加项目「${res.project.name}」，工作区与审查已同步`);
+            hub.showToast(`已添加项目「${res.project.name}」`);
           } catch (e) {
             hub.showToast(e instanceof Error ? e.message : "添加项目失败");
             throw e;
           }
         }}
+        onOpenProjectRules={(workDir, projectName) => setRulesModal({ workDir, projectName })}
         onChangeProjectFolder={(proj) => {
           void api
             .pickFolder(proj.workDir)
@@ -606,7 +490,7 @@ export function App() {
             .deleteProject(projectId)
             .then(async () => {
               await hub.refreshProjects();
-              hub.showToast("已移除项目（原聊天记录保留在阶段话题中）");
+              hub.showToast("已移除项目（历史会话保留在临时会话中）");
             })
             .catch((e) => hub.showToast(e instanceof Error ? e.message : "移除项目失败"));
         }}
@@ -620,18 +504,10 @@ export function App() {
           }
         }}
         onPin={(id, pinned) => void api.patchConversation(id, { isPinned: pinned })}
-        onBranch={(id) => void handleBranch(id)}
         onDelete={(id) => void api.deleteConversation(id)}
-        onOpenBots={() => setBotsOpen(true)}
         onOpenSettings={() => {
           setSettingsSection("agents");
           setSettingsOpen(true);
-        }}
-        onOpenDm={(agentId) => {
-          void api
-            .ensureDm(agentId)
-            .then((res) => hub.selectConversation(res.conversation.id))
-            .catch((e) => hub.showToast(e instanceof Error ? e.message : "打开私聊失败"));
         }}
         desktopOpen={leftOpen}
         mobileOpen={mobileSidebarOpen}
@@ -643,10 +519,6 @@ export function App() {
           conversation={hub.activeConversation}
           agents={hub.agents}
           modelsByAgent={hub.modelsByAgent}
-          captainId={captainId}
-          captainModel={captainModel}
-          captainEffort={captainEffort}
-          moderatorStatus={hub.moderatorStatus}
           powerOpen={powerOpen}
           leftOpen={leftOpen}
           rightOpen={rightOpen}
@@ -654,44 +526,22 @@ export function App() {
           onToggleLeft={() => setLeftOpen((v) => !v)}
           onTogglePower={() => setPowerOpen((v) => !v)}
           onToggleRight={() => setRightOpen((v) => !v)}
-          onRename={(title) => void api.patchConversation(hub.activeId, { title })}
-          onChangeWorkDir={(workDir) =>
+          onRename={(title) => {
+            if (!hub.activeId) return;
+            void api.patchConversation(hub.activeId, { title });
+          }}
+          onChangeWorkDir={(workDir) => {
+            if (!hub.activeId) return;
             void api
               .patchConversation(hub.activeId, { workDir })
               .then(() => hub.showToast(`已切换工作目录：${workDir}`))
-              .catch((e) => hub.showToast(e instanceof Error ? e.message : "切换目录失败"))
-          }
-          onPickWorkDir={
-            hub.directLoopback
-              ? () => {
-                  void api
-                    .pickFolder(hub.activeConversation?.workDir)
-                    .then(async (r) => {
-                      if (!r.path) return;
-                      await api.patchConversation(hub.activeId, { workDir: r.path });
-                      hub.showToast(`已切换工作目录：${r.path}`);
-                    })
-                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "选择文件夹失败"));
-                }
-              : undefined
-          }
-          onBranch={() => void handleBranch(hub.activeId)}
-          onChangeCaptain={(id, m, ef) => void handleChangeCaptain(id, m, ef)}
+              .catch((e) => hub.showToast(e instanceof Error ? e.message : "切换目录失败"));
+          }}
+          onPickWorkDir={hub.directLoopback ? handlePickWorkDir : undefined}
+          onChangePrimaryWorker={(w) => void handleChangePrimaryWorker(w)}
+          onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
           onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
           onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
-          onStopModerator={() => void api.stopModerator(hub.activeId)}
-          onToggleHeartbeat={(enabled) => {
-            void api
-              .patchConversation(hub.activeId, { heartbeatEnabled: enabled })
-              .then(() => hub.showToast(enabled ? "已开启主动跟进（静默 3 分钟后主理人自动轻声巡检）" : "已关闭本话题主动跟进"))
-              .catch((e) => hub.showToast(e instanceof Error ? e.message : "设置失败"));
-          }}
-          onRunHeartbeat={() => {
-            void api
-              .runHeartbeat(hub.activeId)
-              .then((res) => hub.showToast(res.posted ? "主理人已发出一条主动思考提醒" : res.message || "巡检完成，无需打扰"))
-              .catch((e) => hub.showToast(e instanceof Error ? e.message : "巡检失败"));
-          }}
         />
 
         <PowerPopover
@@ -710,7 +560,7 @@ export function App() {
               .then(() =>
                 hub.showToast(
                   next
-                    ? "🛡️ 已开启出口 IP 防呆护栏：未核验或红灯 IP 将自动拦截国外 AI 通电"
+                    ? "🛡️ 已开启出口 IP 防呆护栏：未核验或红灯 IP 将自动拦截国外外脑通电"
                     : "已关闭出口 IP 防呆护栏"
                 )
               )
@@ -731,291 +581,199 @@ export function App() {
         />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <div className="flex min-w-0 flex-1 flex-col">
+          {/* Center Execution Stream + Composer (with drag-and-drop file upload) */}
+          <div
+            className="relative flex min-w-0 flex-1 flex-col"
+            onDragOver={(e) => {
+              if (e.dataTransfer?.types?.includes("Files")) {
+                e.preventDefault();
+                setDragActive(true);
+              }
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target) setDragActive(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              const files = Array.from(e.dataTransfer?.files ?? []);
+              for (const f of files) void handleUploadFile(f);
+            }}
+          >
+            {dragActive && (
+              <div
+                className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed text-sm font-semibold backdrop-blur-[2px]"
+                style={{
+                  borderColor: "var(--hub-accent)",
+                  background: "var(--hub-accent-soft)",
+                  color: "var(--hub-accent)",
+                }}
+              >
+                松开上传附件（Office / PDF 自动零额度本地解析）
+              </div>
+            )}
+
             <Suspense
               fallback={
                 <div className="flex flex-1 items-center justify-center text-xs" style={{ color: "var(--hub-text-muted)" }}>
-                  正在加载对话区…
+                  正在加载工作台…
                 </div>
               }
             >
-            <ChatArea
-              conversation={hub.activeConversation}
-              messages={hub.messages}
-              orchestrations={hub.orchestrations}
-              races={hub.races}
-              raceBusyId={raceBusyId}
-              artifacts={hub.artifacts}
-              agents={hub.agents}
-              briefing={hub.briefing}
-              ledgerTasks={hub.ledgerTasks}
-              onResumeLedgerTask={handleResumeLedgerTask}
-              onSnoozeLedgerTask={handleSnoozeLedgerTask}
-              onCompleteLedgerTask={handleToggleLedgerDone}
-              onAddLedgerTask={(title) => handleAddLedgerTask(title)}
-              onExtractLedgerTasks={handleExtractLedgerTasks}
-              onClarifyToday={handleClarifyToday}
-              onRefreshBriefing={() => hub.refreshBriefing(true)}
-              onReopenBriefing={() => hub.refreshBriefing(false)}
-              onDismissBriefing={async () => {
-                await api.dismissBriefing();
-              }}
-              onQuote={setQuoteMessage}
-              onPeerReview={(msg) => {
-                void api
-                  .peerReview(hub.activeId, msg.id)
-                  .then(() => hub.showToast("已发起互评"))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "互评失败"));
-              }}
-              onRetry={(msg) => {
-                void api
-                  .retryMessage(msg.id)
-                  .then(() => hub.showToast("正在单人原地重试，不打扰其他 AI"))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "重试失败"));
-              }}
-              onHandoff={(msg, target) => {
-                void api
-                  .handoffMessage(msg.id, target)
-                  .then(() => hub.showToast(`已采纳并交给 ${target === "doubao" ? "豆包" : "WorkBuddy"} 落地执行`))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "交棒失败"));
-              }}
-              onRememberRule={(msg) => {
-                const snippet = msg.content.replace(/\s+/g, " ").trim().slice(0, 180);
-                void api
-                  .addMemory("global", snippet)
-                  .then(() => hub.showToast("⭐ 已记为全局规矩，所有话题自动遵循"))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "保存规矩失败"));
-              }}
-              onSaveTodo={(msg) => {
-                const clean = msg.content.replace(/\s+/g, " ").trim();
-                const title = clean.slice(0, 48) + (clean.length > 48 ? "…" : "");
-                void api
-                  .addLedgerTask({
-                    title,
-                    conversationId: hub.activeId,
-                    sourceMessageId: msg.id,
-                    assignee: msg.role === "assistant" && msg.agentId ? msg.agentId : null,
-                    nextAction: clean.length > 48 ? clean.slice(0, 140) : undefined,
-                  })
-                  .then(() => hub.showToast("📌 已一键记进任务账本，停滞时会自动提醒"))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "记待办失败"));
-              }}
-              onSplitFromHere={(msg) => void handleSplitHall(msg.id)}
-              onBranchFromHere={(msg) => void handleBranch(hub.activeId, msg.id)}
-              onStop={(msgId) => void api.stopMessage(msgId)}
-              onPreviewArtifact={handleOpenArtifact}
-              onOpenPower={() => setPowerOpen(true)}
-              onJumpToConversation={(id) => void hub.selectConversation(id)}
-              onApproveOrchestration={(orchId) => {
-                void api
-                  .approveOrchestration(orchId)
-                  .then(() => hub.showToast("已批准分工，成员并发开工中"))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "操作失败"));
-              }}
-              onReworkOrchestration={(orchId, subtaskId, note) => {
-                void api
-                  .reworkOrchestrationSubtask(orchId, subtaskId, note)
-                  .then(() => hub.showToast("已派发单项定向返工，其他通过项已锁定"))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "返工失败"));
-              }}
-              onStopOrchestration={(orchId) => void api.stopOrchestration(orchId)}
-              onMergeRaceWinner={handleMergeRaceWinner}
-              onDiscardRace={handleDiscardRace}
-              onStopRace={handleStopRace}
-              onPickQuickMode={setComposerMode}
-              onPickSuggestion={(prompt) => void handleStartCaptain(prompt)}
-              onOpenReview={(worktreeId) => {
-                setRightOpen(true);
-                setActiveTabId("summary");
-                setRequestedSubTab({ tab: "review", seq: Date.now(), worktreeId });
-              }}
-            />
+              <ChatArea
+                conversation={hub.activeConversation}
+                messages={hub.messages}
+                races={hub.races}
+                raceBusyId={raceBusyId}
+                artifacts={hub.artifacts}
+                agents={hub.agents}
+                bridgeConnected={Boolean(hub.bridgeInfo?.connected)}
+                onQuote={setQuoteMessage}
+                onRetry={(msg) => {
+                  void api
+                    .retryMessage(msg.id)
+                    .then(() => hub.showToast("正在重试本轮回复"))
+                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "重试失败"));
+                }}
+                onHandoff={(msg, target) => {
+                  void api
+                    .handoffMessage(msg.id, target)
+                    .then(() => hub.showToast(`⚡ 已交给 ${target === "doubao" ? "豆包" : "WorkBuddy"} 落地执行`))
+                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "交棒失败"));
+                }}
+                onRememberRule={(msg) => {
+                  if (!activeWorkDir) return;
+                  const snippet = msg.content.replace(/\s+/g, " ").trim().slice(0, 220);
+                  void api
+                    .appendProjectMemory(activeWorkDir, snippet)
+                    .then(() => hub.showToast("📝 已记为本项目规则（PROJECT_MEMORY.md）"))
+                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "保存项目规则失败"));
+                }}
+                onFixVerifyGate={handleFixVerifyGate}
+                onStop={(msgId) => void api.stopMessage(msgId)}
+                onPreviewArtifact={handleOpenArtifact}
+                onOpenPower={() => setPowerOpen(true)}
+                onMergeRaceWinner={handleMergeRaceWinner}
+                onDiscardRace={handleDiscardRace}
+                onStopRace={handleStopRace}
+                onOpenReview={(worktreeId) => openWorkspaceTab("review", worktreeId)}
+                onPickWorkDir={() => {
+                  if (hub.directLoopback) {
+                    handlePickWorkDir();
+                  } else {
+                    setMobileSidebarOpen(true);
+                    hub.showToast("可在左侧栏「项目」中绑定或切换项目目录");
+                  }
+                }}
+                onTriggerUpload={() => setUploadTriggerSeq((n) => n + 1)}
+                onOpenWorkspace={() => openWorkspaceTab("files")}
+              />
             </Suspense>
 
             <Composer
+              conversationId={hub.activeId}
               agents={hub.agents}
-              modelsByAgent={hub.modelsByAgent}
+              bridgeInfo={hub.bridgeInfo}
               skills={hub.skills}
-              mode={composerMode}
-              onModeChange={setComposerMode}
-              sendShortcut={hub.settings?.orchestration.sendShortcut ?? "enter"}
-              polishEngine={hub.settings?.polishEngine ?? "doubao"}
-              polishMode={hub.settings?.polishMode ?? "clean"}
-              onChangePolishPrefs={(patch) => void handleChangePolishPrefs(patch)}
-              onToast={hub.showToast}
+              primaryWorkerId={primaryWorkerId}
+              sendShortcut={hub.settings?.sendShortcut ?? "enter"}
+              hasRunningMessage={hasRunningMessage}
               quoteMessage={quoteMessage}
               onClearQuote={() => setQuoteMessage(null)}
               pendingUploads={pendingUploads}
               uploadingFiles={uploadingFiles}
               onUploadFile={(f) => void handleUploadFile(f)}
-              onRemoveUpload={(id) => setPendingUploads((prev) => prev.filter((u) => u.id !== id))}
+              onRemoveUpload={(id) => setPendingUploads((prev) => prev.filter((u) => u.artifact.id !== id))}
               onPreviewArtifact={handleOpenArtifact}
               activeSkill={activeSkill}
               onSelectSkill={setActiveSkill}
-              moderatorStatus={hub.moderatorStatus}
               onSend={handleSend}
-              onStartCaptain={handleStartCaptain}
+              onSteer={handleSteer}
+              onStopRunning={handleStopRunning}
               onStartRace={handleStartRace}
-              onInterject={handleInterject}
-              onConcludeModerator={() => {
-                void api
-                  .concludeModerator(hub.activeId)
-                  .then(() => hub.showToast("已通知主理人收口并生成会后总结"))
-                  .catch((e) => hub.showToast(e instanceof Error ? e.message : "操作失败"));
-              }}
-              onStopModerator={() => void api.stopModerator(hub.activeId)}
               onExecuteCommand={(id, arg) => void handleExecuteCommand(id, arg)}
-              onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
-              onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
-              onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
+              onOpenPower={() => setPowerOpen(true)}
+              uploadTriggerSeq={uploadTriggerSeq}
             />
           </div>
 
           {rightOpen && (
-          <Suspense fallback={null}>
-          <RightWorkspace
-            open={rightOpen}
-            onClose={() => setRightOpen(false)}
-            conversation={hub.activeConversation}
-            conversationId={hub.activeId}
-            project={
-              hub.projects.find((p) => p.id === hub.activeConversation?.projectId) ??
-              hub.projects.find(
-                (p) =>
-                  hub.activeConversation?.workDir &&
-                  p.workDir.toLowerCase() === hub.activeConversation.workDir.toLowerCase()
-              ) ??
-              null
-            }
-            agents={hub.agents}
-            bridgeInfo={hub.bridgeInfo}
-            messages={hub.messages}
-            artifacts={hub.artifacts}
-            memories={hub.memories}
-            tasks={hub.tasks}
-            ledgerTasks={hub.ledgerTasks}
-            botSuggestions={hub.botSuggestions}
-            suggestionBusyId={suggestionBusyId}
-            skills={hub.skills}
-            openTabs={openTabs}
-            activeTabId={activeTabId}
-            requestedSubTab={requestedSubTab}
-            worktreeTick={hub.worktreeTick}
-            directLoopback={hub.directLoopback}
-            onOpenArtifact={handleOpenArtifact}
-            onCloseTab={handleCloseTab}
-            onSelectTab={setActiveTabId}
-            onAddMemory={async (scope, content) => {
-              await api.addMemory(scope, content, hub.activeId);
-            }}
-            onDeleteMemory={async (id) => {
-              await api.deleteMemory(id);
-            }}
-            onAddLedgerTask={handleAddLedgerTask}
-            onResumeLedgerTask={handleResumeLedgerTask}
-            onSnoozeLedgerTask={handleSnoozeLedgerTask}
-            onToggleLedgerDone={handleToggleLedgerDone}
-            onDeleteLedgerTask={handleDeleteLedgerTask}
-            onExtractLedgerTasks={handleExtractLedgerTasks}
-            onAcceptSuggestion={handleAcceptSuggestion}
-            onDismissSuggestion={handleDismissSuggestion}
-            onDeleteSuggestion={handleDeleteSuggestion}
-            onOpenBots={() => setBotsOpen(true)}
-            onSaveBoard={async (board) => {
-              await api.patchConversation(hub.activeId, { board });
-              hub.showToast("已更新群公告白板，所有 AI 下一轮自动同步");
-            }}
-            onToggleMute={(agentId, muted) => {
-              const cur = hub.activeConversation?.mutedAgents ?? [];
-              const next = muted
-                ? Array.from(new Set([...cur, agentId]))
-                : cur.filter((id) => id !== agentId);
-              const name = hub.agents.find((a) => a.id === agentId)?.name ?? agentId;
-              void api
-                .patchConversation(hub.activeId, { mutedAgents: next })
-                .then(() =>
-                  hub.showToast(
-                    muted
-                      ? `已禁言 ${name}（旁听不发言，随时可解除或 @点名）`
-                      : `已解除 ${name} 禁言`
-                  )
-                )
-                .catch((e) => hub.showToast(e instanceof Error ? e.message : "操作失败"));
-            }}
-            onOpenDm={(agentId) => {
-              void api
-                .ensureDm(agentId)
-                .then((res) => hub.selectConversation(res.conversation.id))
-                .catch((e) => hub.showToast(e instanceof Error ? e.message : "打开私聊失败"));
-            }}
-            onSelectSkill={(s) => {
-              setActiveSkill(s);
-              hub.showToast(`已选中技能 /${s.name}，直接输入需求发送即可`);
-            }}
-            onRefreshProjects={() => void hub.refreshProjects()}
-            onSendErrorToCaptain={(prompt) => void handleStartCaptain(prompt)}
-            onToast={hub.showToast}
-          />
-          </Suspense>
+            <Suspense fallback={null}>
+              <RightWorkspace
+                open={rightOpen}
+                onClose={() => setRightOpen(false)}
+                conversation={hub.activeConversation}
+                conversationId={hub.activeId}
+                project={activeProject}
+                agents={hub.agents}
+                artifacts={hub.artifacts}
+                openTabs={openTabs}
+                activeTabId={activeTabId}
+                requestedSubTab={requestedSubTab}
+                worktreeTick={hub.worktreeTick}
+                terminalSnapshot={hub.activeTerminal}
+                directLoopback={hub.directLoopback}
+                onOpenArtifact={handleOpenArtifact}
+                onCloseTab={handleCloseTab}
+                onSelectTab={setActiveTabId}
+                onOpenProjectRules={() => {
+                  if (activeWorkDir) {
+                    setRulesModal({ workDir: activeWorkDir, projectName: activeProject?.name });
+                  }
+                }}
+                onSyncTerminalSnapshot={hub.syncTerminalSnapshot}
+                onClearTerminalOutput={() => {
+                  if (hub.activeId) hub.clearTerminalOutput(hub.activeId);
+                }}
+                onSendToPrimaryWorker={handleSendToPrimaryWorker}
+                onRefreshProjects={() => void hub.refreshProjects()}
+                onToast={hub.showToast}
+              />
+            </Suspense>
           )}
         </div>
       </div>
 
-      {botsOpen && (
-      <Suspense fallback={null}>
-        <BotsModal
-          open={botsOpen}
-          onClose={() => setBotsOpen(false)}
-          conversations={hub.conversations}
-          projects={hub.projects}
-          defaultWorkDir={hub.settings?.defaultWorkDir ?? "D:\\work\\openclaw-hub\\workspace"}
-          activeConversationId={hub.activeId}
-          directLoopback={hub.directLoopback}
-          botSuggestions={hub.botSuggestions}
-          suggestionBusyId={suggestionBusyId}
-          onAcceptSuggestion={handleAcceptSuggestion}
-          onDismissSuggestion={handleDismissSuggestion}
-          onDeleteSuggestion={handleDeleteSuggestion}
+      {/* Unified Project Rules Modal (PROJECT_MEMORY.md) */}
+      {rulesModal && (
+        <ProjectRulesModal
+          open={Boolean(rulesModal)}
+          workDir={rulesModal.workDir}
+          projectName={rulesModal.projectName}
+          refreshTick={hub.projectMemoryTick}
+          onClose={() => setRulesModal(null)}
           onToast={hub.showToast}
         />
-      </Suspense>
       )}
 
+      {/* 5-Tab Settings Modal */}
       {settingsOpen && (
-      <Suspense fallback={null}>
-      <SettingsModal
-        open={settingsOpen}
-        initialSection={settingsSection}
-        onClose={() => setSettingsOpen(false)}
-        settings={hub.settings}
-        networkInfo={hub.networkInfo}
-        bridgeInfo={hub.bridgeInfo}
-        autostart={hub.autostart}
-        onToggleAutostart={handleToggleAutostart}
-        agents={hub.agents}
-        modelsByAgent={hub.modelsByAgent}
-        memories={hub.memories}
-        skills={hub.skills}
-        activeConversationId={hub.activeId}
-        egressIp={hub.egressIp}
-        checkingIp={checkingIp}
-        onCheckIp={() => void handleCheckIp()}
-        onTogglePower={(id, p) => void handleTogglePower(id, p)}
-        onChangeCapability={(id, cap) => void handleChangeCap(id, cap)}
-        onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
-        onChangeRole={(id, r) => void handleChangeRole(id, r)}
-        onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
-        onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
-        onAddMemory={async (scope, content) => {
-          await api.addMemory(scope, content, scope === "conversation" ? hub.activeId : undefined);
-        }}
-        onDeleteMemory={async (id) => {
-          await api.deleteMemory(id);
-        }}
-        onRefreshSettings={hub.refreshSettings}
-        onToast={hub.showToast}
-      />
-      </Suspense>
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialSection={settingsSection}
+            onClose={() => setSettingsOpen(false)}
+            settings={hub.settings}
+            networkInfo={hub.networkInfo}
+            bridgeInfo={hub.bridgeInfo}
+            autostart={hub.autostart}
+            onToggleAutostart={handleToggleAutostart}
+            agents={hub.agents}
+            modelsByAgent={hub.modelsByAgent}
+            skills={hub.skills}
+            activeWorkDir={activeWorkDir}
+            egressIp={hub.egressIp}
+            checkingIp={checkingIp}
+            onCheckIp={() => void handleCheckIp()}
+            onTogglePower={(id, p) => void handleTogglePower(id, p)}
+            onChangeCapability={(id, cap) => void handleChangeCap(id, cap)}
+            onChangeModel={(id, m, ef) => void handleChangeModel(id, m, ef)}
+            onToggleFavorite={(id, m) => void handleToggleFavorite(id, m)}
+            onLoadModels={(id, r) => hub.loadModelsForAgent(id, r)}
+            onRefreshSettings={hub.refreshSettings}
+            onToast={hub.showToast}
+          />
+        </Suspense>
       )}
 
       {hub.toast && (
@@ -1034,7 +792,7 @@ export function App() {
             onClick={hub.dismissToast}
             className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{ color: "var(--hub-text-muted)" }}
-            title="关闭公告"
+            title="关闭提示"
           >
             ✕
           </button>

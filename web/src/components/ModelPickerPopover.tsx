@@ -165,7 +165,7 @@ export function ModelPickerPopover({
       {headerNote && (
         <div
           className="mb-2 rounded-xl px-2.5 py-1.5 text-[11px] font-medium"
-          style={{ background: "rgba(245, 158, 11, 0.12)", color: "#B45309" }}
+          style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
         >
           {headerNote}
         </div>
@@ -180,9 +180,9 @@ export function ModelPickerPopover({
               <button
                 key={a.id}
                 type="button"
-                disabled={a.locked || !online}
+                disabled={a.locked}
                 onClick={() => onSwitchAgent(a.id)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-45"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-45"
                 style={
                   active
                     ? { background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
@@ -191,6 +191,9 @@ export function ModelPickerPopover({
               >
                 <AgentBrandIcon id={a.id} size={14} />
                 <span>{a.name}</span>
+                {!online && !a.locked && (
+                  <span className="text-[9.5px] opacity-70">断电</span>
+                )}
                 {a.locked && <Lock size={10} />}
               </button>
             );
@@ -250,6 +253,14 @@ export function ModelPickerPopover({
       </div>
 
       {/* Models list */}
+      {agent.power !== "on" || agent.locked ? (
+        <div
+          className="rounded-xl border border-dashed py-6 px-3 text-center text-[11px]"
+          style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }}
+        >
+          {agent.name} 当前已断电，请先点右上角「⚡ 电源」开启后再切换模型。
+        </div>
+      ) : (
       <div className="max-h-52 space-y-0.5 overflow-y-auto pr-0.5">
         {!query && filter === "all" && (
           <button
@@ -313,6 +324,7 @@ export function ModelPickerPopover({
           })
         )}
       </div>
+      )}
 
       {/* Reasoning effort pills */}
       {efforts.length > 0 && (

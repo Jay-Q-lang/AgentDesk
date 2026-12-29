@@ -1,11 +1,10 @@
 import { useMemo, useState } from "react";
 import {
-  Bot,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Folder,
   FolderOpen,
-  GitBranch,
   MoreHorizontal,
   Pin,
   PinOff,
@@ -15,8 +14,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AgentConfig, AgentId, Conversation, Project } from "../../../server/types";
-import { AgentBrandIcon } from "./PowerPopover";
+import type { Conversation, Project } from "../../../server/types";
 
 function relativeTime(iso: string): string {
   const diff = Math.max(0, Date.now() - Date.parse(iso));
@@ -33,22 +31,19 @@ export function Sidebar({
   conversations,
   projects,
   activeId,
-  agents,
   hasTailscale,
   directLoopback,
   onSelect,
   onCreate,
   onCreateInProject,
   onAddProject,
+  onOpenProjectRules,
   onChangeProjectFolder,
   onDeleteProject,
   onPickFolder,
   onPin,
-  onBranch,
   onDelete,
-  onOpenBots,
   onOpenSettings,
-  onOpenDm,
   desktopOpen = true,
   mobileOpen,
   onCloseMobile,
@@ -56,22 +51,19 @@ export function Sidebar({
   conversations: Conversation[];
   projects: Project[];
   activeId: string;
-  agents: AgentConfig[];
   hasTailscale: boolean;
   directLoopback: boolean;
   onSelect: (id: string) => void;
   onCreate: () => void;
   onCreateInProject: (projectId: string) => void;
   onAddProject: (input: { name?: string; workDir: string }) => Promise<void>;
+  onOpenProjectRules: (workDir: string, projectName?: string) => void;
   onChangeProjectFolder: (project: Project) => void;
   onDeleteProject: (projectId: string) => void;
   onPickFolder: (initialPath?: string) => Promise<string | null>;
   onPin: (id: string, pinned: boolean) => void;
-  onBranch: (id: string) => void;
   onDelete: (id: string) => void;
-  onOpenBots: () => void;
   onOpenSettings: () => void;
-  onOpenDm: (agentId: AgentId) => void;
   desktopOpen?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -86,32 +78,47 @@ export function Sidebar({
   const [pickingFolder, setPickingFolder] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
 
-  const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
-
   const projectIdSet = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
 
-  const { pinnedList, dmList, topicList, convsByProject } = useMemo(() => {
+  const { quickList, convsByProject, filteredProjects } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const filtered = q
+    const filteredConvs = q
       ? conversations.filter(
-          (c) => c.title.toLowerCase().includes(q) || (c.lastMessagePreview ?? "").toLowerCase().includes(q)
+          (c) =>
+            c.title.toLowerCase().includes(q) ||
+            (c.lastMessagePreview ?? "").toLowerCase().includes(q) ||
+            c.workDir.toLowerCase().includes(q)
         )
       : conversations;
+
     const byProj = new Map<string, Conversation[]>();
-    for (const c of filtered) {
-      if (c.projectId && projectIdSet.has(c.projectId) && !c.isHall && c.kind !== "dm") {
+    const quick: Conversation[] = [];
+
+    for (const c of filteredConvs) {
+      if (c.projectId && projectIdSet.has(c.projectId)) {
         const arr = byProj.get(c.projectId) ?? [];
         arr.push(c);
         byProj.set(c.projectId, arr);
+      } else {
+        quick.push(c);
       }
     }
+
+    const visibleProjects = q
+      ? projects.filter(
+          (p) =>
+            p.name.toLowerCase().includes(q) ||
+            p.workDir.toLowerCase().includes(q) ||
+            (byProj.get(p.id)?.length ?? 0) > 0
+        )
+      : projects;
+
     return {
-      pinnedList: filtered.filter((c) => c.isHall || (c.isPinned && c.kind !== "dm" && !(c.projectId && projectIdSet.has(c.projectId)))),
-      dmList: filtered.filter((c) => c.kind === "dm"),
-      topicList: filtered.filter((c) => !c.isHall && !c.isPinned && c.kind !== "dm" && !(c.projectId && projectIdSet.has(c.projectId))),
+      quickList: quick,
       convsByProject: byProj,
+      filteredProjects: visibleProjects,
     };
-  }, [conversations, query, projectIdSet]);
+  }, [conversations, projects, query, projectIdSet]);
 
   const handleBrowseFolder = async () => {
     setPickingFolder(true);
@@ -142,11 +149,9 @@ export function Sidebar({
     }
   };
 
-  const renderItem = (conv: Conversation) => {
+  const renderTaskRow = (conv: Conversation, compact = false) => {
     const active = conv.id === activeId;
     const menuOpen = menuId === conv.id;
-    const dmAgent = conv.kind === "dm" && conv.dmAgentId ? agents.find((a) => a.id === conv.dmAgentId) : null;
-    const dmOnline = Boolean(dmAgent && !dmAgent.locked && dmAgent.power === "on");
     return (
       <div
         key={conv.id}
@@ -161,101 +166,71 @@ export function Sidebar({
             onSelect(conv.id);
             onCloseMobile();
           }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all"
+          className={`flex w-full items-center gap-2 rounded-xl text-left transition-all ${
+            compact ? "px-2 py-1.5" : "px-2.5 py-2"
+          }`}
           style={
             active
               ? { background: "var(--hub-accent-soft)", boxShadow: "inset 2px 0 0 var(--hub-accent)" }
               : { background: "transparent" }
           }
         >
-          {/* QQ-style avatar slot */}
-          {conv.isHall ? (
-            <div className="relative grid h-9 w-9 shrink-0 grid-cols-2 gap-[1px] overflow-hidden rounded-xl bg-[var(--hub-surface-soft)] p-[2px]">
-              {(onlineAgents.length > 0 ? onlineAgents : agents).slice(0, 4).map((a) => (
-                <img
-                  key={a.id}
-                  src={a.id === "doubao" ? "/brands/doubao.png" : a.id === "workbuddy" ? "/brands/workbuddy.png" : `/brands/${a.id}.svg`}
-                  alt=""
-                  className="h-full w-full rounded-[4px] object-cover"
-                />
-              ))}
-            </div>
-          ) : dmAgent ? (
-            <div className="relative shrink-0">
-              <AgentBrandIcon id={dmAgent.id} size={34} />
-              <span
-                className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--hub-sidebar)]"
-                style={{ background: dmOnline ? "#10B981" : "#9CA3AF" }}
-              />
-            </div>
-          ) : (
-            <div
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs font-semibold"
-              style={{ background: "var(--hub-surface)", color: active ? "var(--hub-accent)" : "var(--hub-text-muted)" }}
-            >
-              #
-            </div>
-          )}
-
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-1">
+          <div className="min-w-0 flex-1 pr-4">
+            <div className="flex items-center justify-between gap-1.5">
               <div className="flex min-w-0 items-center gap-1">
-                {conv.isHall && <Pin size={11} className="shrink-0" style={{ color: "var(--hub-accent)" }} />}
-                {!conv.isHall && conv.isPinned && (
-                  <Pin size={10} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
+                {conv.isPinned && (
+                  <Pin size={10} className="shrink-0" style={{ color: "var(--hub-accent)" }} />
                 )}
                 <span
-                  className="truncate text-[13px] font-medium"
+                  className="truncate text-[12.5px] font-medium"
                   style={{ color: active ? "var(--hub-text)" : "var(--hub-text-secondary)" }}
                 >
-                  {dmAgent ? dmAgent.name : conv.title}
+                  {conv.title}
                 </span>
               </div>
-              <span className="shrink-0 text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+              <span className="shrink-0 text-[10px] tabular-nums" style={{ color: "var(--hub-text-muted)" }}>
                 {relativeTime(conv.updatedAt)}
               </span>
             </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-              {conv.lastMessagePreview ? (
-                <span className="truncate">{conv.lastMessagePreview.replace(/\s+/g, " ")}</span>
-              ) : conv.isHall ? (
-                <span className="truncate">
-                  {onlineAgents.length > 0 ? `${onlineAgents.length} 位在线：${onlineAgents.map((a) => a.name).join("、")}` : "暂无在线 AI"}
-                </span>
-              ) : dmAgent ? (
-                <span>{dmOnline ? "1v1 在线可聊" : "离线（需先开电源）"}</span>
-              ) : (
-                <span>{conv.artifactCount ? `${conv.artifactCount} 个产物` : "空话题"}</span>
-              )}
-            </div>
+            {conv.lastMessagePreview ? (
+              <div className="mt-0.5 truncate text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                {conv.lastMessagePreview.replace(/\s+/g, " ")}
+              </div>
+            ) : (
+              <div className="mt-0.5 text-[10.5px]" style={{ color: "var(--hub-text-muted)" }}>
+                {conv.artifactCount ? `${conv.artifactCount} 个文件` : "等待下发指令"}
+              </div>
+            )}
           </div>
         </button>
 
-        {!conv.isHall && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              setMenuId(menuOpen ? null : conv.id);
-            }}
-            className={`absolute right-1.5 top-2 rounded-lg p-1 transition-opacity hover:bg-[var(--hub-surface-hover)] ${
-              active || menuOpen ? "opacity-100" : "opacity-100 md:opacity-0 md:group-hover:opacity-100"
-            }`}
-            style={{
-              background: active || menuOpen ? "var(--hub-surface)" : undefined,
-              color: "var(--hub-text-muted)",
-            }}
-            aria-label="话题操作"
-            title="置顶 / 开新枝 / 删除话题"
-          >
-            <MoreHorizontal size={14} />
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setMenuId(menuOpen ? null : conv.id);
+          }}
+          className={`absolute right-1.5 top-2 rounded-lg p-1 transition-opacity hover:bg-[var(--hub-surface-hover)] ${
+            active || menuOpen ? "opacity-100" : "opacity-100 md:opacity-0 md:group-hover:opacity-100"
+          }`}
+          style={{
+            background: active || menuOpen ? "var(--hub-surface)" : undefined,
+            color: "var(--hub-text-muted)",
+          }}
+          aria-label="任务操作"
+          title="置顶或删除"
+        >
+          <MoreHorizontal size={13} />
+        </button>
 
         {menuOpen && (
           <div
-            className="absolute right-1 top-8 z-30 w-40 rounded-xl p-1 text-xs"
-            style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+            className="absolute right-1 top-8 z-30 w-36 rounded-xl border p-1 text-xs"
+            style={{
+              borderColor: "var(--hub-border)",
+              background: "var(--hub-surface)",
+              boxShadow: "var(--hub-shadow-popover)",
+            }}
           >
             <button
               type="button"
@@ -265,19 +240,8 @@ export function Sidebar({
               }}
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-[var(--hub-surface-hover)]"
             >
-              {conv.isPinned ? <PinOff size={13} /> : <Pin size={13} />}
-              {conv.isPinned ? "取消置顶" : "置顶话题"}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMenuId(null);
-                onBranch(conv.id);
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-[var(--hub-surface-hover)]"
-            >
-              <GitBranch size={13} />
-              以此记忆开新枝
+              {conv.isPinned ? <PinOff size={12} /> : <Pin size={12} />}
+              {conv.isPinned ? "取消置顶" : "置顶任务"}
             </button>
             <button
               type="button"
@@ -288,8 +252,8 @@ export function Sidebar({
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-[var(--hub-danger-soft)]"
               style={{ color: "var(--hub-danger)" }}
             >
-              <Trash2 size={13} />
-              删除话题
+              <Trash2 size={12} />
+              删除会话
             </button>
           </div>
         )}
@@ -299,26 +263,27 @@ export function Sidebar({
 
   const inner = (
     <aside
-      className="flex h-full w-[240px] shrink-0 flex-col border-r"
+      className="flex h-full w-[232px] shrink-0 flex-col border-r"
       style={{ background: "var(--hub-sidebar)", borderColor: "var(--hub-border-subtle)" }}
     >
       {/* Brand header */}
       <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2.5">
         <div className="flex items-center gap-2">
           <img src="/brands/hub-icon.svg" alt="" className="h-7 w-7 rounded-lg" />
-          <span className="text-[15px] font-semibold tracking-tight">AI 协作室</span>
+          <span className="text-[15px] font-semibold tracking-tight">AgentDesk</span>
         </div>
         <button
           type="button"
           onClick={onCloseMobile}
           className="rounded-lg p-1.5 md:hidden"
           style={{ color: "var(--hub-text-muted)" }}
+          aria-label="关闭侧栏"
         >
           <X size={16} />
         </button>
       </div>
 
-      {/* New topic button + Search */}
+      {/* Primary New Task + Search */}
       <div className="space-y-2 px-3 pb-3">
         <button
           type="button"
@@ -330,7 +295,7 @@ export function Sidebar({
           style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-card)", color: "var(--hub-text)" }}
         >
           <Plus size={15} style={{ color: "var(--hub-accent)" }} />
-          新话题
+          新任务
         </button>
         <div
           className="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5"
@@ -340,38 +305,39 @@ export function Sidebar({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索话题"
+            placeholder="搜索任务或项目"
             className="w-full bg-transparent text-xs outline-none placeholder:text-[var(--hub-text-muted)]"
           />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery("")}
+              className="rounded p-0.5 hover:bg-[var(--hub-surface-hover)]"
+              style={{ color: "var(--hub-text-muted)" }}
+            >
+              <X size={11} />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Lists */}
+      {/* Main scrollable list: Section 1 Projects + Section 2 Quick Sessions */}
       <div className="flex-1 overflow-y-auto px-2 pb-3">
-        {pinnedList.length > 0 && (
-          <div className="mb-3">
-            <div className="px-2 pb-1 text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
-              置顶群聊
-            </div>
-            <div className="space-y-0.5">{pinnedList.map(renderItem)}</div>
-          </div>
-        )}
-
-        {/* Doubao-style Local Folder Projects */}
-        <div className="mb-3">
-          <div className="flex items-center justify-between px-2 pb-1">
-            <span className="text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
+        {/* Section 1: Projects */}
+        <div className="mb-4">
+          <div className="flex items-center justify-between px-2 pb-1.5">
+            <span className="text-[10.5px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
               项目
             </span>
             <button
               type="button"
               onClick={() => setAddingProject((v) => !v)}
               title="添加本地文件夹项目"
-              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
               style={{ color: "var(--hub-accent)" }}
             >
-              <Plus size={12} />
-              <span>添加</span>
+              <Plus size={11} />
+              <span>添加项目</span>
             </button>
           </div>
 
@@ -432,7 +398,7 @@ export function Sidebar({
             </div>
           )}
 
-          {projects.length === 0 ? (
+          {filteredProjects.length === 0 ? (
             <button
               type="button"
               onClick={() => setAddingProject(true)}
@@ -440,11 +406,11 @@ export function Sidebar({
               style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }}
             >
               <Folder size={13} />
-              <span>添加本地文件夹，聊天与审查自动同步</span>
+              <span>绑定本地项目文件夹，文件与门禁自动联动</span>
             </button>
           ) : (
-            <div className="space-y-0.5">
-              {projects.map((proj) => {
+            <div className="space-y-1">
+              {filteredProjects.map((proj) => {
                 const pConvs = convsByProject.get(proj.id) ?? [];
                 const collapsed = Boolean(collapsedProjects[proj.id]);
                 const hasActive = pConvs.some((c) => c.id === activeId);
@@ -458,7 +424,7 @@ export function Sidebar({
                     }}
                   >
                     <div
-                      className="flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors hover:bg-[var(--hub-surface-hover)]"
+                      className="flex items-center gap-0.5 rounded-xl px-1.5 py-1.5 transition-colors hover:bg-[var(--hub-surface-hover)]"
                       style={hasActive ? { background: "var(--hub-surface-soft)" } : undefined}
                     >
                       <button
@@ -494,16 +460,32 @@ export function Sidebar({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          onOpenProjectRules(proj.workDir, proj.name);
+                          onCloseMobile();
+                        }}
+                        title={`编辑「${proj.name}」项目规则（PROJECT_MEMORY.md）`}
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1 py-0.5 text-[10px] font-medium opacity-75 transition-opacity hover:bg-[var(--hub-surface)] hover:opacity-100 md:opacity-0 md:group-hover/proj:opacity-100"
+                        style={{ color: "var(--hub-accent)" }}
+                      >
+                        <BookOpen size={11} />
+                        <span>规则</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
                           onCreateInProject(proj.id);
                           onCloseMobile();
                         }}
-                        title={`在「${proj.name}」新建聊天`}
-                        className="rounded-md p-1 opacity-0 transition-opacity group-hover/proj:opacity-100 hover:bg-[var(--hub-surface)]"
+                        title={`在「${proj.name}」新建任务`}
+                        className="rounded-md p-1 opacity-75 transition-opacity hover:bg-[var(--hub-surface)] hover:opacity-100 md:opacity-0 md:group-hover/proj:opacity-100"
                         style={{ color: "var(--hub-text-muted)" }}
                       >
                         <Plus size={12} />
                       </button>
+
                       <button
                         type="button"
                         onClick={(e) => {
@@ -511,7 +493,7 @@ export function Sidebar({
                           setProjMenuId(pMenuOpen ? null : proj.id);
                         }}
                         title="项目操作"
-                        className="rounded-md p-1 opacity-0 transition-opacity group-hover/proj:opacity-100 hover:bg-[var(--hub-surface)]"
+                        className="rounded-md p-1 transition-opacity hover:bg-[var(--hub-surface)] md:opacity-0 md:group-hover/proj:opacity-100"
                         style={{ color: "var(--hub-text-muted)", opacity: pMenuOpen ? 1 : undefined }}
                       >
                         <MoreHorizontal size={12} />
@@ -520,9 +502,24 @@ export function Sidebar({
 
                     {pMenuOpen && (
                       <div
-                        className="absolute right-1 top-8 z-30 w-40 rounded-xl p-1 text-xs"
-                        style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+                        className="absolute right-1 top-8 z-30 w-40 rounded-xl border p-1 text-xs"
+                        style={{
+                          borderColor: "var(--hub-border)",
+                          background: "var(--hub-surface)",
+                          boxShadow: "var(--hub-shadow-popover)",
+                        }}
                       >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProjMenuId(null);
+                            onOpenProjectRules(proj.workDir, proj.name);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-[var(--hub-surface-hover)]"
+                        >
+                          <BookOpen size={13} />
+                          编辑项目规则
+                        </button>
                         {directLoopback && (
                           <button
                             type="button"
@@ -552,8 +549,11 @@ export function Sidebar({
                     )}
 
                     {!collapsed && pConvs.length > 0 && (
-                      <div className="ml-3 mt-0.5 space-y-0.5 border-l pl-1.5" style={{ borderColor: "var(--hub-border-subtle)" }}>
-                        {pConvs.map(renderItem)}
+                      <div
+                        className="ml-3 mt-0.5 space-y-0.5 border-l pl-1.5"
+                        style={{ borderColor: "var(--hub-border-subtle)" }}
+                      >
+                        {pConvs.map((c) => renderTaskRow(c, true))}
                       </div>
                     )}
                   </div>
@@ -563,89 +563,42 @@ export function Sidebar({
           )}
         </div>
 
-        {/* QQ-style quick 1v1 DM strip */}
-        <div className="mb-3">
-          <div className="flex items-center justify-between px-2 pb-1 text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
-            <span>1v1 私聊</span>
-            <span className="font-normal">点头像直聊</span>
-          </div>
-          <div className="flex flex-wrap gap-1.5 px-1.5 pb-1">
-            {agents.map((a) => {
-              const isOn = !a.locked && a.power === "on";
-              return (
-                <button
-                  key={a.id}
-                  type="button"
-                  onClick={() => {
-                    onOpenDm(a.id);
-                    onCloseMobile();
-                  }}
-                  title={`与 ${a.name} 1v1 私聊（${isOn ? "在线" : "未通电"}）`}
-                  className="relative rounded-full p-0.5 transition-transform hover:scale-105"
-                  style={{ opacity: isOn ? 1 : 0.45 }}
-                >
-                  <AgentBrandIcon id={a.id} size={26} />
-                  <span
-                    className="absolute right-0 bottom-0 h-2 w-2 rounded-full ring-1 ring-[var(--hub-sidebar)]"
-                    style={{ background: isOn ? "#10B981" : "#9CA3AF" }}
-                  />
-                </button>
-              );
-            })}
-          </div>
-          {dmList.length > 0 && <div className="mt-1 space-y-0.5">{dmList.map(renderItem)}</div>}
-        </div>
-
+        {/* Section 2: Quick Sessions */}
         <div>
-          <div className="px-2 pb-1 text-[10px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
-            阶段话题
+          <div className="px-2 pb-1.5 text-[10.5px] font-semibold tracking-wider" style={{ color: "var(--hub-text-muted)" }}>
+            临时会话
           </div>
-          {topicList.length === 0 ? (
-            <p className="px-2 py-2 text-xs" style={{ color: "var(--hub-text-muted)" }}>
-              暂无独立话题
+          {quickList.length === 0 ? (
+            <p className="px-2 py-2 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+              暂无临时会话
             </p>
           ) : (
-            <div className="space-y-0.5">{topicList.map(renderItem)}</div>
+            <div className="space-y-0.5">{quickList.map((c) => renderTaskRow(c, false))}</div>
           )}
         </div>
       </div>
 
-      {/* Footer status, Bots & settings */}
+      {/* Footer: Status dot + Settings ONLY */}
       <div
-        className="flex items-center justify-between border-t px-2.5 py-2.5 text-xs"
+        className="flex items-center justify-between border-t px-3 py-2.5 text-xs"
         style={{ borderColor: "var(--hub-border-subtle)" }}
       >
         <span className="inline-flex items-center gap-1.5 truncate text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
           <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: "var(--hub-emerald)" }} />
           <span className="truncate">{hasTailscale ? "本地 · Tailscale" : "本地运行"}</span>
         </span>
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => {
-              onOpenBots();
-              onCloseMobile();
-            }}
-            title="常驻自动化 Bots（SOUL.md + MEMORY.md）"
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
-            style={{ color: "var(--hub-accent)" }}
-          >
-            <Bot size={14} />
-            Bots
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onOpenSettings();
-              onCloseMobile();
-            }}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hub-surface-hover)]"
-            style={{ color: "var(--hub-text-secondary)" }}
-          >
-            <Settings size={14} />
-            设置
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            onOpenSettings();
+            onCloseMobile();
+          }}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hub-surface-hover)]"
+          style={{ color: "var(--hub-text-secondary)" }}
+        >
+          <Settings size={14} />
+          设置
+        </button>
       </div>
     </aside>
   );

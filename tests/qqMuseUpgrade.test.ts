@@ -11,8 +11,7 @@ import { HubDb } from "../server/db.ts";
 import { EventBus } from "../server/events.ts";
 import { PowerGate } from "../server/powerGate.ts";
 import { ChatEngine } from "../server/chatEngine.ts";
-import { HeartbeatService } from "../server/heartbeat.ts";
-import { ModeratorEngine } from "../server/moderator.ts";
+import { ProjectMemoryStore } from "../server/projectMemory.ts";
 import type { AgentId } from "../server/types.ts";
 
 function setup(adapters: Partial<Record<AgentId, CliAdapter>>) {
@@ -24,7 +23,8 @@ function setup(adapters: Partial<Record<AgentId, CliAdapter>>) {
   const gate = new PowerGate(cfgPath, cfg);
   gate.setPower("doubao", "on");
   gate.setPower("workbuddy", "on");
-  const db = new HubDb(path.join(dir, "hub.sqlite3"), workDir);
+  const projectMemory = new ProjectMemoryStore(path.join(dir, "project-memories"));
+  const db = new HubDb(path.join(dir, "hub.sqlite3"), workDir, projectMemory);
   const events = new EventBus();
   const chatEngine = new ChatEngine({
     db,
@@ -33,19 +33,17 @@ function setup(adapters: Partial<Record<AgentId, CliAdapter>>) {
     uploadsRoot: path.join(dir, "uploads"),
     runsDir: path.join(dir, "runs"),
     adapterResolver: (id) => adapters[id] ?? null,
+    projectMemory,
   });
-  const moderator = new ModeratorEngine({ db, powerGate: gate, events, chatEngine });
-  const heartbeat = new HeartbeatService({ db, powerGate: gate, events, chatEngine });
   return {
     dir,
+    workDir,
     db,
     gate,
     events,
+    projectMemory,
     chatEngine,
-    moderator,
-    heartbeat,
     cleanup: () => {
-      heartbeat.stop();
       events.close();
       db.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -102,7 +100,7 @@ test("Doubao args pass --resume when resuming room session and parse session_id"
   assert.ok(evs.some((e) => e.type === "session" && e.sessionId === "cli-1234"));
 });
 
-test("ChatEngine persists agent_sessions, uses incremental prompt, supports DM, retry & handoff", async () => {
+test("ChatEngine persists agent_sessions, uses incremental prompt, injects projectMemory, and supports retry & handoff", async () => {
   const seenPrompts: string[] = [];
   const makeMock = (id: AgentId): CliAdapter => ({
     id,
@@ -115,103 +113,32 @@ test("ChatEngine persists agent_sessions, uses incremental prompt, supports DM, 
   });
   const env = setup({ doubao: makeMock("doubao"), workbuddy: makeMock("workbuddy") });
   try {
-    // 1. DM conversation routes strictly to the DM AI
-    const dm = env.chatEngine.ensureDmConversation("workbuddy");
-    assert.equal(dm.kind, "dm");
-    const r1 = await env.chatEngine.sendUserMessage(dm.id, { text: "第一句" });
+    // 1. Conversation with primaryWorker="workbuddy" routes strictly to workbuddy
+    const conv = env.db.createConversation({
+      title: "WorkBuddy 单兵任务",
+      workDir: env.workDir,
+      primaryWorker: "workbuddy",
+    });
+    const r1 = await env.chatEngine.sendUserMessage(conv.id, { text: "第一句" });
     await r1.done;
     assert.deepEqual(r1.targets, ["workbuddy"]);
-    assert.equal(env.db.getAgentSession(dm.id, "workbuddy")?.sessionId, "sid-workbuddy");
+    assert.equal(env.db.getAgentSession(conv.id, "workbuddy")?.sessionId, "sid-workbuddy");
 
-    // 2. Another message arrives, then second turn gets incremental delta prompt header + board injection!
-    env.db.insertMessage({ conversationId: dm.id, role: "assistant", agentId: "doubao", content: "豆包中途插了一句", status: "done" });
-    env.db.updateConversation(dm.id, { board: "已拍板：采用热会话" });
-    const r2 = await env.chatEngine.sendUserMessage(dm.id, { text: "第二句" });
+    // 2. Another message arrives + project rules updated -> second turn gets incremental delta prompt + projectMemory!
+    env.db.insertMessage({ conversationId: conv.id, role: "assistant", agentId: "doubao", content: "外部建议：注意边界", status: "done" });
+    env.projectMemory.write(env.workDir, "# 项目规则\n- 已拍板：采用热会话\n");
+    const r2 = await env.chatEngine.sendUserMessage(conv.id, { text: "第二句" });
     await r2.done;
-    assert.ok(seenPrompts[1].includes("自你上次发言后的增量新消息"));
-    assert.ok(seenPrompts[1].includes("豆包中途插了一句"));
+    assert.ok(seenPrompts[1].includes("自你上次回复后的增量消息"));
+    assert.ok(seenPrompts[1].includes("外部建议：注意边界"));
     assert.ok(seenPrompts[1].includes("已拍板：采用热会话"));
 
     // 3. Single-message retry & handoff to worker
-    const msgs = env.db.listMessages(dm.id).filter((m) => m.role === "assistant");
+    const msgs = env.db.listMessages(conv.id).filter((m) => m.role === "assistant");
     await env.chatEngine.retryMessage(msgs[0].id).done;
     const handoffMsg = await env.chatEngine.handoffMessageToWorker(msgs[0].id, "doubao").done;
     assert.equal(handoffMsg.agentId, "doubao");
     assert.equal(handoffMsg.capability, "work_chat");
-  } finally {
-    env.cleanup();
-  }
-});
-
-test("ModeratorEngine skips a failing speaker without killing the rest of the room & updates board on conclude", async () => {
-  const env = setup({
-    doubao: {
-      id: "doubao",
-      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ prompt, onEvent }) => {
-        if (prompt.includes("隐形主理人")) {
-          onEvent({
-            type: "done",
-            finalText: '```moderator-json\n{"action":"conclude","speakers":[],"message":"最终共识：先提速再做QQ界面。"}\n```',
-          });
-        } else {
-          onEvent({ type: "done", finalText: "豆包发言" });
-        }
-      },
-    },
-    workbuddy: {
-      id: "workbuddy",
-      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async () => {
-        throw new Error("模拟单人断连");
-      },
-    },
-  });
-  try {
-    await env.moderator.start("hall", {
-      enabled: true,
-      facilitator: "doubao",
-      participants: ["doubao", "workbuddy"],
-      maxRounds: 3,
-      allowWrite: false,
-      initialSpeakers: ["doubao", "workbuddy"],
-    });
-    const conv = env.db.getConversation("hall")!;
-    assert.ok(conv.board?.includes("最终共识"));
-    const msgs = env.db.listMessages("hall");
-    assert.ok(msgs.some((m) => m.agentId === "doubao" && m.content.includes("豆包发言")));
-    assert.ok(msgs.some((m) => m.agentId === "workbuddy" && m.status === "error"));
-    assert.ok(msgs.some((m) => m.moderatorMeta?.part === "conclude" && m.content.includes("最终共识")));
-  } finally {
-    env.cleanup();
-  }
-});
-
-test("HeartbeatService posts a proactive bubble only when helpful and stays quiet on NO_NEED", async () => {
-  let reply = "NO_NEED";
-  const env = setup({
-    doubao: {
-      id: "doubao",
-      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ onEvent }) => {
-        onEvent({ type: "done", finalText: reply });
-      },
-    },
-  });
-  try {
-    env.db.insertMessage({ conversationId: "hall", role: "user", content: "先讨论到这里" });
-    const silent = await env.heartbeat.runCheck("hall", "doubao");
-    assert.equal(silent.posted, false);
-
-    reply = "刚想到语音克隆那一步还没定采样率，要不要我顺手查一下？";
-    const proactive = await env.heartbeat.runCheck("hall", "doubao");
-    assert.equal(proactive.posted, true);
-    const last = env.db.listMessages("hall").at(-1)!;
-    assert.equal(last.isProactive, true);
-
-    // Regression: lastHeartbeatAt must be >= conversation.updatedAt so Heartbeat NEVER self-triggers!
-    const convAfter = env.db.getConversation("hall")!;
-    assert.ok(convAfter.lastHeartbeatAt && Date.parse(convAfter.lastHeartbeatAt) >= Date.parse(convAfter.updatedAt));
   } finally {
     env.cleanup();
   }

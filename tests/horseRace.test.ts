@@ -38,6 +38,7 @@ async function setupRaceEnv(
   }
 
   const db = new HubDb(path.join(dir, "hub.sqlite3"), workDir);
+  const conv = db.createConversation({ title: "赛马测试", workDir });
   const bus = new EventBus();
   const chat = new ChatEngine({
     db,
@@ -62,6 +63,7 @@ async function setupRaceEnv(
     workDir,
     storePath,
     db,
+    conv,
     gate,
     bus,
     chat,
@@ -151,15 +153,14 @@ test("HorseRaceEngine runs dual workers concurrently in isolated worktrees, exec
   let judgePromptSeen = "";
 
   const env = await setupRaceEnv({
-    doubao: {
-      id: "doubao",
+    gemini: {
+      id: "gemini",
       listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ cwd, prompt, capability, onEvent }) => {
-        if (capability === "chat_only" && prompt.includes("race-verdict-json")) {
-          judgePromptSeen = prompt;
-          onEvent({
-            type: "done",
-            finalText: `\`\`\`race-verdict-json
+      run: async ({ prompt, onEvent }) => {
+        judgePromptSeen = prompt;
+        onEvent({
+          type: "done",
+          finalText: `\`\`\`race-verdict-json
 {
   "winnerAgentId": "workbuddy",
   "summary": "WorkBuddy 实现正确且通过自动实测验证",
@@ -170,9 +171,13 @@ test("HorseRaceEngine runs dual workers concurrently in isolated worktrees, exec
   }
 }
 \`\`\``,
-          });
-          return;
-        }
+        });
+      },
+    },
+    doubao: {
+      id: "doubao",
+      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+      run: async ({ cwd, onEvent }) => {
         timeline.push("start:doubao");
         racerCwds.doubao = cwd;
         await new Promise((r) => setTimeout(r, 40));
@@ -204,12 +209,14 @@ test("HorseRaceEngine runs dual workers concurrently in isolated worktrees, exec
       },
     },
   });
+  env.gate.setBrowserBridgeEnabled(true);
+  env.gate.setPower("gemini", "on");
 
   try {
     const verifyCommand =
       'node --input-type=module -e "import { add } from \'./calc.js\'; if (add(2, 3) !== 5) process.exit(1); console.log(\'PASS_ADD\');"';
 
-    const race = await env.engine.startRace("hall", {
+    const race = await env.engine.startRace(env.conv.id, {
       goal: "实现 calc.js 导出 add(a, b)",
       verifyCommand,
     });
@@ -264,34 +271,35 @@ test("HorseRaceEngine runs dual workers concurrently in isolated worktrees, exec
 
     // Persistence verified on disk
     assert.equal(fs.existsSync(env.storePath), true);
-    assert.equal(env.engine.listRaces("hall").length, 1);
+    assert.equal(env.engine.listRaces(env.conv.id).length, 1);
   } finally {
     env.cleanup();
   }
 });
 
-test("HorseRaceEngine enforces power-on guardrail (never auto-powers-on OFF agents) and discardAll cleans all sandboxes", async () => {
+test("HorseRaceEngine enforces power-on guardrail, never self-judges when no foreign brain is ON, and discardAll cleans sandboxes", async () => {
   // Guardrail test: only 1 domestic agent powered ON -> must throw & keep workbuddy OFF
   const guardEnv = await setupRaceEnv({}, { powerOn: ["doubao"] });
   try {
     await assert.rejects(
-      () => guardEnv.engine.startRace("hall", { goal: "测试断电防呆" }),
+      () => guardEnv.engine.startRace(guardEnv.conv.id, { goal: "测试断电防呆" }),
       /至少 2 位国内干将通电/
     );
     assert.equal(guardEnv.gate.getAgent("workbuddy").power, "off");
-    assert.equal(guardEnv.gate.getAgent("trae").power, "off");
   } finally {
     guardEnv.cleanup();
   }
 
-  // discardAll test: removes both sandboxes and leaves main branch untouched
+  // No-self-judge + discardAll test: when no foreign brain is ON, judgeAgentId is null (deterministic rubric, zero racer self-judging!)
+  let doubaoJudgeCalls = 0;
   const discardEnv = await setupRaceEnv({
     doubao: {
       id: "doubao",
       listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
       run: async ({ cwd, capability, onEvent }) => {
         if (capability === "chat_only") {
-          onEvent({ type: "done", finalText: "无法解析的纯文本评审（测试确定性兜底）" });
+          doubaoJudgeCalls += 1;
+          onEvent({ type: "done", finalText: "should never self-judge" });
           return;
         }
         fs.writeFileSync(path.join(cwd, "draft-d.txt"), "doubao draft\n", "utf8");
@@ -309,12 +317,15 @@ test("HorseRaceEngine enforces power-on guardrail (never auto-powers-on OFF agen
   });
 
   try {
-    // Also tests deterministic fallback when judge outputs unparseable text + fallback when judgeAgentId is OFF
-    const race = await discardEnv.engine.startRace("hall", {
+    // Locked/OFF judge -> falls back to deterministic objective rubric (judgeAgentId === null), never wakes claude and never self-judges!
+    const race = await discardEnv.engine.startRace(discardEnv.conv.id, {
       goal: "写一个试验草稿",
-      judgeAgentId: "claude", // locked/OFF -> must fall back to ON domestic racer without waking claude!
+      judgeAgentId: "claude",
     });
     assert.equal(discardEnv.gate.getAgent("claude").power, "off");
+    assert.equal(doubaoJudgeCalls, 0, "Domestic racer must NEVER judge itself");
+    assert.equal(race.judgeAgentId, null);
+    assert.equal(race.verdict?.judgeAgentId, null);
     assert.equal(race.phase, "concluded");
     assert.ok(race.verdict?.winnerAgentId);
 

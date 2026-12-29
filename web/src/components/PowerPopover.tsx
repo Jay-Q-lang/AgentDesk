@@ -9,13 +9,12 @@ import type {
   EgressIpInfo,
   ModelListResult,
 } from "../../../server/types";
-import { api, type BridgeInfo } from "../api/client";
+import { api, type BridgeInfo, type WorkbuddyCheckinStatus } from "../api/client";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 
 const AGENT_ICON_SRC: Record<AgentId, { src: string; alt: string }> = {
   doubao: { src: "/brands/doubao.png", alt: "豆包" },
   workbuddy: { src: "/brands/workbuddy.png", alt: "WorkBuddy" },
-  trae: { src: "/brands/trae.svg", alt: "TRAE" },
   claude: { src: "/brands/claude.svg", alt: "Claude" },
   chatgpt: { src: "/brands/chatgpt.svg", alt: "ChatGPT" },
   gemini: { src: "/brands/gemini.svg", alt: "Gemini" },
@@ -33,29 +32,6 @@ export function AgentBrandIcon({ id, size = 24 }: { id: AgentId; size?: number }
       className="shrink-0 rounded-full object-cover ring-1 ring-black/8"
       style={{ width: size, height: size }}
     />
-  );
-}
-
-export function CaptainAvatar({ size = 24, backingAgentId }: { size?: number; backingAgentId?: AgentId }) {
-  const badgeSize = Math.max(10, Math.round(size * 0.42));
-  return (
-    <span className="relative inline-flex shrink-0" style={{ width: size, height: size }}>
-      <img
-        src="/brands/captain.jpg"
-        alt="主理人"
-        width={size}
-        height={size}
-        className="h-full w-full rounded-full object-cover ring-2 ring-amber-400/75 shadow-xs"
-      />
-      {backingAgentId && size >= 24 && (
-        <span
-          className="absolute -right-0.5 -bottom-0.5 rounded-full bg-[var(--hub-surface)] p-[1px] shadow-xs"
-          style={{ width: badgeSize + 2, height: badgeSize + 2 }}
-        >
-          <AgentBrandIcon id={backingAgentId} size={badgeSize} />
-        </span>
-      )}
-    </span>
   );
 }
 
@@ -101,7 +77,8 @@ export function PowerPopover({
   const ref = useRef<HTMLDivElement>(null);
   const [modelPickerFor, setModelPickerFor] = useState<AgentId | null>(null);
   const [claimingCheckin, setClaimingCheckin] = useState(false);
-  const [checkinItems, setCheckinItems] = useState<Array<{ label: string; ok: boolean; message: string }> | null>(null);
+  const [checkinStatus, setCheckinStatus] = useState<WorkbuddyCheckinStatus | null>(null);
+  const [checkinResult, setCheckinResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [isDesktop, setIsDesktop] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true
   );
@@ -113,6 +90,20 @@ export function PowerPopover({
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void api
+      .checkinStatus()
+      .then((st) => {
+        if (!cancelled) setCheckinStatus(st);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -127,7 +118,6 @@ export function PowerPopover({
     };
     const onClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      // Do NOT close PowerPopover when clicking inside a child portal (e.g. ModelPickerPopover) or its TopBar trigger!
       if (target?.closest("[data-hub-popover]") || target?.closest("[data-hub-power-trigger]")) return;
       if (ref.current && !ref.current.contains(target)) onClose();
     };
@@ -150,7 +140,7 @@ export function PowerPopover({
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 text-[13px] font-semibold">
           <Zap size={14} style={{ color: "var(--hub-emerald)" }} />
-          AI 成员与电源总闸
+          电源总闸 · 零付费干将与外脑
         </div>
         <button
           type="button"
@@ -162,9 +152,10 @@ export function PowerPopover({
         </button>
       </div>
 
+      {/* Domestic Workers: Doubao & WorkBuddy ONLY */}
       <div className="space-y-2">
         <div className="text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
-          国内已登录 CLI（手动启停 · 支持切纯 Chat / Work+Chat）
+          国内免费干将 CLI（本地读写与终端执行）
         </div>
         {workers.map((agent) => {
           const isOn = agent.power === "on";
@@ -191,7 +182,7 @@ export function PowerPopover({
                             : { background: "var(--hub-surface-hover)", color: "var(--hub-text-muted)" }
                         }
                       >
-                        {isOn ? "已接入" : agent.id === "trae" ? "备用 · 需会员" : "已断电"}
+                        {isOn ? "已接入" : "已断电"}
                       </span>
                     </div>
                   </div>
@@ -240,7 +231,6 @@ export function PowerPopover({
                     </button>
                   </div>
 
-                  {/* Custom Model Picker button (no native <select>!) */}
                   <div className="relative min-w-0 flex-1">
                     <button
                       type="button"
@@ -274,6 +264,7 @@ export function PowerPopover({
         })}
       </div>
 
+      {/* 4 Foreign Web Brains (strictly chat_only, Boot-OFF invariant) */}
       <div className="space-y-1.5 border-t pt-2.5" style={{ borderColor: "var(--hub-border-subtle)" }}>
         <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
           <span className="inline-flex items-center gap-1">
@@ -285,7 +276,7 @@ export function PowerPopover({
             ) : (
               <Lock size={11} />
             )}
-            大脑组 · 国外免费网页桥（纯 Chat）
+            国外免费外脑（按需提问 · 纯只读 Chat）
           </span>
           <button
             type="button"
@@ -335,8 +326,8 @@ export function PowerPopover({
                       {agent.locked
                         ? "已锁定 · 开机默认断电零联网"
                         : isOn
-                          ? "已接入 · 复用本机浏览器免费会话"
-                          : "已断电 · 查完出口 IP 再手动开启"}
+                          ? "已通电 · 点「💡 问外脑」随时咨询"
+                          : "已断电 · 核验出口 IP 后再手动开启"}
                     </div>
                   </div>
                 </div>
@@ -355,7 +346,7 @@ export function PowerPopover({
                         type="button"
                         disabled={wakingProvider === agent.id}
                         onClick={() => onWakeProvider(agent.id)}
-                        title={tabOpen ? "刷新并保活电脑 Edge 里的该网页标签（手机也可远程触发）" : "在电脑 Edge 后台自动打开该网页标签"}
+                        title={tabOpen ? "刷新并保活电脑 Edge 里的该网页标签" : "在电脑 Edge 后台打开该网页标签"}
                         className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-50"
                         style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)", background: "var(--hub-surface)" }}
                       >
@@ -395,7 +386,9 @@ export function PowerPopover({
                       className="flex w-full items-center justify-between gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
                       style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
                     >
-                      <span className="truncate">{agent.model && agent.model !== "web-session" ? agent.model : "跟随网页当前模型"}</span>
+                      <span className="truncate">
+                        {agent.model && agent.model !== "web-session" ? agent.model : "跟随网页当前模型"}
+                      </span>
                       <ChevronDown size={12} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
                     </button>
                     <ModelPickerPopover
@@ -418,47 +411,50 @@ export function PowerPopover({
         })}
       </div>
 
-      <div className="border-t pt-2.5 space-y-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
+      {/* Honest WorkBuddy Direct API Check-In + Egress IP Check & High-Risk Guard */}
+      <div className="space-y-2 border-t pt-2.5" style={{ borderColor: "var(--hub-border-subtle)" }}>
         <button
           type="button"
           disabled={claimingCheckin}
           onClick={async () => {
             setClaimingCheckin(true);
-            setCheckinItems(null);
+            setCheckinResult(null);
             try {
-              const res = await api.claimCheckin("all");
-              setCheckinItems([
-                { label: "WorkBuddy", ok: res.items.workbuddy.ok, message: res.items.workbuddy.message },
-                { label: "豆包", ok: res.items.doubao.ok, message: res.items.doubao.message },
-                { label: "TRAE CN", ok: res.items.trae.ok, message: res.items.trae.message },
-              ]);
+              const res = await api.claimCheckin();
+              setCheckinStatus(res);
+              setCheckinResult({ ok: res.ok, message: res.message });
             } catch (err) {
-              setCheckinItems([
-                { label: "签到", ok: false, message: err instanceof Error ? err.message : "领取失败" },
-              ]);
+              setCheckinResult({ ok: false, message: err instanceof Error ? err.message : "领取失败" });
             } finally {
               setClaimingCheckin(false);
             }
           }}
           className="flex w-full items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-medium transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-50"
-          style={{ borderColor: "rgba(217,119,6,0.35)", background: "rgba(245,158,11,0.08)", color: "#B45309" }}
+          style={{
+            borderColor: "rgba(217, 119, 6, 0.35)",
+            background: "var(--hub-warn-soft)",
+            color: "var(--hub-warn)",
+          }}
         >
           <Gift size={13} className={claimingCheckin ? "animate-bounce" : ""} />
-          {claimingCheckin ? "正在一键领取三家积分..." : "🎁 一键领今日积分（WorkBuddy · 豆包 · TRAE）"}
+          {claimingCheckin
+            ? "正在直连领取 WorkBuddy 积分…"
+            : checkinStatus?.checkedInToday
+              ? `🎁 今日已领 WorkBuddy 积分（总计 ${checkinStatus.totalCredits} · 连签 ${checkinStatus.streakDays} 天）`
+              : "🎁 领 WorkBuddy 今日积分"}
         </button>
-        {checkinItems && (
+
+        {checkinResult && (
           <div
-            className="space-y-1 rounded-xl border px-2.5 py-2 text-[10.5px]"
-            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+            className="rounded-xl border px-2.5 py-1.5 text-[10.5px] leading-snug"
+            style={{
+              borderColor: "var(--hub-border)",
+              background: "var(--hub-surface-soft)",
+              color: checkinResult.ok ? "var(--hub-emerald)" : "var(--hub-warn)",
+            }}
           >
-            {checkinItems.map((it) => (
-              <div key={it.label} className="flex items-start gap-1.5 leading-snug">
-                <span className="shrink-0 font-semibold" style={{ color: it.ok ? "var(--hub-emerald)" : "var(--hub-warn)" }}>
-                  {it.ok ? "✓" : "!"} {it.label}:
-                </span>
-                <span style={{ color: "var(--hub-text-secondary)" }}>{it.message}</span>
-              </div>
-            ))}
+            {checkinResult.ok ? "✓ " : "! "}
+            {checkinResult.message}
           </div>
         )}
 
@@ -475,7 +471,7 @@ export function PowerPopover({
 
         {egressIp && (
           <div
-            className="rounded-xl border px-2.5 py-2 text-[11px] space-y-1"
+            className="space-y-1 rounded-xl border px-2.5 py-2 text-[11px]"
             style={{
               borderColor:
                 egressIp.riskLevel === "danger"
@@ -551,14 +547,6 @@ export function PowerPopover({
                   IP 刚变更
                 </span>
               )}
-              {egressIp.source && (
-                <span
-                  className="rounded px-1.5 py-0.5 text-[9.5px]"
-                  style={{ background: "var(--hub-surface)", color: "var(--hub-text-muted)" }}
-                >
-                  源: {egressIp.source}
-                </span>
-              )}
             </div>
             {egressIp.riskReasons && egressIp.riskReasons.length > 0 && (
               <div className="text-[10px] leading-snug" style={{ color: "var(--hub-text-secondary)" }}>
@@ -571,9 +559,9 @@ export function PowerPopover({
         <label
           className="flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-[11px]"
           style={{ background: "var(--hub-surface-soft)", color: "var(--hub-text-secondary)" }}
-          title="开启后：如果未查 IP 或当前位于 CN/HK 等高危区，会自动拦截国外 AI 通电防手滑封号"
+          title="开启后：如果未查 IP 或当前位于受限高危区，会自动拦截国外外脑通电防封号"
         >
-          <span>🛡️ 出口 IP 防呆护栏（高危禁通国外 AI）</span>
+          <span>🛡️ 出口 IP 防呆护栏（高危禁通国外外脑）</span>
           <input
             type="checkbox"
             checked={requireSafeIp}
@@ -591,8 +579,6 @@ export function PowerPopover({
 
   if (typeof document === "undefined") return null;
 
-  // Render strictly ONE mounted copy via body portal at z-[60] so it NEVER gets buried behind RightWorkspace
-  // and child ModelPickerPopover portals never duplicate!
   return createPortal(
     isDesktop ? (
       <div

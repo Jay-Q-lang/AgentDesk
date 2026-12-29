@@ -35,7 +35,7 @@ export function AuthGate({ onSuccess }: { onSuccess: () => Promise<void> }) {
         <div className="mb-4 flex items-center gap-3">
           <img src="/brands/hub-icon.svg" alt="" className="h-10 w-10 rounded-xl" />
           <div>
-            <h1 className="text-base font-semibold">AI 协作室 · 安全验证</h1>
+            <h1 className="text-base font-semibold">AgentDesk · 安全验证</h1>
             <p className="text-xs" style={{ color: "var(--hub-text-muted)" }}>
               Tailscale / 局域网远程访问保护
             </p>

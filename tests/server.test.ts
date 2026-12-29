@@ -143,7 +143,7 @@ test("Power gate enforces 403 AGENT_LOCKED for foreign AI and 403 AGENT_POWER_OF
   }
 });
 
-test("Chat message + SSE streaming + artifact path protection + open-host rejects proxied requests", async () => {
+test("Chat message + SSE streaming + artifact path protection + open-host rejects proxied requests + V2 routes", async () => {
   const { hub, port, workDir, cleanup } = await startTestServer();
   try {
     await httpReq(port, "/api/agents/doubao/power", {
@@ -152,23 +152,31 @@ test("Chat message + SSE streaming + artifact path protection + open-host reject
       body: JSON.stringify({ power: "on" }),
     });
 
-    const msgRes = await httpReq(port, "/api/conversations/hall/messages", {
+    const createRes = await httpReq(port, "/api/conversations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "@豆包 你好" }),
+      body: JSON.stringify({ title: "工作台测试任务" }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdConv = (JSON.parse(createRes.body) as { conversation: { id: string } }).conversation;
+
+    const msgRes = await httpReq(port, `/api/conversations/${createdConv.id}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "你好" }),
     });
     assert.equal(msgRes.status, 202);
 
     // Wait briefly for mock async run to complete
     await new Promise((r) => setTimeout(r, 80));
-    const convRes = await httpReq(port, "/api/conversations/hall");
+    const convRes = await httpReq(port, `/api/conversations/${createdConv.id}`);
     assert.equal(convRes.status, 200);
     const data = JSON.parse(convRes.body) as { messages: Array<{ role: string; content: string }> };
     assert.equal(data.messages.some((m) => m.role === "assistant" && m.content.includes("我是豆包")), true);
 
     // Insert an artifact outside workDir and verify content endpoint blocks it with 403
     const evilArt = hub.db.insertArtifact({
-      conversationId: "hall",
+      conversationId: createdConv.id,
       path: "C:\\Users\\Jay\\.codex\\auth.json",
       name: "auth.json",
       mime: "application/json",
@@ -182,7 +190,7 @@ test("Chat message + SSE streaming + artifact path protection + open-host reject
     const safeFile = path.join(workDir, "ok.md");
     fs.writeFileSync(safeFile, "# hello");
     const okArt = hub.db.insertArtifact({
-      conversationId: "hall",
+      conversationId: createdConv.id,
       path: safeFile,
       name: "ok.md",
       mime: "text/markdown",
@@ -205,6 +213,27 @@ test("Chat message + SSE streaming + artifact path protection + open-host reject
       headers: { "X-Forwarded-For": "100.90.1.2", Cookie: cookiePair },
     });
     assert.equal(openHostProxied.status, 403);
+
+    // Remote PIN-authenticated client CAN append project memory for whitelisted workDir (V2 contract)
+    const appendMem = await httpReq(port, "/api/project-memory/append", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "100.90.1.2", Cookie: cookiePair },
+      body: JSON.stringify({ workDir, entry: "移动端新增项目规则" }),
+    });
+    assert.equal(appendMem.status, 200);
+    assert.match(JSON.parse(appendMem.body).content, /移动端新增项目规则/);
+
+    // Remote client is blocked from streaming terminal endpoints
+    const remoteTerm = await httpReq(port, `/api/conversations/${createdConv.id}/terminal`, {
+      headers: { "X-Forwarded-For": "100.90.1.2", Cookie: cookiePair },
+    });
+    assert.equal(remoteTerm.status, 403);
+
+    // Deleted V1 routes return 404
+    for (const deadPath of ["/api/bots", "/api/ledger", "/api/briefing", "/api/memories"]) {
+      const deadRes = await httpReq(port, deadPath);
+      assert.equal(deadRes.status, 404, `deleted route ${deadPath} must return 404`);
+    }
   } finally {
     await cleanup();
   }
@@ -298,7 +327,7 @@ test("Static assets and large JSON responses support gzip/br compression, Conten
     assert.equal(jsonRes.status, 200);
     assert.equal(jsonRes.headers["content-encoding"], "gzip");
     const parsed = JSON.parse(zlib.gunzipSync(jsonRes.body).toString("utf8")) as { agents: unknown[] };
-    assert.ok(Array.isArray(parsed.agents) && parsed.agents.length === 7);
+    assert.ok(Array.isArray(parsed.agents) && parsed.agents.length === 6);
   } finally {
     await hub.close();
     fs.rmSync(dir, { recursive: true, force: true });

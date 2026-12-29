@@ -1,24 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bell,
-  Brain,
+  BookOpen,
   Check,
   Copy,
-  FolderLock,
   Globe,
+  Loader2,
   Lock,
-  Mic,
   Moon,
   Palette,
-  Plus,
   Power,
   RefreshCw,
+  Save,
   Search,
   Shield,
   Smartphone,
   Star,
   Sun,
-  Trash2,
   Wrench,
   X,
   Zap,
@@ -28,10 +26,9 @@ import type {
   AgentConfig,
   AgentId,
   AgentPowerState,
-  AgentRolePreset,
   EgressIpInfo,
-  Memory,
   ModelListResult,
+  SendShortcut,
 } from "../../../server/types";
 import {
   api,
@@ -42,18 +39,16 @@ import {
   type LocalSkill,
   type NetworkInfo,
 } from "../api/client";
-import { AgentBrandIcon, CaptainAvatar } from "./PowerPopover";
+import { AgentBrandIcon } from "./PowerPopover";
 
-export type SettingsSection = "agents" | "bridge" | "orchestration" | "mobile" | "memory" | "workspace" | "appearance";
+export type SettingsSection = "agents" | "bridge" | "rules" | "mobile" | "workspace";
 
 const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Zap }> = [
-  { id: "agents", label: "AI 成员与模型库", icon: Zap },
-  { id: "bridge", label: "国外 AI 扩展桥", icon: Globe },
-  { id: "orchestration", label: "主理人与编排", icon: Mic },
-  { id: "mobile", label: "手机 / Tailscale 联动", icon: Smartphone },
-  { id: "memory", label: "记忆与技能库", icon: Brain },
-  { id: "workspace", label: "工作区与安全红线", icon: FolderLock },
-  { id: "appearance", label: "外观与交互偏好", icon: Palette },
+  { id: "agents", label: "AI 成员与模型", icon: Zap },
+  { id: "bridge", label: "国外网页扩展桥", icon: Globe },
+  { id: "rules", label: "项目规则与技能", icon: BookOpen },
+  { id: "mobile", label: "手机 / MCP 联动", icon: Smartphone },
+  { id: "workspace", label: "工作区与外观", icon: Palette },
 ];
 
 export function SettingsModal({
@@ -67,20 +62,16 @@ export function SettingsModal({
   onToggleAutostart,
   agents,
   modelsByAgent,
-  memories,
   skills,
-  activeConversationId,
+  activeWorkDir,
   egressIp,
   checkingIp,
   onCheckIp,
   onTogglePower,
   onChangeCapability,
   onChangeModel,
-  onChangeRole,
   onToggleFavorite,
   onLoadModels,
-  onAddMemory,
-  onDeleteMemory,
   onRefreshSettings,
   onToast,
 }: {
@@ -94,20 +85,16 @@ export function SettingsModal({
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   agents: AgentConfig[];
   modelsByAgent: Partial<Record<AgentId, ModelListResult>>;
-  memories: Memory[];
   skills: LocalSkill[];
-  activeConversationId: string;
+  activeWorkDir: string;
   egressIp: EgressIpInfo | null;
   checkingIp: boolean;
   onCheckIp: () => void;
   onTogglePower: (id: AgentId, power: AgentPowerState) => void;
   onChangeCapability: (id: AgentId, cap: AgentCapability) => void;
   onChangeModel: (id: AgentId, model: string, effort?: string) => void;
-  onChangeRole: (id: AgentId, role: AgentRolePreset) => void;
   onToggleFavorite: (id: AgentId, modelId: string) => void;
   onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
-  onAddMemory: (scope: "global" | "conversation", content: string) => Promise<void>;
-  onDeleteMemory: (id: string) => Promise<void>;
   onRefreshSettings: () => Promise<void>;
   onToast: (msg: string) => void;
 }) {
@@ -116,6 +103,7 @@ export function SettingsModal({
   useEffect(() => {
     if (open) setSection(initialSection);
   }, [open, initialSection]);
+
   const [selectedAgentId, setSelectedAgentId] = useState<AgentId>("doubao");
   const [modelQuery, setModelQuery] = useState("");
   const [modelFilter, setModelFilter] = useState<"all" | "free" | "fav">("all");
@@ -124,20 +112,40 @@ export function SettingsModal({
   const [newPin, setNewPin] = useState("");
   const [workDirDraft, setWorkDirDraft] = useState(settings?.defaultWorkDir ?? "D:\\work\\openclaw-hub\\workspace");
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
-  const [newMemText, setNewMemText] = useState("");
-  const [newMemScope, setNewMemScope] = useState<"global" | "conversation">("global");
+
+  // Unified PROJECT_MEMORY.md state inside "项目规则与技能" tab
+  const [rulesContent, setRulesContent] = useState("");
+  const [loadingRules, setLoadingRules] = useState(false);
+  const [savingRules, setSavingRules] = useState(false);
 
   useEffect(() => {
     if (settings?.defaultWorkDir) setWorkDirDraft(settings.defaultWorkDir);
   }, [settings?.defaultWorkDir]);
 
+  const rulesTargetDir = activeWorkDir || settings?.defaultWorkDir || "";
+
+  const loadRules = useCallback(async () => {
+    if (!rulesTargetDir) return;
+    setLoadingRules(true);
+    try {
+      const res = await api.getProjectMemory(rulesTargetDir);
+      setRulesContent(res.content ?? "");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "读取项目规则失败");
+    } finally {
+      setLoadingRules(false);
+    }
+  }, [rulesTargetDir, onToast]);
+
+  useEffect(() => {
+    if (open && section === "rules" && rulesTargetDir) {
+      void loadRules();
+    }
+  }, [open, section, rulesTargetDir, loadRules]);
+
   const activeAgent = agents.find((a) => a.id === selectedAgentId) ?? agents[0];
   const activeModels = activeAgent ? modelsByAgent[activeAgent.id]?.models ?? [] : [];
   const favSet = useMemo(() => new Set(activeAgent?.favoriteModels ?? []), [activeAgent?.favoriteModels]);
-
-  const captainId = settings?.orchestration.defaultFacilitator ?? "doubao";
-  const captainAgent = agents.find((a) => a.id === captainId) ?? agents[0];
-  const captainModels = captainAgent ? modelsByAgent[captainAgent.id]?.models ?? [] : [];
 
   useEffect(() => {
     if (!open || section !== "agents" || !activeAgent || activeAgent.locked || activeAgent.power !== "on") return;
@@ -146,13 +154,6 @@ export function SettingsModal({
       void onLoadModels(activeAgent.id).finally(() => setLoadingModels(false));
     }
   }, [open, section, activeAgent, activeModels.length, onLoadModels]);
-
-  useEffect(() => {
-    if (!open || section !== "orchestration" || !captainAgent || captainAgent.locked || captainAgent.power !== "on") return;
-    if (captainModels.length === 0) {
-      void onLoadModels(captainAgent.id);
-    }
-  }, [open, section, captainAgent, captainModels.length, onLoadModels]);
 
   const filteredModels = useMemo(() => {
     const q = modelQuery.trim().toLowerCase();
@@ -178,19 +179,33 @@ export function SettingsModal({
     }
   };
 
-  const patchOrch = async (patch: Partial<HubSettings["orchestration"]>) => {
-    try {
-      await api.patchSettings({ orchestration: patch });
-      await onRefreshSettings();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "保存失败");
-    }
-  };
-
   const copyAddr = async (text: string) => {
     if (await copyText(text)) {
       setCopiedUrl(text);
       window.setTimeout(() => setCopiedUrl(null), 1500);
+    }
+  };
+
+  const handleSaveRules = async () => {
+    if (!rulesTargetDir || savingRules) return;
+    setSavingRules(true);
+    try {
+      const res = await api.saveProjectMemory(rulesTargetDir, rulesContent);
+      setRulesContent(res.content);
+      onToast("已保存当前项目规则（PROJECT_MEMORY.md）");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存项目规则失败");
+    } finally {
+      setSavingRules(false);
+    }
+  };
+
+  const handleShortcutChange = async (shortcut: SendShortcut) => {
+    try {
+      await api.patchSettings({ sendShortcut: shortcut });
+      await onRefreshSettings();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存快捷键失败");
     }
   };
 
@@ -204,13 +219,13 @@ export function SettingsModal({
         className="flex h-[90vh] w-full max-w-[920px] flex-col overflow-hidden rounded-2xl md:h-[650px] md:flex-row"
         style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
       >
-        {/* Left Navigation Rail (Notion / Cursor / Cherry Studio Pro Settings) */}
+        {/* Left Navigation Rail (5 clean V2 tabs) */}
         <nav
-          className="flex shrink-0 flex-col border-b md:w-[220px] md:border-r md:border-b-0"
+          className="flex shrink-0 flex-col border-b md:w-[216px] md:border-r md:border-b-0"
           style={{ background: "var(--hub-sidebar)", borderColor: "var(--hub-border-subtle)" }}
         >
           <div className="flex items-center justify-between px-4 py-3.5">
-            <span className="text-[15px] font-semibold tracking-tight">系统设置</span>
+            <span className="text-[15px] font-semibold tracking-tight">工作台设置</span>
             <button
               type="button"
               onClick={onClose}
@@ -248,14 +263,13 @@ export function SettingsModal({
           >
             <div className="flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full" style={{ background: "var(--hub-emerald)" }} />
-              本地运行 · 防封号隔离已启用
+              AgentDesk V2 · 零付费隔离
             </div>
           </div>
         </nav>
 
         {/* Right Detail Panel */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {/* Panel header */}
           <div
             className="flex shrink-0 items-center justify-between border-b px-6 py-4"
             style={{ borderColor: "var(--hub-border-subtle)" }}
@@ -265,13 +279,11 @@ export function SettingsModal({
                 {NAV_ITEMS.find((n) => n.id === section)?.label}
               </h2>
               <p className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                {section === "agents" && "管理本机 CLI 电源总闸、默认能力模式与自定义模型库"}
-                {section === "bridge" && "复用开源浏览器扩展桥，把你本机已登录的 ChatGPT / Claude / Gemini / Grok 免费网页号接入群聊"}
-                {section === "orchestration" && "配置 Grok 式主理人分工并发策略与成员角色"}
-                {section === "mobile" && "手机与电脑经 Tailscale 加密直连，共享同一份会话与产物"}
-                {section === "memory" && "集中管理长期记忆与本机安全技能目录"}
-                {section === "workspace" && "控制工作目录白名单与物理隔离红线"}
-                {section === "appearance" && "切换界面主题与发送快捷键习惯"}
+                {section === "agents" && "管理国内免费干将 CLI 与国外免费网页外脑的电源、能力模式与模型库"}
+                {section === "bridge" && "通过本机浏览器扩展桥复用已登录的 ChatGPT / Claude / Gemini / Grok 免费网页会话"}
+                {section === "rules" && "统一编辑项目级 PROJECT_MEMORY.md 规则，并浏览已扫描的本机安全技能"}
+                {section === "mobile" && "手机经 Tailscale 加密直连同步，以及 Muse Streamable HTTP MCP 受控接入"}
+                {section === "workspace" && "主题外观、发送快捷键、默认工作目录与本地启动选项"}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -298,12 +310,10 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Scrollable Body */}
           <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 text-xs">
-            {/* 1. AI Members & Custom Model Library */}
+            {/* TAB 1: AI Members & Models */}
             {section === "agents" && activeAgent && (
               <div className="space-y-4">
-                {/* Horizontal AI Selector Tabs */}
                 <div className="flex flex-wrap gap-2">
                   {agents.map((a) => {
                     const active = a.id === activeAgent.id;
@@ -340,7 +350,6 @@ export function SettingsModal({
                   })}
                 </div>
 
-                {/* Active AI Control Banner */}
                 <div
                   className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4"
                   style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
@@ -349,14 +358,14 @@ export function SettingsModal({
                     <AgentBrandIcon id={activeAgent.id} size={36} />
                     <div>
                       <div className="flex items-center gap-2 text-sm font-semibold">
-                        <span>{activeAgent.name} CLI</span>
+                        <span>{activeAgent.name}</span>
                         <span className="rounded-md px-1.5 py-0.5 text-[10px] font-medium" style={{ background: "var(--hub-surface)", color: "var(--hub-text-secondary)" }}>
-                          {activeAgent.group === "worker" ? "干将组" : "大脑组"}
+                          {activeAgent.group === "worker" ? "国内干将 CLI" : "国外网页外脑"}
                         </span>
                       </div>
                       <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
                         {activeAgent.locked
-                          ? "已物理断电锁定 · 后端未挂载调用适配器 · 零探测零联网"
+                          ? "已物理断电锁定 · 开机零探测零联网"
                           : `当前模型：${activeAgent.model || "默认"} · 推理强度：${activeAgent.effort || "默认"}`}
                       </div>
                     </div>
@@ -364,7 +373,6 @@ export function SettingsModal({
 
                   {!activeAgent.locked ? (
                     <div className="flex flex-wrap items-center gap-2">
-                      {/* Power switch */}
                       <button
                         type="button"
                         role="switch"
@@ -381,14 +389,12 @@ export function SettingsModal({
                         {activeAgent.power === "on" ? "已接入" : "已断电"}
                       </button>
 
-                      {/* Capability segmented toggle (foreign brains strictly pinned to chat_only!) */}
                       {activeAgent.group === "brain" ? (
                         <span
                           className="inline-flex items-center rounded-xl border px-2.5 py-1 text-[11px] font-medium"
                           style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)", color: "var(--hub-emerald)" }}
-                          title="国外网页大脑固定为纯 Chat 模式，不接触本地文件"
                         >
-                          纯 Chat（防封锁只读）
+                          纯 Chat（只读锁死）
                         </span>
                       ) : (
                         <div className="inline-flex rounded-xl p-0.5" style={{ background: "var(--hub-surface)", border: "1px solid var(--hub-border)" }}>
@@ -429,7 +435,6 @@ export function SettingsModal({
                   )}
                 </div>
 
-                {/* Custom Model Library 2-Column Grid */}
                 {!activeAgent.locked && activeAgent.power === "on" ? (
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center gap-2">
@@ -472,7 +477,7 @@ export function SettingsModal({
 
                     {loadingModels && activeModels.length === 0 ? (
                       <div className="py-10 text-center" style={{ color: "var(--hub-text-muted)" }}>
-                        正在从本地 {activeAgent.name} CLI 拉取真实模型列表…
+                        正在读取 {activeAgent.name} 模型列表…
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -559,26 +564,25 @@ export function SettingsModal({
                   </div>
                 ) : null}
 
-                {/* Safety callout */}
                 <div
                   className="flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-[11px]"
                   style={{ borderColor: "var(--hub-warn-soft)", background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
                 >
                   <Shield size={14} className="shrink-0" />
-                  防封号保护：外网 AI（Claude / ChatGPT / Gemini）一期物理断电锁定，绝不在后台探测登录态或发起联网请求。
+                  防封号铁律：全部 4 个国外网页外脑每次启动均强制复位为断电且锁定纯 Chat 只读模式，零后台探测、零自动唤醒。
                 </div>
               </div>
             )}
 
-            {/* 1.5 Browser Extension Bridge for Foreign Free Web AIs */}
+            {/* TAB 2: Foreign Browser Extension Bridge */}
             {section === "bridge" && (
               <div className="space-y-4">
-                <div className="rounded-2xl border p-4 space-y-3" style={{ borderColor: "var(--hub-border)" }}>
+                <div className="space-y-3 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
                   <label className="flex cursor-pointer items-center justify-between gap-3">
                     <div>
                       <div className="text-sm font-semibold">启用本机浏览器扩展桥（ChatGPT / Claude / Gemini / Grok）</div>
                       <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        改编自开源 RenZekta/AI-Bridge & TED-H-com/multi-ai-chat。复用你 Edge/Chrome 里已登录的免费网页标签页（不抓 Cookie、不抢焦点、仅纯 Chat）。每次重启后 4 个国外 AI 仍强制默认断电，查完出口 IP 再手动通电！
+                        复用 Edge / Chrome 已登录的免费网页标签页（不抓 Cookie、不抢焦点、仅纯 Chat 只读）。每次重启后 4 个国外外脑仍强制默认断电，查完出口 IP 再手动开启。
                       </div>
                     </div>
                     <input
@@ -588,16 +592,16 @@ export function SettingsModal({
                         const nextEnabled = !settings.browserBridgeEnabled;
                         await api.patchSettings({ browserBridgeEnabled: nextEnabled });
                         await onRefreshSettings();
-                        onToast(nextEnabled ? "已解锁国外 AI 网页桥开关（开机仍默认断电）" : "已重新锁定并断电所有国外 AI");
+                        onToast(nextEnabled ? "已解锁国外外脑网页桥开关（开机仍默认断电）" : "已重新锁定并断电所有国外外脑");
                       }}
                     />
                   </label>
 
                   <label className="flex cursor-pointer items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
                     <div>
-                      <div className="font-medium">🛡️ 出口 IP 防呆护栏（未核验或高危地区禁止国外 AI 通电）</div>
+                      <div className="font-medium">🛡️ 出口 IP 防呆护栏（未核验或高危地区禁止国外外脑通电）</div>
                       <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        借鉴开源 IP 纯净度检测（ipapi.is / ipwho.is）：每次点查 IP 时自动判定住宅家宽 vs 机房/代理及是否位于受限区；开启护栏后红灯状态自动拦截国外 AI 通电。
+                        开启后若未查询出口 IP 或处于受限高危区，自动拦截国外外脑通电防封号。
                       </div>
                     </div>
                     <input
@@ -647,15 +651,14 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                {/* 30-second Load Unpacked Guide + Copyable Path & Token */}
-                <div className="rounded-2xl border p-4 space-y-3" style={{ borderColor: "var(--hub-border)" }}>
+                <div className="space-y-3 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
                   <div className="text-sm font-semibold">30 秒安装步骤（Edge / Chrome 通用）</div>
                   <ol className="list-decimal space-y-2 pl-4 text-[12px] leading-relaxed" style={{ color: "var(--hub-text-secondary)" }}>
                     <li>
-                      在浏览器地址栏打开 <code className="rounded bg-[var(--hub-surface-soft)] px-1.5 py-0.5 font-mono">edge://extensions</code>（或 <code className="rounded bg-[var(--hub-surface-soft)] px-1.5 py-0.5 font-mono">chrome://extensions</code>），打开右上角/左侧「<strong>开发人员模式</strong>」。
+                      在浏览器地址栏打开 <code className="rounded bg-[var(--hub-surface-soft)] px-1.5 py-0.5 font-mono">edge://extensions</code>，开启「<strong>开发人员模式</strong>」。
                     </li>
                     <li>
-                      点「<strong>加载解压缩的扩展</strong>」，选择下面这个本地目录：
+                      点「<strong>加载解压缩的扩展</strong>」，选择本地目录：
                       <div className="mt-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 font-mono text-[11px]" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
                         <span className="truncate">{bridgeInfo?.extensionDir || "D:\\work\\openclaw-hub\\hub\\browser-bridge"}</span>
                         <button
@@ -670,7 +673,7 @@ export function SettingsModal({
                       </div>
                     </li>
                     <li>
-                      点击浏览器右上角「AI 协作室 · 浏览器桥接」扩展图标，把下面这个<strong>本机桥接令牌</strong>粘贴进去点「保存并连接」，再保持已登录的 ChatGPT / Claude / Gemini / Grok 网页标签打开即可：
+                      点击浏览器右上角扩展图标，粘贴下面本机桥接令牌点「保存并连接」即可：
                       {bridgeInfo?.bridgeToken ? (
                         <div className="mt-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 font-mono text-[11px]" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
                           <span className="truncate">{bridgeInfo.bridgeToken}</span>
@@ -698,279 +701,94 @@ export function SettingsModal({
                   style={{ borderColor: "var(--hub-warn-soft)", background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
                 >
                   <Shield size={14} className="shrink-0" />
-                  人机验证保护：如网页端触发 Cloudflare 验证或免费额度用满，扩展会立即暂停并提示你切回浏览器手动处理，绝不尝试绕过任何安全验证。
+                  人机验证保护：如网页端触发验证或额度用满，扩展立即暂停并提示你手动处理，绝不绕过任何安全检查。
                 </div>
               </div>
             )}
 
-            {/* 2. Lead Orchestration Settings */}
-            {section === "orchestration" && (
-              <div className="space-y-4">
-                <div className="rounded-2xl border p-4 space-y-3.5" style={{ borderColor: "var(--hub-border)" }}>
+            {/* TAB 3: Unified Project Rules (PROJECT_MEMORY.md) & Local Skills */}
+            {section === "rules" && (
+              <div className="space-y-5">
+                <div className="space-y-2.5 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <CaptainAvatar size={32} backingAgentId={captainAgent?.id} />
-                      <div>
-                        <div className="font-semibold">主理人席位（Captain）· 智能意图路由</div>
-                        <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                          主理人自动判断「干活分工」还是「多轮讨论」并自主收口，且与群聊成员席位完全独立（同名 AI 可同时担任主理人与普通成员）
-                        </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 font-semibold">
+                        <span>当前工作目录项目规则</span>
+                        <span className="rounded-full px-2 py-0.5 font-mono text-[10px]" style={{ background: "var(--hub-surface-soft)", color: "var(--hub-text-muted)" }}>
+                          PROJECT_MEMORY.md
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: "var(--hub-text-muted)" }}>
+                        {rulesTargetDir}
                       </div>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {agents
-                        .filter((a) => !a.locked)
-                        .map((a) => (
-                          <button
-                            key={a.id}
-                            type="button"
-                            onClick={() => void patchOrch({ defaultFacilitator: a.id, facilitatorModel: "", facilitatorEffort: "" })}
-                            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 font-medium"
-                            style={
-                              settings.orchestration.defaultFacilitator === a.id
-                                ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
-                                : { borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }
-                            }
-                          >
-                            <AgentBrandIcon id={a.id} size={16} />
-                            {a.name}
-                          </button>
-                        ))}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={loadingRules}
+                        onClick={() => void loadRules()}
+                        className="rounded-lg border p-1.5 hover:bg-[var(--hub-surface-hover)]"
+                        style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
+                        title="重新加载"
+                      >
+                        <RefreshCw size={12} className={loadingRules ? "animate-spin" : ""} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingRules || loadingRules}
+                        onClick={() => void handleSaveRules()}
+                        className="inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-[11px] font-medium text-white disabled:opacity-45"
+                        style={{ background: "var(--hub-accent)" }}
+                      >
+                        {savingRules ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
+                        保存规则
+                      </button>
                     </div>
                   </div>
+                  <p className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                    本目录下所有任务自动注入前 2500 字规则；物理存放在 Hub 内部目录，绝不污染你的项目 Git 状态。
+                  </p>
+                  <textarea
+                    rows={8}
+                    value={rulesContent}
+                    onChange={(e) => setRulesContent(e.target.value)}
+                    placeholder="# 项目规则与踩坑备忘&#10;- 技术栈、代码规范、验收要求…"
+                    className="w-full resize-y rounded-xl border p-3 font-mono text-xs leading-relaxed outline-none focus:border-[var(--hub-accent)]"
+                    style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+                  />
+                </div>
 
-                  {/* Independent Captain Model Picker */}
-                  {captainAgent && !captainAgent.locked && (
-                    <div className="border-t pt-3 space-y-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <div className="font-semibold">主理人专属模型（当前：{settings.orchestration.facilitatorModel || `跟随 ${captainAgent.name} 成员模型`}）</div>
-                          <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                            比如让 {captainAgent.name} 用强模型做主理人调度验收，同时普通成员仍用免费快速模型并发干活
+                <div className="space-y-2.5 border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold">已扫描本机安全技能 ({skills.length})</span>
+                    <span className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                      输入框打 / 可直接呼出
+                    </span>
+                  </div>
+                  {skills.length === 0 ? (
+                    <p className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                      未在安全目录发现技能文件。
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {skills.map((sk) => (
+                        <div key={sk.name} className="rounded-xl border p-2.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <Wrench size={12} style={{ color: "var(--hub-accent)" }} />
+                            /{sk.name}
+                          </div>
+                          <div className="mt-1 line-clamp-2 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                            {sk.description}
                           </div>
                         </div>
-                        {captainAgent.power === "on" && (
-                          <button
-                            type="button"
-                            onClick={() => void onLoadModels(captainAgent.id, true)}
-                            className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] hover:bg-[var(--hub-surface-hover)]"
-                            style={{ borderColor: "var(--hub-border)" }}
-                          >
-                            <RefreshCw size={11} /> 刷新
-                          </button>
-                        )}
-                      </div>
-
-                      {captainAgent.power !== "on" ? (
-                        <div className="rounded-xl border border-dashed px-3 py-3 text-[11px]" style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }}>
-                          请先在「AI 成员与模型库」启动 {captainAgent.name} 电源，即可为主理人单独指定模型。
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void patchOrch({ facilitatorModel: "", facilitatorEffort: "" })}
-                            className="rounded-xl border px-2.5 py-1.5 text-[11px] font-medium"
-                            style={
-                              !settings.orchestration.facilitatorModel
-                                ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
-                                : { borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }
-                            }
-                          >
-                            跟随成员当前模型
-                          </button>
-                          {captainModels.map((m) => {
-                            const picked = settings.orchestration.facilitatorModel === m.id;
-                            return (
-                              <button
-                                key={m.id}
-                                type="button"
-                                onClick={() => void patchOrch({ facilitatorModel: m.id })}
-                                className="inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium"
-                                style={
-                                  picked
-                                    ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
-                                    : { borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }
-                                }
-                              >
-                                <span>{m.label}</span>
-                                {m.free && (
-                                  <span className="rounded-full px-1 text-[9px]" style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}>
-                                    免费
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
+                      ))}
                     </div>
                   )}
-
-                  <label className="flex cursor-pointer items-center justify-between border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
-                    <div>
-                      <div className="font-semibold">派单前先等我审批分工（Fail-Closed 审批闸）</div>
-                      <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        开启后，主理人拆完干活分工卡先暂停，等你点「批准并发开工」再全员启动；关闭则全自动并发执行
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={settings.orchestration.requireApprovalBeforeDispatch}
-                      onChange={() =>
-                        void patchOrch({
-                          requireApprovalBeforeDispatch: !settings.orchestration.requireApprovalBeforeDispatch,
-                        })
-                      }
-                    />
-                  </label>
-                </div>
-
-                <div className="rounded-2xl border p-4 space-y-3" style={{ borderColor: "var(--hub-border)" }}>
-                  <div className="flex items-center gap-2 font-semibold">
-                    <Bell size={14} style={{ color: "#D97706" }} />
-                    <span>开机自启 · 唤醒补跑早报 · 右下角提醒</span>
-                  </div>
-
-                  <label className="flex cursor-pointer items-center justify-between gap-3">
-                    <div>
-                      <div className="font-medium">服务启动自动预热豆包 & WorkBuddy 常驻热池</div>
-                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        Hub 启动时静默预热国内豆包（ACP 常驻服务）与 WorkBuddy（stream-json 热池），0 Token 消耗、跳过 10 秒冷启动；绝不触碰国外 AI。
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={settings.prewarmDomesticOnBoot !== false}
-                      onChange={async () => {
-                        await api.patchSettings({ prewarmDomesticOnBoot: !(settings.prewarmDomesticOnBoot !== false) });
-                        await onRefreshSettings();
-                      }}
-                    />
-                  </label>
-
-                  <label className="flex cursor-pointer items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
-                    <div>
-                      <div className="font-medium">Windows 右下角系统桌面提醒</div>
-                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                        主动巡检发现可帮你的事，或电脑休眠唤醒检测到停滞待办时，在屏幕右下角轻声弹窗提醒（不抢焦点）
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={settings.desktopNotifications !== false}
-                      onChange={async () => {
-                        await api.patchSettings({ desktopNotifications: !(settings.desktopNotifications !== false) });
-                        await onRefreshSettings();
-                      }}
-                    />
-                  </label>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {settings.directLoopback && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            await api.testDesktopNotify();
-                            onToast("已发送一条测试通知，留意电脑屏幕右下角");
-                          } catch (err) {
-                            onToast(err instanceof Error ? err.message : "测试失败");
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
-                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
-                      >
-                        <Bell size={12} style={{ color: "#D97706" }} />
-                        测试弹一条右下角提醒
-                      </button>
-                    )}
-
-                    {typeof Notification !== "undefined" && Notification.permission !== "granted" && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const p = await Notification.requestPermission();
-                          onToast(p === "granted" ? "已授权浏览器桌面通知" : "浏览器通知未授权，仍会使用 Windows 原生提醒");
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
-                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
-                      >
-                        开启浏览器标签页提醒权限
-                      </button>
-                    )}
-                  </div>
-
-                  {settings.directLoopback && autostart?.supported && (
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-3 border-t pt-3"
-                      style={{ borderColor: "var(--hub-border-subtle)" }}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 font-medium">
-                          <Power size={13} style={{ color: autostart.enabled ? "var(--hub-emerald)" : "var(--hub-text-muted)" }} />
-                          <span>开机自动后台静默启动 Hub（唤醒即补跑早报）</span>
-                        </div>
-                        <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                          写入当前用户启动目录（无黑框、免管理员权限、随时可关）。重启后国外 AI 仍强制默认断电，仅国内主理人做早报与巡检。
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void onToggleAutostart(!autostart.enabled)}
-                        className="shrink-0 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors"
-                        style={
-                          autostart.enabled
-                            ? { borderColor: "var(--hub-emerald)", background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
-                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text-secondary)" }
-                        }
-                      >
-                        {autostart.enabled ? "已开启 · 点此关闭" : "一键开启开机自启"}
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <div className="rounded-2xl border p-4 space-y-2.5" style={{ borderColor: "var(--hub-border)" }}>
-                  <div className="font-semibold">成员默认分工角色（Grok 式专职定位）</div>
-                  {agents
-                    .filter((a) => !a.locked)
-                    .map((a) => (
-                      <div key={a.id} className="flex items-center justify-between rounded-xl px-3 py-2" style={{ background: "var(--hub-surface-soft)" }}>
-                        <div className="flex items-center gap-2">
-                          <AgentBrandIcon id={a.id} size={22} />
-                          <span className="font-medium">{a.name}</span>
-                        </div>
-                        <div className="inline-flex gap-1">
-                          {(
-                            [
-                              ["executor", "执行干将"],
-                              ["critic", "挑刺复核 Critic"],
-                              ["thinker", "方案智囊"],
-                            ] as const
-                          ).map(([role, label]) => (
-                            <button
-                              key={role}
-                              type="button"
-                              onClick={() => onChangeRole(a.id, role)}
-                              className="rounded-lg px-2.5 py-1 text-[11px] font-medium"
-                              style={
-                                (a.defaultRole ?? "executor") === role
-                                  ? { background: "var(--hub-surface)", color: "var(--hub-accent)", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }
-                                  : { color: "var(--hub-text-muted)" }
-                              }
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
                 </div>
               </div>
             )}
 
-            {/* 3. Mobile / Tailscale */}
+            {/* TAB 4: Mobile / Tailscale & Muse MCP */}
             {section === "mobile" && networkInfo && (
               <div className="space-y-4">
                 <div
@@ -984,18 +802,18 @@ export function SettingsModal({
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="text-sm font-semibold">手机扫码直连 · PWA 独立体验</div>
                     <p className="text-[11px] leading-relaxed" style={{ color: "var(--hub-text-secondary)" }}>
-                      电脑与手机开启 Tailscale 后，浏览器打开下方地址并点「添加到主屏幕」，即可全屏使用并与电脑毫秒级同步。
+                      电脑与手机开启 Tailscale 后，浏览器打开下方地址并点「添加到主屏幕」，即可在手机端直接下发任务、预览 Word/PPT 与审查 Diff。
                     </p>
                     <div
                       className="rounded-lg px-2.5 py-1.5 text-[11px]"
                       style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
                     >
-                      🔒 IP 安全说明：所有 AI 请求全部从家里这台电脑本地发出，手机只走 Tailscale 加密内网连回电脑，<strong>不会泄露手机 IP，手机无需也不建议再开额外 VPN</strong>。
+                      🔒 所有 AI 请求从家里电脑本地发出，手机仅走 Tailscale 加密内网连回电脑，<strong>不会泄露手机 IP，手机无需开额外 VPN</strong>。
                     </div>
                     <div className="space-y-1.5">
                       {networkInfo.tailscaleUrls.length === 0 && (
                         <div className="rounded-lg px-2.5 py-1.5 text-[11px]" style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}>
-                          暂未检测到已连接的 Tailscale 网卡（100.64.x.x），打开电脑 Tailscale 客户端后刷新即显示。
+                          暂未检测到 Tailscale 网卡（100.64.x.x），打开电脑 Tailscale 客户端后刷新即显示。
                         </div>
                       )}
                       {networkInfo.tailscaleUrls.map((u) => (
@@ -1025,7 +843,7 @@ export function SettingsModal({
                 <div className="rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
                   <div className="font-semibold">远程访问口令 (PIN)</div>
                   <p className="mt-1 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                    电脑本机直连 127.0.0.1 免密；所有非本机请求（含 Tailscale / 局域网 / tailscale serve 代理）均强制口令鉴权，改口令后旧会话立刻失效。
+                    电脑本机直连 127.0.0.1 免密；所有非本机请求（含 Tailscale / 局域网）均强制口令鉴权，修改口令后旧会话立即失效。
                   </p>
                   {settings.directLoopback && settings.accessPin && (
                     <div className="mt-2.5 flex items-center gap-2">
@@ -1064,35 +882,16 @@ export function SettingsModal({
                   )}
                 </div>
 
-                {/* Muse & Trae CN Streamable HTTP MCP Integration Card */}
-                <div className="rounded-2xl border p-4 space-y-2.5" style={{ borderColor: "var(--hub-border)" }}>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="font-semibold">🤖 Muse / Trae CN 外部接管（Streamable HTTP MCP）</div>
-                    {settings.directLoopback && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            const r = await api.openInTrae(activeConversationId);
-                            onToast(`已在 TRAE CN 打开工作区：${r.workDir}`);
-                          } catch (err) {
-                            onToast(err instanceof Error ? err.message : "打开 TRAE CN 失败");
-                          }
-                        }}
-                        className="rounded-xl border px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hub-surface-hover)]"
-                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-accent)" }}
-                      >
-                        在 TRAE CN 打开当前工作区
-                      </button>
-                    )}
-                  </div>
+                {/* Clean V2 Muse Streamable HTTP MCP Card */}
+                <div className="space-y-2.5 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
+                  <div className="font-semibold">🤖 Muse / 外部客户端 MCP 联动（Streamable HTTP）</div>
                   <p className="text-[11px] leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
-                    已开放受控 MCP 端点（含 7 席位状态、读群聊、查/管任务、替你发言、催主理人、看产物与 WorkBuddy/豆包/TRAE 三合一领积分，<strong>严格禁止开国外 AI 电源和删文件</strong>）。
+                    已精简为 8 个实用受控 MCP 工具：查看状态、读会话消息、单干将直发任务、查文件、读写项目规则、领 WorkBuddy 积分、查 Git 沙箱与 Diff（<strong>严格禁止自动开国外外脑电源与删文件</strong>）。
                   </p>
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
                       <span className="truncate font-mono text-[11px]">
-                        <strong>[MCP 端点]</strong> http://127.0.0.1:3220/mcp（公网可配 Tailscale Funnel）
+                        <strong>[MCP 端点]</strong> http://127.0.0.1:3220/mcp
                       </span>
                       <button type="button" onClick={() => void copyAddr("http://127.0.0.1:3220/mcp")} style={{ color: "var(--hub-accent)" }}>
                         {copiedUrl === "http://127.0.0.1:3220/mcp" ? <Check size={13} /> : <Copy size={13} />}
@@ -1100,7 +899,7 @@ export function SettingsModal({
                     </div>
                     <div className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
                       <span className="truncate font-mono text-[11px]">
-                        <strong>[Trae 本地 JSON]</strong> 免填密钥直接粘贴到 TRAE 手动配置
+                        <strong>[本地 Stdio JSON]</strong> 适用于支持 stdio MCP 的本地客户端
                       </span>
                       <button
                         type="button"
@@ -1109,7 +908,7 @@ export function SettingsModal({
                             JSON.stringify(
                               {
                                 mcpServers: {
-                                  "openclaw-hub": {
+                                  agentdesk: {
                                     command: "node",
                                     args: ["D:\\work\\openclaw-hub\\hub\\bin\\mcp-stdio.mjs"],
                                   },
@@ -1123,7 +922,7 @@ export function SettingsModal({
                         className="shrink-0 text-[11px] font-medium hover:underline"
                         style={{ color: "var(--hub-accent)" }}
                       >
-                        复制配置 JSON
+                        复制 JSON
                       </button>
                     </div>
                     {settings.directLoopback && settings.mcpToken && (
@@ -1141,86 +940,78 @@ export function SettingsModal({
               </div>
             )}
 
-            {/* 4. Memories & Local Skills Library */}
-            {section === "memory" && (
-              <div className="space-y-5">
-                <div className="space-y-2.5">
-                  <div className="font-semibold">长期记忆管理（全局 + 当前话题）</div>
-                  <div className="flex gap-2">
-                    <select
-                      value={newMemScope}
-                      onChange={(e) => setNewMemScope(e.target.value as "global" | "conversation")}
-                      className="rounded-xl border px-2.5 py-2 text-xs outline-none"
-                      style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
-                    >
-                      <option value="global">全局记忆</option>
-                      <option value="conversation">仅当前话题</option>
-                    </select>
-                    <input
-                      value={newMemText}
-                      onChange={(e) => setNewMemText(e.target.value)}
-                      placeholder="例如：说话直接、结论先行、优先免费模型"
-                      className="flex-1 rounded-xl border px-3 py-2 outline-none"
-                      style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
-                    />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (!newMemText.trim()) return;
-                        await onAddMemory(newMemScope, newMemText.trim());
-                        setNewMemText("");
-                        onToast("记忆已保存");
-                      }}
-                      className="inline-flex items-center gap-1 rounded-xl px-3.5 py-2 font-medium text-white"
-                      style={{ background: "var(--hub-accent)" }}
-                    >
-                      <Plus size={14} /> 添加
-                    </button>
-                  </div>
-                  <div className="space-y-1.5">
-                    {memories.map((m) => (
-                      <div key={m.id} className="flex items-center justify-between gap-2 rounded-xl px-3 py-2" style={{ background: "var(--hub-surface-soft)" }}>
-                        <div className="min-w-0">
-                          <span className="mr-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium" style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}>
-                            {m.scope === "global" ? "全局" : "话题"}
-                          </span>
-                          <span>{m.content}</span>
-                        </div>
-                        <button type="button" onClick={() => void onDeleteMemory(m.id)} style={{ color: "var(--hub-text-muted)" }}>
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-2.5 border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">已扫描本地安全技能 ({skills.length})</span>
-                    <span className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                      聊天框打 / 可直接呼出
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {skills.map((sk) => (
-                      <div key={sk.name} className="rounded-xl border p-2.5" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
-                        <div className="flex items-center gap-1.5 font-semibold">
-                          <Wrench size={12} style={{ color: "var(--hub-accent)" }} />
-                          /{sk.name}
-                        </div>
-                        <div className="mt-1 line-clamp-2 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                          {sk.description}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* 5. Workspace & Security Boundaries */}
+            {/* TAB 5: Workspace & Appearance */}
             {section === "workspace" && (
               <div className="space-y-4">
+                {/* Theme Picker */}
+                <div className="rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
+                  <div className="mb-3 font-semibold">界面主题</div>
+                  <div className="grid grid-cols-2 gap-3">
+                    {(
+                      [
+                        ["light", "极简暖白", "高对比清爽浅色，适合日间长时编码", Sun],
+                        ["dark", "暗夜护眼", "深灰沉浸低眩光，夜间柔和专注", Moon],
+                      ] as const
+                    ).map(([theme, title, desc, Icon]) => (
+                      <button
+                        key={theme}
+                        type="button"
+                        onClick={async () => {
+                          await api.patchSettings({ theme });
+                          await onRefreshSettings();
+                        }}
+                        className="flex items-start gap-3 rounded-xl border p-3.5 text-left"
+                        style={
+                          settings.theme === theme
+                            ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-text)" }
+                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }
+                        }
+                      >
+                        <Icon size={18} style={{ color: settings.theme === theme ? "var(--hub-accent)" : "var(--hub-text-secondary)" }} />
+                        <div>
+                          <div className="font-semibold">{title}</div>
+                          <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                            {desc}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Send Shortcut (top-level V2 HubConfig.sendShortcut) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
+                  <div>
+                    <div className="font-semibold">发送消息快捷键</div>
+                    <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                      写长需求习惯直接回车换行的话，可以切换为 Ctrl+Enter 发送
+                    </div>
+                  </div>
+                  <div className="inline-flex rounded-xl p-1" style={{ background: "var(--hub-surface-soft)" }}>
+                    {(
+                      [
+                        ["enter", "Enter 发送"],
+                        ["ctrl_enter", "Ctrl+Enter 发送"],
+                      ] as const
+                    ).map(([k, label]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => void handleShortcutChange(k)}
+                        className="rounded-lg px-3 py-1.5 text-[11px] font-medium"
+                        style={
+                          settings.sendShortcut === k
+                            ? { background: "var(--hub-surface)", color: "var(--hub-accent)", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }
+                            : { color: "var(--hub-text-muted)" }
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Default WorkDir (directLoopback only) */}
                 {settings.directLoopback && (
                   <div className="rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
                     <div className="mb-1.5 font-semibold">默认工作目录</div>
@@ -1251,101 +1042,100 @@ export function SettingsModal({
                   </div>
                 )}
 
-                <label className="flex cursor-pointer items-center justify-between rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
-                  <div>
-                    <div className="font-semibold">服务重启时全部强制断电</div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                      当前默认（选项 B）：外网 AI 永锁断电；国内豆包/WorkBuddy 记住开关但开机零探测联网
+                {/* Startup & Notification Switches */}
+                <div className="space-y-3 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
+                  <label className="flex cursor-pointer items-center justify-between gap-3">
+                    <div>
+                      <div className="font-semibold">启动时自动预热豆包 & WorkBuddy 常驻热池</div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                        0 Token 消耗、跳过冷启动延迟；绝不触碰国外外脑。
+                      </div>
                     </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.powerOffAllOnBoot}
-                    onChange={async () => {
-                      await api.patchSettings({ powerOffAllOnBoot: !settings.powerOffAllOnBoot });
-                      await onRefreshSettings();
-                    }}
-                  />
-                </label>
+                    <input
+                      type="checkbox"
+                      checked={settings.prewarmDomesticOnBoot !== false}
+                      onChange={async () => {
+                        await api.patchSettings({ prewarmDomesticOnBoot: !(settings.prewarmDomesticOnBoot !== false) });
+                        await onRefreshSettings();
+                      }}
+                    />
+                  </label>
 
-                <div className="rounded-2xl border p-4 space-y-2" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                    <div>
+                      <div className="font-semibold">服务重启时国内干将也强制断电</div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                        国外外脑始终强制断电；勾选此项则国内干将重启后也需手动通电。
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.powerOffAllOnBoot}
+                      onChange={async () => {
+                        await api.patchSettings({ powerOffAllOnBoot: !settings.powerOffAllOnBoot });
+                        await onRefreshSettings();
+                      }}
+                    />
+                  </label>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                    <div>
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <Bell size={13} style={{ color: "var(--hub-accent)" }} />
+                        <span>任务完成桌面提醒</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                        长任务执行完成后弹出轻声桌面通知，不抢焦点。
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.desktopNotifications !== false}
+                      onChange={async () => {
+                        await api.patchSettings({ desktopNotifications: !(settings.desktopNotifications !== false) });
+                        await onRefreshSettings();
+                      }}
+                    />
+                  </label>
+
+                  {settings.directLoopback && autostart?.supported && (
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 border-t pt-3"
+                      style={{ borderColor: "var(--hub-border-subtle)" }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 font-semibold">
+                          <Power size={13} style={{ color: autostart.enabled ? "var(--hub-emerald)" : "var(--hub-text-muted)" }} />
+                          <span>开机后台静默启动 AgentDesk</span>
+                        </div>
+                        <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                          写入当前用户启动目录（无黑框、免管理员权限、随时可关）。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void onToggleAutostart(!autostart.enabled)}
+                        className="shrink-0 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors"
+                        style={
+                          autostart.enabled
+                            ? { borderColor: "var(--hub-emerald)", background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
+                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text-secondary)" }
+                        }
+                      >
+                        {autostart.enabled ? "已开启 · 点此关闭" : "开启开机自启"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Security Whitelist & Forbidden Paths */}
+                <div className="space-y-2 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
                   <div className="font-semibold">安全白名单 & 物理隔离目录</div>
                   <div className="text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
                     允许工作区：<span className="font-mono">{settings.workDirWhitelist.join(" , ")}</span>
                   </div>
                   <div className="text-[11px]" style={{ color: "var(--hub-warn)" }}>
                     强制禁访（任何预览/技能扫描/CLI 均无法触碰）：<span className="font-mono">~/.claude, ~/.codex, ~/.gemini, data/hub, backup, logs, state</span>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* 6. Appearance & Interaction */}
-            {section === "appearance" && (
-              <div className="space-y-4">
-                <div className="rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
-                  <div className="mb-3 font-semibold">界面主题</div>
-                  <div className="grid grid-cols-2 gap-3">
-                    {(
-                      [
-                        ["light", "极简暖白", "清爽柔和，类似 Craft / 飞书新版", Sun],
-                        ["dark", "暗夜护眼", "深灰沉浸，夜间低眩光", Moon],
-                      ] as const
-                    ).map(([theme, title, desc, Icon]) => (
-                      <button
-                        key={theme}
-                        type="button"
-                        onClick={async () => {
-                          await api.patchSettings({ theme });
-                          await onRefreshSettings();
-                        }}
-                        className="flex items-start gap-3 rounded-xl border p-3.5 text-left"
-                        style={
-                          settings.theme === theme
-                            ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-text)" }
-                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }
-                        }
-                      >
-                        <Icon size={18} style={{ color: settings.theme === theme ? "var(--hub-accent)" : "var(--hub-text-secondary)" }} />
-                        <div>
-                          <div className="font-semibold">{title}</div>
-                          <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                            {desc}
-                          </div>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
-                  <div>
-                    <div className="font-semibold">发送消息快捷键</div>
-                    <div className="text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                      写长需求习惯直接回车换行的话，可以改成 Ctrl+Enter 发送
-                    </div>
-                  </div>
-                  <div className="inline-flex rounded-xl p-1" style={{ background: "var(--hub-surface-soft)" }}>
-                    {(
-                      [
-                        ["enter", "Enter 发送"],
-                        ["ctrl_enter", "Ctrl+Enter 发送"],
-                      ] as const
-                    ).map(([k, label]) => (
-                      <button
-                        key={k}
-                        type="button"
-                        onClick={() => void patchOrch({ sendShortcut: k })}
-                        className="rounded-lg px-3 py-1.5 text-[11px] font-medium"
-                        style={
-                          settings.orchestration.sendShortcut === k
-                            ? { background: "var(--hub-surface)", color: "var(--hub-accent)", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }
-                            : { color: "var(--hub-text-muted)" }
-                        }
-                      >
-                        {label}
-                      </button>
-                    ))}
                   </div>
                 </div>
               </div>

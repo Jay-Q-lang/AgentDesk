@@ -136,7 +136,7 @@ export class PowerGate {
     if (!cur || cur.locked) {
       throw new AgentPowerOffError(id, "AGENT_LOCKED", `${cur?.name ?? id} 处于防封号锁定状态，无法启动`);
     }
-    if (power === "on" && FOREIGN_LOCKED_AGENTS.includes(id) && this.cfg.requireSafeIpForForeign) {
+    if (power === "on" && (FOREIGN_LOCKED_AGENTS as readonly AgentId[]).includes(id) && this.cfg.requireSafeIpForForeign) {
       const ip = this.lastEgressIp;
       const checkedMs = ip ? Date.parse(ip.checkedAt) : 0;
       if (!ip || !Number.isFinite(checkedMs) || Date.now() - checkedMs > IP_FRESH_WINDOW_MS) {
@@ -167,7 +167,7 @@ export class PowerGate {
     if (!cur || cur.locked) {
       throw new AgentPowerOffError(id, "AGENT_LOCKED", `${cur?.name ?? id} 处于防封号锁定状态，不可修改能力模式`);
     }
-    if (FOREIGN_LOCKED_AGENTS.includes(id) && capability !== "chat_only") {
+    if ((FOREIGN_LOCKED_AGENTS as readonly AgentId[]).includes(id) && capability !== "chat_only") {
       throw new AgentPowerOffError(id, "AGENT_LOCKED", `${cur.name} 仅支持纯 Chat 讨论模式（浏览器网页桥接不修改本地文件）`);
     }
     this.cfg.agents[id] = { ...cur, capability };

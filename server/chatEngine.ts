@@ -3,35 +3,56 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CliAdapter } from "./adapters/types.ts";
 import { diffWorkDir, snapshotWorkDir } from "./artifacts.ts";
-import { buildOneShotBriefPrompt, ContextPackManager } from "./contextPack.ts";
-import { HALL_ID, HubDb } from "./db.ts";
+import { DOMESTIC_AGENTS } from "./config.ts";
+import { ContextPackManager, parseUploadedAttachments } from "./contextPack.ts";
+import { HubDb } from "./db.ts";
 import { AGENTDESK_TOOLS_HINT } from "./deliverableTools.ts";
 import { EventBus } from "./events.ts";
 import { AgentPowerOffError, PowerGate } from "./powerGate.ts";
+import type { ProjectMemoryStore } from "./projectMemory.ts";
 import type {
   AgentCapability,
   AgentId,
   Conversation,
   Message,
-  ModeratorMessageMeta,
+  MessageVerifyGate,
   SourceChannel,
 } from "./types.ts";
+import { getWorktreeDiff, inspectGitRepo, runShellCommand } from "./worktree.ts";
 
-const MENTION_ALIASES: Record<string, AgentId | "ALL"> = {
+const MENTION_ALIASES: Record<string, AgentId> = {
   豆包: "doubao",
   doubao: "doubao",
   workbuddy: "workbuddy",
   codebuddy: "workbuddy",
-  trae: "trae",
   claude: "claude",
   chatgpt: "chatgpt",
   gpt: "chatgpt",
   gemini: "gemini",
   grok: "grok",
-  全体在线: "ALL",
-  全体: "ALL",
-  all: "ALL",
 };
+
+const LEADING_MENTION_RE = /^\s*@([\u4e00-\u9fa5A-Za-z0-9_-]+)/;
+const MAX_DOMESTIC_PROMPT_CHARS = 20_000;
+const MAX_FOREIGN_PROMPT_CHARS = 36_000;
+const MAX_PROJECT_MEMORY_PROMPT_CHARS = 2_500;
+const MAX_GIT_DIFF_PROMPT_CHARS = 6_000;
+const AUTO_VERIFY_TIMEOUT_MS = 90_000;
+const AUTO_VERIFY_OUTPUT_CAP = 6_000;
+const STEER_PARTIAL_CAP = 600;
+const STEER_ABORT_WAIT_MS = 2_500;
+
+export function parseLeadingMention(
+  text: string,
+  onlineAgentIds: readonly AgentId[]
+): { agentId: AgentId; online: boolean } | null {
+  const m = LEADING_MENTION_RE.exec(text);
+  if (!m) return null;
+  const raw = m[1];
+  const mapped = MENTION_ALIASES[raw.toLowerCase()] ?? MENTION_ALIASES[raw];
+  if (!mapped) return null;
+  return { agentId: mapped, online: onlineAgentIds.includes(mapped) };
+}
 
 export function parseMentionsDetailed(
   text: string,
@@ -46,11 +67,7 @@ export function parseMentionsDetailed(
     const token = m[1].toLowerCase();
     const mapped = MENTION_ALIASES[token] ?? MENTION_ALIASES[m[1]];
     if (!mapped) continue;
-    if (mapped === "ALL") {
-      for (const id of onlineAgentIds) {
-        if (!pickedOnline.includes(id)) pickedOnline.push(id);
-      }
-    } else if (onlineSet.has(mapped)) {
+    if (onlineSet.has(mapped)) {
       if (!pickedOnline.includes(mapped)) pickedOnline.push(mapped);
     } else if (!pickedOffline.includes(mapped)) {
       pickedOffline.push(mapped);
@@ -71,17 +88,25 @@ export interface ChatEngineDeps {
   runsDir: string;
   adapterResolver: (id: AgentId) => CliAdapter | null;
   contextPacks?: ContextPackManager;
+  projectMemory?: ProjectMemoryStore;
   hubRootDir?: string;
 }
 
 export interface SendMessageInput {
   text: string;
-  targetAgents?: AgentId[];
+  targetAgentId?: AgentId;
+  includeDiff?: boolean;
   quoteMessageId?: string | null;
   attachmentIds?: string[];
   skillPrompt?: string;
   sourceChannel?: SourceChannel;
   isInterject?: boolean;
+}
+
+export interface SteerConversationInput {
+  text: string;
+  attachmentIds?: string[];
+  sourceChannel?: SourceChannel;
 }
 
 export interface ExecuteAgentTurnOptions {
@@ -93,8 +118,6 @@ export interface ExecuteAgentTurnOptions {
   modelOverride?: string;
   effortOverride?: string;
   quoteMessageId?: string | null;
-  moderatorMeta?: ModeratorMessageMeta | null;
-  isProactive?: boolean;
   displayTransform?: (raw: string) => string;
   attachmentPaths?: string[];
   recordedTurnFiles?: Set<string>;
@@ -105,10 +128,21 @@ interface ActiveRun {
   agentId: AgentId;
   conversationId: string;
   controller: AbortController;
+  isSilent: boolean;
+  getPartialContent: () => string;
+  donePromise?: Promise<unknown>;
 }
 
 const FOREIGN_BRAIN_SET: ReadonlySet<AgentId> = new Set(["chatgpt", "claude", "gemini", "grok"]);
 const DEFAULT_HUB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function trimWithEllipsis(text: string, maxChars: number, label = "已截断"): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  const suffix = `\n...(${label})`;
+  if (maxChars <= suffix.length + 16) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - suffix.length)}${suffix}`;
+}
 
 export class ChatEngine {
   private readonly db: HubDb;
@@ -118,6 +152,7 @@ export class ChatEngine {
   private readonly runsDir: string;
   private readonly adapterResolver: (id: AgentId) => CliAdapter | null;
   private readonly contextPacks: ContextPackManager;
+  private readonly projectMemory?: ProjectMemoryStore;
   private readonly hubRootDir: string;
   private readonly activeRuns = new Map<string, ActiveRun>();
 
@@ -129,52 +164,8 @@ export class ChatEngine {
     this.runsDir = deps.runsDir;
     this.adapterResolver = deps.adapterResolver;
     this.contextPacks = deps.contextPacks ?? new ContextPackManager();
+    this.projectMemory = deps.projectMemory;
     this.hubRootDir = deps.hubRootDir ?? DEFAULT_HUB_ROOT;
-  }
-
-  /**
-   * Quota-saver: when a foreign free web brain is about to be called on a folder containing
-   * large PPTX/DOCX/PDF/XLSX documents (>5500 chars), silently condense them ONCE via an
-   * already-powered-ON domestic high-quota worker (doubao / workbuddy) and cache by file mtime!
-   * Strictly NEVER wakes any OFF agent.
-   */
-  async prepareForeignBrainBriefIfNeeded(
-    conv: Conversation,
-    targetAgents: readonly AgentId[],
-    goalHint?: string
-  ): Promise<void> {
-    if (!targetAgents.some((id) => FOREIGN_BRAIN_SET.has(id))) return;
-    if (this.contextPacks.get(conv.id)) return;
-
-    const inspected = this.contextPacks.inspectAutoFolder(conv.workDir);
-    if (!inspected.sig || !inspected.fullRichPack || inspected.fullRichPack.totalChars <= 5500) {
-      return;
-    }
-    if (this.contextPacks.getAutoBrief(inspected.sig)) return;
-
-    const compressorId: AgentId | undefined = (["doubao", "workbuddy"] as const).find((id) => {
-      try {
-        const a = this.powerGate.getAgent(id);
-        return !a.locked && a.power === "on";
-      } catch {
-        return false;
-      }
-    });
-    if (!compressorId) return;
-
-    try {
-      const prompt = buildOneShotBriefPrompt(inspected.fullRichPack, goalHint);
-      const res = await this.runSilentPrompt({
-        conversationId: conv.id,
-        agentId: compressorId,
-        prompt,
-      });
-      if (res.status === "done" && res.content.trim().length >= 80) {
-        this.contextPacks.setAutoBrief(inspected.sig, res.content.trim().slice(0, 3200), compressorId);
-      }
-    } catch {
-      // Fall back seamlessly to direct local 0-quota extraction
-    }
   }
 
   private agentDisplayName(id: AgentId): string {
@@ -190,51 +181,36 @@ export class ChatEngine {
       excludeMessageId?: string;
       quoteMessageId?: string | null;
       attachmentPaths?: string[];
+      gitDiffExcerpt?: string | null;
       skillPrompt?: string;
       extraInstruction?: string;
     }
   ): string {
-    const parts: string[] = [];
+    const isForeignBrain = FOREIGN_BRAIN_SET.has(targetAgentId);
+    const maxBudget = isForeignBrain ? MAX_FOREIGN_PROMPT_CHARS : MAX_DOMESTIC_PROMPT_CHARS;
     const agentName = this.agentDisplayName(targetAgentId);
 
-    parts.push(
-      capability === "chat_only"
-        ? `你是「${agentName}」，正在一个实时多 AI 群聊中（纯 Chat 模式，严禁修改任何本地文件或执行写命令）。\n【群聊说话风格铁律】像真人在微信/群聊里说话一样自然、直接、有观点！日常闲聊/讨论/辩论每次控制在 3~6 句话（约 120~260 字），禁止写长篇大论、禁止套「一、前置定义 / 二、核心论点」这种论文/汇报模板和大表格（除非用户明确要求写长文）。`
+    // 1. Persona (Protected)
+    const personaBlock = isForeignBrain
+      ? `你是受邀协助的外部技术与方案顾问「${agentName}」（纯只读分析模式，不修改本地文件）。请直接结合附带资料、项目上下文与用户问题，给出清晰、严谨、可直接落地的建议或方案，不要寒暄客套。`
+      : capability === "chat_only"
+        ? `你是 AgentDesk 本地工作台中的技术顾问「${agentName}」（纯只读模式，不修改本地文件）。直接针对用户目标给出简洁清晰的解答，不要寒暄或写冗长模板。`
         : [
-            `你是「${agentName}」，正在一个实时多 AI 群聊中（拥有 Work+Chat 工具权限，工作目录：${conv.workDir}）。`,
-            `【群聊说话风格铁律】① 先判断用户意图：如果用户只是聊天、问看法、讨论或辩论，并没有让你改文件或写代码，就**像真人群聊一样自然简短地聊（控制在 3~6 句话、约 120~260 字）**，千万别端着工作汇报腔写两三千字长文！② 只有当用户明确要求写代码、改文件、生成文档或排查项目时，才调用工具干活，并在聊天里精炼汇报改了什么和核心结论。`,
+            `你是 AgentDesk 本地干活工作台中的主力工程师「${agentName}」（工作目录：${conv.workDir}）。直接针对用户目标高效执行、改代码或解答，完成后简洁汇报做了什么与核心结论，不要寒暄或写冗长模板。`,
             AGENTDESK_TOOLS_HINT(this.hubRootDir),
             `【真实取证与成稿铁律】遇到 .pptx/.docx/.xlsx/.pdf 请用 parse 读取真实内容，严禁盲猜；若任务需要运行截图、网页/图表截图或生成 Word(.docx) 报告，必须真实运行并用 capture-cmd / capture-web 产出真图、用 build-docx 编译并用 verify-deliverable 校验通过，严禁写「[此处请自行插入截图]」等任何占位符或编造假路径！`,
-          ].join("\n")
-    );
+          ].join("\n");
 
-    const memories = this.db.listMemories(conv.id);
-    if (memories.length > 0) {
-      parts.push(
-        "【相关记忆与约束】\n" +
-          memories.map((m) => `- (${m.scope === "global" ? "全局" : "本话题"}) ${m.content}`).join("\n")
-      );
-    }
+    // 2. Unified project rules / memory (Protected, capped at 2500 chars)
+    const rawProjectMem = this.projectMemory?.read(conv.workDir)?.trim() ?? "";
+    let memoryBlock = rawProjectMem
+      ? `【项目规则与历史经验】\n${trimWithEllipsis(rawProjectMem, MAX_PROJECT_MEMORY_PROMPT_CHARS, "项目规则已截断")}`
+      : "";
 
-    if (conv.board?.trim()) {
-      parts.push(`【群公告 / 课题活白板】\n${conv.board.trim().slice(0, 1500)}`);
-    }
-
-    if (conv.branchSummary) {
-      parts.push(`【前情分支摘要】\n${conv.branchSummary}`);
-    }
-
-    // Bounded group history from SQLite (incremental delta if this AI already has a warm session in this room!)
-    let allMsgs = this.db
+    // 3. Conversation transcript (Trimmable)
+    const allMsgs = this.db
       .listMessages(conv.id)
       .filter((m) => (m.status === "done" || m.role === "user") && m.id !== opts.excludeMessageId);
-    if (conv.isHall) {
-      const archive = this.db.getLatestHallArchive();
-      if (archive) {
-        const idx = allMsgs.findIndex((m) => m.id === archive.boundaryMessageId);
-        if (idx >= 0) allMsgs = allMsgs.slice(idx + 1);
-      }
-    }
     const existingSession = this.db.getAgentSession(conv.id, targetAgentId);
     const targetAdapter = this.adapterResolver(targetAgentId);
     const liveCfg = this.powerGate.getAgent(targetAgentId);
@@ -253,62 +229,172 @@ export class ChatEngine {
         isIncremental = true;
       }
     }
-    const maxMsgs = isIncremental ? 10 : conv.isHall ? 10 : 14;
-    const maxChars = isIncremental ? 4_500 : conv.isHall ? 7_500 : 10_000;
+    const maxMsgs = isIncremental ? 10 : 14;
+    const maxHistoryChars = isIncremental ? 4_500 : 8_000;
     const recent = contextMsgs.slice(-maxMsgs);
     const transcriptLines: string[] = [];
-    let totalChars = 0;
+    let historyChars = 0;
     for (let i = recent.length - 1; i >= 0; i--) {
       const m = recent[i];
-      const speaker = m.role === "user" ? (m.isInterject ? "用户(插话)" : "用户") : m.agentId ? this.agentDisplayName(m.agentId) : "系统";
+      const speaker =
+        m.role === "user"
+          ? m.isInterject
+            ? "用户(插话纠偏)"
+            : "用户"
+          : m.agentId
+            ? this.agentDisplayName(m.agentId)
+            : "系统";
       const line = `[${speaker}]: ${m.content.slice(0, 1800)}`;
-      if (totalChars + line.length > maxChars && transcriptLines.length > 0) break;
+      if (historyChars + line.length > maxHistoryChars && transcriptLines.length > 0) break;
       transcriptLines.unshift(line);
-      totalChars += line.length;
+      historyChars += line.length;
     }
-    if (transcriptLines.length > 0) {
-      parts.push(
-        (isIncremental ? "【自你上次发言后的增量新消息】\n" : "【群聊上下文】\n") +
-          transcriptLines.join("\n\n")
-      );
-    }
+    let historyBlock =
+      transcriptLines.length > 0
+        ? `${isIncremental ? "【自你上次回复后的增量消息】" : "【最近对话记录】"}\n${transcriptLines.join("\n\n")}`
+        : "";
 
-    const isForeignBrain = FOREIGN_BRAIN_SET.has(targetAgentId);
-    const autoFolderCtx = this.contextPacks.getAutoContextForTurn({
-      conversationId: conv.id,
-      workDir: conv.workDir,
-      isForeignBrain,
-      isIncrementalDomestic: isIncremental && !isForeignBrain,
-    });
-    if (autoFolderCtx) {
-      parts.push(autoFolderCtx);
-    }
+    // 4. Auto folder context (Trimmable; passes query for keyword-prioritized slicing!)
+    const queryHint = opts.latestUserText?.trim() || opts.extraInstruction?.trim() || undefined;
+    let folderCtxBlock =
+      this.contextPacks.getAutoContextForTurn({
+        conversationId: conv.id,
+        workDir: conv.workDir,
+        isForeignBrain,
+        isIncrementalDomestic: isIncremental && !isForeignBrain,
+        query: queryHint,
+      }) ?? "";
 
+    // 5. Quoted message (Protected)
+    let quoteBlock = "";
     if (opts.quoteMessageId) {
       const quoted = this.db.getMessage(opts.quoteMessageId);
       if (quoted) {
-        const qSpeaker = quoted.role === "user" ? "用户" : quoted.agentId ? this.agentDisplayName(quoted.agentId) : "系统";
-        parts.push(`【用户特别引用的消息（来自 ${qSpeaker}）】\n${quoted.content.slice(0, 2000)}`);
+        const qSpeaker =
+          quoted.role === "user" ? "用户" : quoted.agentId ? this.agentDisplayName(quoted.agentId) : "系统";
+        quoteBlock = `【用户引用的消息（来自 ${qSpeaker}）】\n${quoted.content.slice(0, 2000)}`;
       }
     }
 
+    // 6. Parsed uploaded attachments (Protected — NEVER silently dropped!)
+    let attachmentsBlock = "";
     if (opts.attachmentPaths && opts.attachmentPaths.length > 0) {
-      parts.push("【本次附带的本地文件（仅只读参考）】\n" + opts.attachmentPaths.map((p) => `- ${p}`).join("\n"));
+      const parsedAttachments = parseUploadedAttachments(opts.attachmentPaths, {
+        isForeignBrain,
+        totalMaxChars: isForeignBrain ? 12_000 : 10_000,
+        perFileMaxChars: 5_000,
+      });
+      if (parsedAttachments.promptSection.trim()) {
+        attachmentsBlock = parsedAttachments.promptSection.trim();
+      }
     }
 
-    if (opts.skillPrompt) {
-      parts.push(`【激活技能指引】\n${opts.skillPrompt.slice(0, 1200)}`);
+    // 7. Optional Git Diff excerpt for foreign brain (Protected — NEVER silently dropped!)
+    let diffBlock = "";
+    if (opts.gitDiffExcerpt && opts.gitDiffExcerpt.trim()) {
+      diffBlock = `【当前工作区 Git 改动 Diff（只读参考）】\n${trimWithEllipsis(opts.gitDiffExcerpt.trim(), MAX_GIT_DIFF_PROMPT_CHARS, "Diff 已截断")}`;
     }
 
-    if (opts.extraInstruction) {
-      parts.push(`【当前任务指引】\n${opts.extraInstruction}`);
-    } else if (opts.latestUserText) {
-      parts.push(`【请回复最新消息】\n${opts.latestUserText}`);
+    // 8. Skill prompt (Protected)
+    const skillBlock = opts.skillPrompt?.trim()
+      ? `【激活技能指引】\n${opts.skillPrompt.trim().slice(0, 1200)}`
+      : "";
+
+    // 9. Tail task / latest user prompt (HIGHEST priority — NEVER dropped!)
+    const tailTaskBlock = opts.extraInstruction
+      ? `【当前任务指引】\n${opts.extraInstruction}`
+      : opts.latestUserText
+        ? `【用户最新要求】\n${opts.latestUserText}`
+        : "";
+
+    // Transport-aware budget allocation: trim history & folderCtx FIRST before touching protected blocks!
+    const countTotal = () =>
+      [
+        personaBlock,
+        memoryBlock,
+        historyBlock,
+        folderCtxBlock,
+        quoteBlock,
+        attachmentsBlock,
+        diffBlock,
+        skillBlock,
+        tailTaskBlock,
+      ]
+        .filter(Boolean)
+        .join("\n\n").length;
+
+    const protectedLen = [
+      personaBlock,
+      memoryBlock,
+      quoteBlock,
+      attachmentsBlock,
+      diffBlock,
+      skillBlock,
+      tailTaskBlock,
+    ]
+      .filter(Boolean)
+      .join("\n\n").length;
+
+    // Reserve separator overhead (up to 4 chars for two "\n\n" joins)
+    const trimmableBudget = Math.max(0, maxBudget - protectedLen - 16);
+    const trimmableTotal = historyBlock.length + folderCtxBlock.length;
+
+    if (trimmableTotal > trimmableBudget) {
+      if (trimmableBudget < 200) {
+        historyBlock = "";
+        folderCtxBlock = "";
+      } else if (historyBlock && folderCtxBlock) {
+        // Give at least 35% to history (newest lines) and up to 65% to query-sliced folder context
+        const historyCap = Math.min(historyBlock.length, Math.max(400, Math.floor(trimmableBudget * 0.35)));
+        const folderCap = Math.max(0, trimmableBudget - historyCap - 4);
+        if (historyBlock.length > historyCap) {
+          historyBlock = trimWithEllipsis(historyBlock, historyCap, "较早历史已精简");
+        }
+        if (folderCtxBlock.length > folderCap) {
+          folderCtxBlock = folderCap >= 200 ? trimWithEllipsis(folderCtxBlock, folderCap, "项目目录切片已精简") : "";
+        }
+      } else if (historyBlock) {
+        historyBlock = trimWithEllipsis(historyBlock, trimmableBudget, "较早历史已精简");
+      } else if (folderCtxBlock) {
+        folderCtxBlock = trimWithEllipsis(folderCtxBlock, trimmableBudget, "项目目录切片已精简");
+      }
     }
 
-    // Hard cap safely below Windows CreateProcessW 32,767 char limit
-    const joined = parts.join("\n\n");
-    return joined.length > 20_000 ? `${joined.slice(0, 19_980)}\n...(已截断)` : joined;
+    // Extreme fallback: if protected blocks alone exceed maxBudget, trim secondary protected blocks
+    // (memory -> quote -> diff -> attachments) while ALWAYS keeping personaBlock & tailTaskBlock 100% intact!
+    if (countTotal() > maxBudget) {
+      const overflow = () => countTotal() - maxBudget;
+      if (memoryBlock && overflow() > 0) {
+        const keep = Math.max(300, memoryBlock.length - overflow());
+        memoryBlock = trimWithEllipsis(memoryBlock, keep, "项目规则已精简");
+      }
+      if (quoteBlock && overflow() > 0) {
+        const keep = Math.max(300, quoteBlock.length - overflow());
+        quoteBlock = trimWithEllipsis(quoteBlock, keep, "引用内容已精简");
+      }
+      if (diffBlock && overflow() > 0) {
+        const keep = Math.max(800, diffBlock.length - overflow());
+        diffBlock = trimWithEllipsis(diffBlock, keep, "Diff 已精简");
+      }
+      if (attachmentsBlock && overflow() > 0) {
+        const keep = Math.max(1200, attachmentsBlock.length - overflow());
+        attachmentsBlock = trimWithEllipsis(attachmentsBlock, keep, "附件内容已精简");
+      }
+    }
+
+    return [
+      personaBlock,
+      memoryBlock,
+      historyBlock,
+      folderCtxBlock,
+      quoteBlock,
+      attachmentsBlock,
+      diffBlock,
+      skillBlock,
+      tailTaskBlock,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
   }
 
   async executeAgentTurn(options: ExecuteAgentTurnOptions): Promise<Message> {
@@ -320,7 +406,10 @@ export class ChatEngine {
     const conv = this.db.getConversation(options.conversationId);
     if (!conv) throw new Error("会话不存在");
 
-    const capability = options.capabilityOverride ?? agentCfg.capability;
+    const isForeignBrain = FOREIGN_BRAIN_SET.has(options.agentId);
+    const capability: AgentCapability = isForeignBrain
+      ? "chat_only"
+      : options.capabilityOverride ?? agentCfg.capability;
     const effectiveModelInit = options.modelOverride?.trim() || agentCfg.model || null;
     const effectiveEffortInit = options.effortOverride?.trim() || agentCfg.effort || null;
     const msg = this.db.insertMessage({
@@ -334,22 +423,23 @@ export class ChatEngine {
       content: "",
       thinking: "",
       quoteMessageId: options.quoteMessageId ?? null,
-      moderatorMeta: options.moderatorMeta ?? null,
-      isProactive: Boolean(options.isProactive),
     });
     this.events.publish({ type: "message.upsert", message: msg });
 
-    // Register AbortController BEFORE enqueueing so stop/power-off/delete cancels queued runs immediately!
+    // Register AbortController BEFORE spawning so stop/steer/power-off/delete cancels immediately!
     const controller = new AbortController();
-    this.activeRuns.set(msg.id, {
+    let accContent = "";
+    const activeRun: ActiveRun = {
       messageId: msg.id,
       agentId: options.agentId,
       conversationId: conv.id,
       controller,
-    });
+      isSilent: false,
+      getPartialContent: () => accContent,
+    };
+    this.activeRuns.set(msg.id, activeRun);
 
     const runBody = async (): Promise<Message> => {
-      // Re-verify abort & PowerGate invariant right before spawning
       let liveAgentCfg = agentCfg;
       try {
         if (controller.signal.aborted) {
@@ -387,7 +477,6 @@ export class ChatEngine {
       const effectiveWorkDir = options.workDirOverride?.trim() || conv.workDir;
       const resolvedPrompt = typeof options.prompt === "function" ? options.prompt() : options.prompt;
       const beforeSnap = capability === "work_chat" ? snapshotWorkDir(effectiveWorkDir) : null;
-      let accContent = "";
       let accThinking = "";
       let steps = [...runningMsg.steps];
       const effectiveModel = options.modelOverride?.trim() || liveAgentCfg.model;
@@ -401,8 +490,7 @@ export class ChatEngine {
         options.attachmentPaths && options.attachmentPaths.length > 0
           ? path.join(this.uploadsRoot, conv.id)
           : undefined;
-      // Always bind 1 persistent session per (conversation, agent) unless running in an isolated worktree sandbox,
-      // so Captain / Moderator / normal chat in the same topic all share one conversation instead of spawning "新对话" spam.
+      // Bind 1 persistent session per (conversation, agent) unless running in an isolated worktree sandbox
       const useRoomSession = !options.workDirOverride;
       const storedSession = useRoomSession ? this.db.getAgentSession(conv.id, options.agentId) : null;
       const sessionKey = useRoomSession ? `${conv.id}:${options.agentId}` : undefined;
@@ -456,8 +544,24 @@ export class ChatEngine {
               latestUsage = ev.usage;
             } else if (ev.type === "done") {
               doneReceived = true;
-              if (ev.finalText && !accContent.trim()) {
-                accContent = ev.finalText;
+              if (ev.finalText) {
+                if (!accContent.trim()) {
+                  accContent = ev.finalText;
+                } else if (ev.finalText.startsWith(accContent) && ev.finalText.length > accContent.length) {
+                  const suffix = ev.finalText.slice(accContent.length);
+                  accContent = ev.finalText;
+                  this.events.publish({
+                    type: "message.delta",
+                    conversationId: conv.id,
+                    messageId: msg.id,
+                    delta: suffix,
+                  });
+                } else if (
+                  ev.finalText.trim().length > accContent.trim().length &&
+                  ev.finalText.includes(accContent.trim())
+                ) {
+                  accContent = ev.finalText;
+                }
               }
             } else if (ev.type === "error") {
               errorText = ev.message;
@@ -477,7 +581,7 @@ export class ChatEngine {
       const finalStatus = aborted ? "stopped" : errorText ? "error" : "done";
       const displayContent = options.displayTransform ? options.displayTransform(accContent) : accContent;
 
-      const finalMsg = this.db.updateMessage(msg.id, {
+      let finalMsg = this.db.updateMessage(msg.id, {
         model: latestModel,
         status: finalStatus,
         content: displayContent.trim() || (doneReceived ? accContent : displayContent),
@@ -489,7 +593,6 @@ export class ChatEngine {
       })!;
       this.events.publish({ type: "message.upsert", message: finalMsg });
 
-      // Persist warm/resume session pointer on clean completion so next turn is fast & continuous!
       if (finalStatus === "done" && sessionKey) {
         this.db.upsertAgentSession(conv.id, options.agentId, {
           sessionId: capturedSessionId ?? storedSession?.sessionId ?? null,
@@ -503,16 +606,15 @@ export class ChatEngine {
       })!;
       this.events.publish({ type: "task.upsert", task: updatedTask });
 
-      // Diff workDir for work_chat runs, deduplicating files already claimed by sibling concurrent runs
+      // Diff workDir for work_chat runs and track modified files
+      const turnFiles = options.recordedTurnFiles ?? new Set<string>();
       if (beforeSnap && capability === "work_chat") {
         const afterSnap = snapshotWorkDir(effectiveWorkDir);
         const changed = diffWorkDir(beforeSnap, afterSnap);
         for (const f of changed) {
           const dedupKey = `${f.path.toLowerCase()}|${f.size}`;
-          if (options.recordedTurnFiles) {
-            if (options.recordedTurnFiles.has(dedupKey)) continue;
-            options.recordedTurnFiles.add(dedupKey);
-          }
+          if (turnFiles.has(dedupKey)) continue;
+          turnFiles.add(dedupKey);
           const art = this.db.insertArtifact({
             conversationId: conv.id,
             messageId: finalMsg.id,
@@ -526,6 +628,63 @@ export class ChatEngine {
         }
       }
 
+      // Automatic Verify Gate: run project verifyCommand when domestic worker finished work_chat
+      // on main working tree and files changed (or Git repo is dirty)
+      if (!options.workDirOverride && !isForeignBrain && capability === "work_chat" && finalStatus === "done") {
+        const freshConv = this.db.getConversation(conv.id) ?? conv;
+        const linkedProj =
+          (freshConv.projectId ? this.db.getProject(freshConv.projectId) : null) ??
+          this.db.findProjectByWorkDir(effectiveWorkDir);
+        const verifyCmd = linkedProj?.verifyCommand?.trim() || "";
+        if (verifyCmd) {
+          let hasChanges = turnFiles.size > 0;
+          if (!hasChanges) {
+            try {
+              const gitInfo = await inspectGitRepo(effectiveWorkDir);
+              hasChanges = gitInfo.isGitRepo && gitInfo.dirty;
+            } catch {
+              hasChanges = false;
+            }
+          }
+          if (hasChanges) {
+            const gateStep = { at: new Date().toISOString(), text: `🛡️ 自动运行验证门禁：${verifyCmd}` };
+            steps = [...steps, gateStep];
+            this.events.publish({
+              type: "message.step",
+              conversationId: conv.id,
+              messageId: finalMsg.id,
+              step: gateStep,
+            });
+            try {
+              const vr = await runShellCommand(effectiveWorkDir, verifyCmd, AUTO_VERIFY_TIMEOUT_MS);
+              const combinedOut = [vr.stdout.trim(), vr.stderr.trim()].filter(Boolean).join("\n");
+              const verifyGate: MessageVerifyGate = {
+                command: verifyCmd,
+                passed: vr.ok,
+                exitCode: vr.timedOut ? null : vr.exitCode,
+                durationMs: vr.durationMs,
+                output:
+                  combinedOut.length > AUTO_VERIFY_OUTPUT_CAP
+                    ? combinedOut.slice(-AUTO_VERIFY_OUTPUT_CAP)
+                    : combinedOut,
+              };
+              finalMsg = this.db.updateMessage(finalMsg.id, { verifyGate, steps }) ?? finalMsg;
+              this.events.publish({ type: "message.upsert", message: finalMsg });
+            } catch (err) {
+              const verifyGate: MessageVerifyGate = {
+                command: verifyCmd,
+                passed: false,
+                exitCode: null,
+                durationMs: 0,
+                output: err instanceof Error ? err.message : String(err),
+              };
+              finalMsg = this.db.updateMessage(finalMsg.id, { verifyGate, steps }) ?? finalMsg;
+              this.events.publish({ type: "message.upsert", message: finalMsg });
+            }
+          }
+        }
+      }
+
       const updatedConv = this.db.getConversation(conv.id);
       if (updatedConv) {
         this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
@@ -533,12 +692,13 @@ export class ChatEngine {
       return finalMsg;
     };
 
-    // Always run concurrently — zero serial waiting!
-    return runBody();
+    const p = runBody();
+    activeRun.donePromise = p;
+    return p;
   }
 
   /**
-   * Silent director turn: invokes the agent adapter (respecting PowerGate, model/effort override,
+   * Silent judge/helper turn: invokes the agent adapter (respecting PowerGate, model/effort override,
    * and conversation abort) WITHOUT inserting a visible bubble into chat history.
    */
   async runSilentPrompt(options: {
@@ -566,18 +726,20 @@ export class ChatEngine {
 
     const runKey = `silent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const controller = new AbortController();
+    let accContent = "";
     this.activeRuns.set(runKey, {
       messageId: runKey,
       agentId: options.agentId,
       conversationId: conv.id,
       controller,
+      isSilent: true,
+      getPartialContent: () => accContent,
     });
 
     const startedMs = Date.now();
     const effectiveModel = options.modelOverride?.trim() || liveAgentCfg.model;
     const effectiveEffort = options.effortOverride?.trim() || liveAgentCfg.effort;
     let latestModel = effectiveModel ?? null;
-    let accContent = "";
     let errorText: string | null = null;
     const logFile = path.join(this.runsDir, `${runKey}.log`);
     const convUploadDir =
@@ -599,7 +761,11 @@ export class ChatEngine {
           if (controller.signal.aborted) return;
           if (ev.type === "model") latestModel = ev.model;
           else if (ev.type === "delta") accContent += ev.text;
-          else if (ev.type === "done" && ev.finalText && !accContent.trim()) accContent = ev.finalText;
+          else if (ev.type === "done" && ev.finalText) {
+            if (!accContent.trim() || (ev.finalText.startsWith(accContent) && ev.finalText.length > accContent.length)) {
+              accContent = ev.finalText;
+            }
+          }
           else if (ev.type === "error") errorText = ev.message;
         },
       });
@@ -622,6 +788,39 @@ export class ChatEngine {
     };
   }
 
+  private resolveSingleTarget(conv: Conversation, text: string, explicitTarget?: AgentId): AgentId {
+    const online = this.powerGate.onlineAgentIds();
+
+    // 1. Explicit targetAgentId (e.g. "💡 问外脑" or MCP explicit worker)
+    if (explicitTarget) {
+      this.powerGate.assertCallable(explicitTarget);
+      return explicitTarget;
+    }
+
+    // 2. Leading @Agent mention shortcut
+    const leading = parseLeadingMention(text, online);
+    if (leading) {
+      if (!leading.online) {
+        const name = this.agentDisplayName(leading.agentId);
+        throw new Error(
+          `你 @ 的 ${name} 当前处于断电关闭状态（服务重启后国外 AI 会自动复位关闭）。请先点右上角「⚡ 电源」将其通电开启，再重新发送。`
+        );
+      }
+      return leading.agentId;
+    }
+
+    // 3. Conversation's primaryWorker, falling back to the other online domestic worker
+    if (online.includes(conv.primaryWorker)) {
+      return conv.primaryWorker;
+    }
+    const fallbackDomestic = DOMESTIC_AGENTS.find((id) => online.includes(id));
+    if (fallbackDomestic) {
+      return fallbackDomestic;
+    }
+
+    throw new Error("当前没有已启动的国内主力干将，请先点击右上角「⚡ 电源」启动豆包或 WorkBuddy");
+  }
+
   async sendUserMessage(
     conversationId: string,
     input: SendMessageInput
@@ -634,39 +833,11 @@ export class ChatEngine {
       throw new Error("消息内容不能为空");
     }
 
-    const online = this.powerGate.onlineAgentIds();
-    const { online: mentionedOnline, offline: mentionedOffline } = parseMentionsDetailed(text, online);
-    if (mentionedOnline.length === 0 && mentionedOffline.length > 0) {
-      const names = mentionedOffline.map((id) => this.agentDisplayName(id)).join("、");
-      throw new Error(
-        `你 @ 的 ${names} 当前处于断电关闭状态（服务重启后国外 AI 会自动复位关闭）。请先点右上角「⚡ 电源」将其通电开启，再重新发送。`
-      );
-    }
-
-    let targets: AgentId[];
-    if (mentionedOnline.length > 0) {
-      targets = mentionedOnline;
-    } else if (input.targetAgents && input.targetAgents.length > 0) {
-      targets = input.targetAgents.filter((id) => online.includes(id));
-    } else if (conv.kind === "dm" && conv.dmAgentId) {
-      if (!online.includes(conv.dmAgentId)) {
-        const dmName = this.agentDisplayName(conv.dmAgentId);
-        throw new Error(`私聊对象「${dmName}」当前处于断电关闭状态，请先在右上角「⚡ 电源」将其开启。`);
-      }
-      targets = [conv.dmAgentId];
-    } else {
-      // Every AI switched ON in the top-right Power panel participates in group chat by default,
-      // except members explicitly muted in this conversation (they silently listen and see full history once unmuted or @mentioned).
-      const mutedSet = new Set(conv.mutedAgents ?? []);
-      targets = online.filter((id) => !mutedSet.has(id));
-      if (targets.length === 0 && online.length > 0) {
-        throw new Error("当前在线成员均已在本话题禁言，可先在右侧「群成员」解除禁言，或直接 @点名 让指定成员发言");
-      }
-    }
-
-    if (targets.length === 0) {
-      throw new Error("当前没有已启动的在线 AI，请先点击右上角「⚡ 电源」启动豆包或 WorkBuddy");
-    }
+    // Strictly single-agent targeting — NEVER broadcasts to all online agents!
+    const targetAgentId = this.resolveSingleTarget(conv, text, input.targetAgentId);
+    const agent = this.powerGate.assertCallable(targetAgentId);
+    const isForeignBrain = FOREIGN_BRAIN_SET.has(targetAgentId);
+    const effectiveCapability: AgentCapability = isForeignBrain ? "chat_only" : agent.capability;
 
     const userMessage = this.db.insertMessage({
       conversationId,
@@ -678,9 +849,9 @@ export class ChatEngine {
     });
     this.events.publish({ type: "message.upsert", message: userMessage });
 
-    // Auto-title untitled non-hall topics from first user message
-    if (!conv.isHall && (conv.title === "新话题" || !conv.title.trim()) && text) {
-      const autoTitle = text.replace(/@[\u4e00-\u9fa5A-Za-z0-9_-]+/g, "").trim().slice(0, 22) || "新话题";
+    // Auto-title untitled conversations from first user message
+    if ((conv.title === "新任务" || conv.title === "新话题" || !conv.title.trim()) && text) {
+      const autoTitle = text.replace(/@[\u4e00-\u9fa5A-Za-z0-9_-]+/g, "").trim().slice(0, 24) || "新任务";
       const renamed = this.db.updateConversation(conv.id, { title: autoTitle });
       if (renamed) this.events.publish({ type: "conversation.upsert", conversation: renamed });
     }
@@ -694,36 +865,185 @@ export class ChatEngine {
     }
     const attachmentPaths = attached.map((a) => a.path);
 
-    // Silently pre-condense large PPT/Word/PDF/Excel folders via domestic AI before hitting foreign web brains
-    await this.prepareForeignBrainBriefIfNeeded(conv, targets, text);
+    // Optional current Git working tree diff excerpt for foreign brain consultation
+    let gitDiffExcerpt: string | null = null;
+    if (input.includeDiff && isForeignBrain) {
+      try {
+        const repoInfo = await inspectGitRepo(conv.workDir);
+        if (repoInfo.isGitRepo && repoInfo.repoRoot) {
+          const diff = await getWorktreeDiff(repoInfo.repoRoot, "HEAD");
+          if (!diff.clean && diff.rawDiff.trim()) {
+            const summaryLine = `分支 ${repoInfo.branch || "HEAD"} · ${diff.files.length} 个文件 (+${diff.totalAdditions}/-${diff.totalDeletions}): ${diff.files.map((f) => f.path).slice(0, 15).join(", ")}`;
+            gitDiffExcerpt = `${summaryLine}\n\`\`\`diff\n${diff.rawDiff.slice(0, MAX_GIT_DIFF_PROMPT_CHARS)}\n\`\`\``;
+          }
+        }
+      } catch {
+        // Ignore git inspection error gracefully
+      }
+    }
 
     const recordedTurnFiles = new Set<string>();
-    const promises = targets.map((agentId) => {
-      const agent = this.powerGate.assertCallable(agentId);
-      return this.executeAgentTurn({
-        conversationId: conv.id,
-        agentId,
-        prompt: () => {
-          const freshConv = this.db.getConversation(conv.id)!;
-          return this.buildContextPrompt(freshConv, agentId, agent.capability, {
-            latestUserText: text,
-            excludeMessageId: userMessage.id,
-            quoteMessageId: input.quoteMessageId,
-            attachmentPaths,
-            skillPrompt: input.skillPrompt,
-          });
-        },
-        quoteMessageId: input.quoteMessageId,
-        attachmentPaths,
-        recordedTurnFiles,
-      });
+    const turnPromise = this.executeAgentTurn({
+      conversationId: conv.id,
+      agentId: targetAgentId,
+      capabilityOverride: effectiveCapability,
+      prompt: () => {
+        const freshConv = this.db.getConversation(conv.id)!;
+        return this.buildContextPrompt(freshConv, targetAgentId, effectiveCapability, {
+          latestUserText: text,
+          excludeMessageId: userMessage.id,
+          quoteMessageId: input.quoteMessageId,
+          attachmentPaths,
+          gitDiffExcerpt,
+          skillPrompt: input.skillPrompt,
+        });
+      },
+      quoteMessageId: input.quoteMessageId,
+      attachmentPaths,
+      recordedTurnFiles,
     });
 
-    const done = Promise.all(promises);
-    return { userMessage, targets, done };
+    return {
+      userMessage,
+      targets: [targetAgentId],
+      done: Promise.all([turnPromise]),
+    };
   }
 
-  /** Re-run a single assistant message's agent turn without disturbing any other AI in the room. */
+  /**
+   * Mid-flight steering: aborts any running assistant turn in this conversation (capturing partial excerpt),
+   * inserts the user's interject message + attachments, and immediately resumes with the same agent
+   * preserving already-completed work. Falls back cleanly to sendUserMessage if nothing is running.
+   */
+  async steerConversation(
+    conversationId: string,
+    input: SteerConversationInput
+  ): Promise<{
+    userMessage: Message;
+    targets: AgentId[];
+    steered: boolean;
+    interruptedMessageIds: string[];
+    done: Promise<Message[]>;
+  }> {
+    const conv = this.db.getConversation(conversationId);
+    if (!conv) throw new Error("会话不存在");
+
+    const text = input.text.trim();
+    if (!text && (!input.attachmentIds || input.attachmentIds.length === 0)) {
+      throw new Error("插话内容不能为空");
+    }
+
+    const runningTurns: ActiveRun[] = [];
+    for (const run of this.activeRuns.values()) {
+      if (!run.isSilent && run.conversationId === conversationId) {
+        runningTurns.push(run);
+      }
+    }
+
+    // Fallback cleanly to normal sendUserMessage if nothing is currently running
+    if (runningTurns.length === 0) {
+      const normal = await this.sendUserMessage(conversationId, {
+        text,
+        attachmentIds: input.attachmentIds,
+        sourceChannel: input.sourceChannel,
+      });
+      return {
+        ...normal,
+        steered: false,
+        interruptedMessageIds: [],
+      };
+    }
+
+    const targetAgentId = runningTurns[0].agentId;
+    const interruptedMessageIds = runningTurns.map((r) => r.messageId);
+    const partialParts = runningTurns
+      .map((r) => r.getPartialContent().trim())
+      .filter(Boolean);
+    const partialExcerpt = partialParts.join("\n").slice(-STEER_PARTIAL_CAP);
+
+    // Abort all running assistant turns in this conversation and wait briefly for clean settlement
+    for (const run of runningTurns) {
+      run.controller.abort();
+    }
+    const waitPromises = runningTurns.map((r) => r.donePromise).filter((p): p is Promise<unknown> => Boolean(p));
+    if (waitPromises.length > 0) {
+      await Promise.race([
+        Promise.allSettled(waitPromises),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, STEER_ABORT_WAIT_MS);
+          t.unref?.();
+        }),
+      ]);
+    }
+
+    // Guarantee interrupted DB messages are persisted as "stopped" with partial excerpt
+    for (const mid of interruptedMessageIds) {
+      const m = this.db.getMessage(mid);
+      if (m && m.status === "running") {
+        const stopped = this.db.updateMessage(mid, {
+          status: "stopped",
+          content: m.content.trim() || partialExcerpt,
+        });
+        if (stopped) this.events.publish({ type: "message.upsert", message: stopped });
+      }
+    }
+
+    const agent = this.powerGate.assertCallable(targetAgentId);
+    const isForeignBrain = FOREIGN_BRAIN_SET.has(targetAgentId);
+    const effectiveCapability: AgentCapability = isForeignBrain ? "chat_only" : agent.capability;
+
+    const userMessage = this.db.insertMessage({
+      conversationId,
+      role: "user",
+      content: text,
+      isInterject: true,
+      sourceChannel: input.sourceChannel ?? "web",
+    });
+    this.events.publish({ type: "message.upsert", message: userMessage });
+
+    const attached =
+      input.attachmentIds && input.attachmentIds.length > 0
+        ? this.db.attachArtifactsToMessage(input.attachmentIds, conv.id, userMessage.id)
+        : [];
+    for (const art of attached) {
+      this.events.publish({ type: "artifact.created", artifact: art });
+    }
+    const attachmentPaths = attached.map((a) => a.path);
+
+    const partialSection = partialExcerpt
+      ? `\n\n【上一轮中止前已输出摘要】\n${partialExcerpt}`
+      : "";
+    const extraInstruction =
+      `【中途纠偏指令】你上一轮任务执行到一半被用户打断并补充了最新要求。请保留工作目录中已完成的正确改动，结合刚才的进展与用户最新要求直接继续推进，不要推倒重做。${partialSection}\n\n【用户最新纠偏要求】\n${text}`;
+
+    const recordedTurnFiles = new Set<string>();
+    const followUp = this.executeAgentTurn({
+      conversationId: conv.id,
+      agentId: targetAgentId,
+      capabilityOverride: effectiveCapability,
+      prompt: () => {
+        const freshConv = this.db.getConversation(conv.id)!;
+        return this.buildContextPrompt(freshConv, targetAgentId, effectiveCapability, {
+          latestUserText: text,
+          excludeMessageId: userMessage.id,
+          attachmentPaths,
+          extraInstruction,
+        });
+      },
+      attachmentPaths,
+      recordedTurnFiles,
+    });
+
+    return {
+      userMessage,
+      targets: [targetAgentId],
+      steered: true,
+      interruptedMessageIds,
+      done: Promise.all([followUp]),
+    };
+  }
+
+  /** Re-run a single assistant message's agent turn without disturbing anything else. */
   retryMessage(messageId: string, modelOverride?: string): { done: Promise<Message> } {
     const oldMsg = this.db.getMessage(messageId);
     if (!oldMsg || oldMsg.role !== "assistant" || !oldMsg.agentId) {
@@ -733,12 +1053,11 @@ export class ChatEngine {
     if (!conv) throw new Error("会话不存在");
     const agent = this.powerGate.assertCallable(oldMsg.agentId);
 
-    // Find the nearest preceding user message so the retried turn answers it accurately
     const all = this.db.listMessages(conv.id);
     const idx = all.findIndex((m) => m.id === oldMsg.id);
     const prevUser = [...all.slice(0, idx >= 0 ? idx : all.length)].reverse().find((m) => m.role === "user");
-    const capability = oldMsg.capability ?? agent.capability;
-    // Clear stale session cursor when explicitly retrying with a fresh run or different model
+    const isForeignBrain = FOREIGN_BRAIN_SET.has(oldMsg.agentId);
+    const capability: AgentCapability = isForeignBrain ? "chat_only" : oldMsg.capability ?? agent.capability;
     if (modelOverride) {
       this.db.clearAgentSessions(conv.id, oldMsg.agentId);
     }
@@ -761,19 +1080,21 @@ export class ChatEngine {
     return { done };
   }
 
-  /** One-click handoff: pass a Brain/discussion message straight to a Worker AI (Doubao/WorkBuddy) to execute. */
-  handoffMessageToWorker(messageId: string, targetAgentId: AgentId): { done: Promise<Message> } {
+  /** One-click handoff: pass a Foreign Brain / suggestion message straight to a Domestic Worker to execute. */
+  handoffMessageToWorker(messageId: string, targetAgentId?: AgentId): { done: Promise<Message> } {
     const sourceMsg = this.db.getMessage(messageId);
     if (!sourceMsg) throw new Error("原消息不存在");
     const conv = this.db.getConversation(sourceMsg.conversationId);
     if (!conv) throw new Error("会话不存在");
-    this.powerGate.assertCallable(targetAgentId);
+    const resolvedTarget: AgentId = targetAgentId ?? conv.primaryWorker;
+    this.powerGate.assertCallable(resolvedTarget);
 
-    const srcName = sourceMsg.role === "user" ? "我" : sourceMsg.agentId ? this.agentDisplayName(sourceMsg.agentId) : "系统";
+    const srcName =
+      sourceMsg.role === "user" ? "我" : sourceMsg.agentId ? this.agentDisplayName(sourceMsg.agentId) : "系统";
     const userNote = this.db.insertMessage({
       conversationId: conv.id,
       role: "user",
-      content: `请「${this.agentDisplayName(targetAgentId)}」采纳 ${srcName} 的上述方案并直接推进落地执行。`,
+      content: `请「${this.agentDisplayName(resolvedTarget)}」采纳 ${srcName} 的上述方案并直接落地执行。`,
       quoteMessageId: sourceMsg.id,
       sourceChannel: "web",
     });
@@ -781,26 +1102,18 @@ export class ChatEngine {
 
     const done = this.executeAgentTurn({
       conversationId: conv.id,
-      agentId: targetAgentId,
+      agentId: resolvedTarget,
       prompt: () => {
         const freshConv = this.db.getConversation(conv.id)!;
-        return this.buildContextPrompt(freshConv, targetAgentId, "work_chat", {
+        return this.buildContextPrompt(freshConv, resolvedTarget, "work_chat", {
           quoteMessageId: sourceMsg.id,
-          extraInstruction: `用户已决定采纳上述「${srcName}」提出的方案/思路，请你立即在工作目录（${freshConv.workDir}）落地执行，并在聊天里简洁汇报做了什么与核心结果。`,
+          extraInstruction: `用户已决定采纳上述「${srcName}」提出的方案/思路，请你立即在工作目录（${freshConv.workDir}）落地执行，完成后简洁汇报做了什么与核心结果。`,
         });
       },
       capabilityOverride: "work_chat",
       quoteMessageId: sourceMsg.id,
     });
     return { done };
-  }
-
-  ensureDmConversation(agentId: AgentId): Conversation {
-    const agent = this.powerGate.getAgent(agentId);
-    const cfg = this.powerGate.getConfig();
-    const conv = this.db.ensureDmConversation(agentId, agent.name, cfg.defaultWorkDir);
-    this.events.publish({ type: "conversation.upsert", conversation: conv });
-    return conv;
   }
 
   listBusyAgents(conversationId?: string): AgentId[] {
@@ -810,39 +1123,6 @@ export class ChatEngine {
       set.add(run.agentId);
     }
     return [...set];
-  }
-
-  triggerPeerReview(conversationId: string, anchorMessageId?: string): { done: Promise<Message[]> } {
-    const conv = this.db.getConversation(conversationId);
-    if (!conv) throw new Error("会话不存在");
-    const mutedSet = new Set(conv.mutedAgents ?? []);
-    const online = this.powerGate.onlineAgentIds().filter((id) => !mutedSet.has(id));
-    if (online.length === 0) {
-      throw new Error("当前没有未禁言的在线 AI，请先解除禁言或在右上角电源中启动至少一位成员");
-    }
-    const msgs = this.db.listMessages(conversationId);
-    const anchor = anchorMessageId
-      ? msgs.find((m) => m.id === anchorMessageId)
-      : [...msgs].reverse().find((m) => m.role === "assistant" && m.status === "done");
-    if (!anchor) throw new Error("当前还没有可供互评的回复");
-
-    const reviewers = online.filter((id) => id !== anchor.agentId);
-    const picked = reviewers.length > 0 ? reviewers : [online[0]];
-
-    const runs = picked.map((agentId) => {
-      const prompt = this.buildContextPrompt(conv, agentId, "chat_only", {
-        quoteMessageId: anchor.id,
-        extraInstruction: "请针对上面被引用的回复进行一轮专业互评：指出亮点、潜在坑点或补充建议（纯讨论，不修改本地文件）。",
-      });
-      return this.executeAgentTurn({
-        conversationId,
-        agentId,
-        prompt,
-        capabilityOverride: "chat_only",
-        quoteMessageId: anchor.id,
-      });
-    });
-    return { done: Promise.all(runs) };
   }
 
   stopMessage(messageId: string): boolean {
@@ -873,155 +1153,5 @@ export class ChatEngine {
         run.controller.abort();
       }
     }
-  }
-
-  splitHallToTopic(fromMessageId?: string, title?: string): Conversation {
-    const hall = this.db.getConversation(HALL_ID);
-    if (!hall) throw new Error("日常协作大厅不存在");
-    const allMsgs = this.db.listMessages(HALL_ID);
-    if (allMsgs.length === 0) throw new Error("大厅里还没有可拆分的消息");
-
-    let startIdx = 0;
-    if (fromMessageId) {
-      const found = allMsgs.findIndex((m) => m.id === fromMessageId);
-      if (found >= 0) startIdx = found;
-    } else {
-      const lastArchive = this.db.getLatestHallArchive();
-      if (lastArchive) {
-        const boundaryIdx = allMsgs.findIndex((m) => m.id === lastArchive.boundaryMessageId);
-        if (boundaryIdx >= 0 && boundaryIdx + 1 < allMsgs.length) {
-          startIdx = boundaryIdx + 1;
-        }
-      }
-    }
-
-    const slice = allMsgs.slice(startIdx);
-    if (slice.length === 0) throw new Error("当前阶段没有新消息可拆分");
-
-    const derivedTitle =
-      title?.trim() ||
-      slice.find((m) => m.role === "user")?.content.slice(0, 22) ||
-      `归档话题 ${new Date().toLocaleDateString("zh-CN")}`;
-
-    const topic = this.db.createConversation({
-      title: derivedTitle,
-      workDir: hall.workDir,
-      activeAgents: hall.activeAgents,
-      parentConversationId: HALL_ID,
-    });
-
-    const msgIdMap = new Map<string, string>();
-    for (const m of slice) {
-      const copied = this.db.insertMessage({
-        conversationId: topic.id,
-        role: m.role,
-        agentId: m.agentId,
-        model: m.model,
-        effort: m.effort,
-        capability: m.capability,
-        status: m.status,
-        content: m.content,
-        thinking: m.thinking,
-        isInterject: m.isInterject,
-        usage: m.usage,
-        steps: m.steps,
-        errorText: m.errorText,
-        durationMs: m.durationMs,
-        moderatorMeta: m.moderatorMeta,
-        sourceChannel: m.sourceChannel,
-        createdAt: m.createdAt,
-      });
-      msgIdMap.set(m.id, copied.id);
-    }
-
-    // Copy associated artifacts (physically copy upload files into uploads/<topic.id> so content endpoint allows access!)
-    const hallArts = this.db.listArtifacts(HALL_ID);
-    const topicUploadDir = path.join(this.uploadsRoot, topic.id);
-    for (const art of hallArts) {
-      if (art.messageId && msgIdMap.has(art.messageId)) {
-        let nextPath = art.path;
-        if (art.kind === "upload" && fs.existsSync(art.path)) {
-          try {
-            fs.mkdirSync(topicUploadDir, { recursive: true });
-            const copiedPath = path.join(topicUploadDir, path.basename(art.path));
-            if (path.resolve(copiedPath).toLowerCase() !== path.resolve(art.path).toLowerCase()) {
-              fs.copyFileSync(art.path, copiedPath);
-            }
-            nextPath = copiedPath;
-          } catch {
-            // Keep original path as fallback if copy fails
-          }
-        }
-        this.db.insertArtifact({
-          conversationId: topic.id,
-          messageId: msgIdMap.get(art.messageId)!,
-          path: nextPath,
-          name: art.name,
-          mime: art.mime,
-          size: art.size,
-          kind: art.kind,
-        });
-      }
-    }
-
-    // Copy hall conversation-scoped memories
-    for (const mem of this.db.listMemories(HALL_ID)) {
-      if (mem.scope === "conversation") {
-        this.db.insertMemory({ scope: "conversation", conversationId: topic.id, content: mem.content });
-      }
-    }
-
-    const lastMsg = slice[slice.length - 1];
-    this.db.insertHallArchive(lastMsg.id, topic.id, topic.title);
-
-    const sysDivider = this.db.insertMessage({
-      conversationId: HALL_ID,
-      role: "system",
-      content: `已将以上 ${slice.length} 条消息抽离至独立话题「${topic.title}」`,
-    });
-    this.events.publish({ type: "message.upsert", message: sysDivider });
-    this.events.publish({ type: "conversation.upsert", conversation: topic });
-    return topic;
-  }
-
-  branchFromConversation(sourceConversationId: string, anchorMessageId?: string, title?: string): Conversation {
-    const source = this.db.getConversation(sourceConversationId);
-    if (!source) throw new Error("源话题不存在");
-
-    const sourceMsgs = this.db.listMessages(source.id).filter((m) => m.role !== "system");
-    let relevant = sourceMsgs;
-    if (anchorMessageId) {
-      const idx = sourceMsgs.findIndex((m) => m.id === anchorMessageId);
-      if (idx >= 0) relevant = sourceMsgs.slice(0, idx + 1);
-    }
-
-    const tailSnippet = relevant
-      .slice(-4)
-      .map((m) => {
-        const who = m.role === "user" ? "用户" : m.agentId ? this.agentDisplayName(m.agentId) : "AI";
-        return `${who}：${m.content.replace(/\s+/g, " ").slice(0, 90)}`;
-      })
-      .join("\n");
-
-    const branchSummary = `继承自「${source.title}」的记忆与前情：\n${tailSnippet || "（原话题暂无消息）"}`;
-    const branchTitle = title?.trim() || `${source.title} · 新枝`;
-
-    const branch = this.db.createConversation({
-      title: branchTitle,
-      workDir: source.workDir,
-      activeAgents: source.activeAgents,
-      parentConversationId: source.id,
-      branchSummary,
-    });
-
-    // Inherit conversation-scoped memories from source
-    for (const mem of this.db.listMemories(source.id)) {
-      if (mem.scope === "conversation") {
-        this.db.insertMemory({ scope: "conversation", conversationId: branch.id, content: mem.content });
-      }
-    }
-
-    this.events.publish({ type: "conversation.upsert", conversation: branch });
-    return branch;
   }
 }

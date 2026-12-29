@@ -12,7 +12,7 @@ import {
   Presentation,
   X,
 } from "lucide-react";
-import type { Artifact } from "../../../../server/types";
+import type { Artifact, UploadedParseMeta } from "../../../../server/types";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "webm"]);
@@ -53,13 +53,20 @@ function formatShortSize(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatParsedChars(chars: number): string {
+  if (chars >= 1000) return `${(chars / 1000).toFixed(1)}k 字`;
+  return `${chars} 字`;
+}
+
 export function AttachmentChip({
   artifact,
+  parseMeta,
   variant = "composer",
   onPreview,
   onRemove,
 }: {
   artifact: Artifact;
+  parseMeta?: UploadedParseMeta;
   variant?: "composer" | "user-bubble";
   onPreview: (art: Artifact) => void;
   onRemove?: (id: string) => void;
@@ -73,7 +80,6 @@ export function AttachmentChip({
   const url = `/api/artifacts/${encodeURIComponent(artifact.id)}/content`;
   const isBubble = variant === "user-bubble";
 
-  // Close inline audio popover on outside click
   useEffect(() => {
     if (!audioOpen) return;
     const onDocClick = (e: MouseEvent) => {
@@ -101,7 +107,7 @@ export function AttachmentChip({
       onMouseLeave={() => setHovered(false)}
     >
       <div
-        className={`inline-flex max-w-[210px] items-center gap-1.5 rounded-xl border px-2 py-1 text-[11px] transition-all ${
+        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-xl border px-2 py-1 text-[11px] transition-all ${
           isBubble
             ? "border-white/25 bg-white/18 text-white hover:bg-white/28"
             : "hover:border-[var(--hub-accent)]"
@@ -125,7 +131,9 @@ export function AttachmentChip({
               ? `悬停预览 · 点击查看原图：${artifact.name}`
               : audio
                 ? `点击播放音频：${artifact.name}`
-                : `点击预览文件：${artifact.name}`
+                : parseMeta?.warning
+                  ? `${artifact.name}（${parseMeta.warning}）`
+                  : `点击预览文件：${artifact.name}`
           }
         >
           {img ? (
@@ -149,6 +157,16 @@ export function AttachmentChip({
             <CompactFileIcon name={artifact.name} size={13} />
           )}
           <span className="truncate font-medium">{artifact.name}</span>
+          {!isBubble && parseMeta?.parsed && parseMeta.chars > 0 && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium"
+              style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
+              title="已本地零额度解析正文，干将和国外外脑均可直接阅读"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+              已解析 {formatParsedChars(parseMeta.chars)}
+            </span>
+          )}
         </button>
 
         {onRemove && (
@@ -167,7 +185,7 @@ export function AttachmentChip({
         )}
       </div>
 
-      {/* Hover Image Preview Card (zero layout shift!) */}
+      {/* Hover Image Preview Card */}
       {img && hovered && (
         <div
           className={`pointer-events-none absolute bottom-full z-50 mb-2 overflow-hidden rounded-2xl border p-1.5 ${

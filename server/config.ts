@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { AgentConfig, AgentId, HubConfig } from "./types.ts";
+import type { AgentConfig, AgentId, DomesticAgentId, ForeignAgentId, HubConfig, SendShortcut } from "./types.ts";
 
-export const FOREIGN_LOCKED_AGENTS: readonly AgentId[] = ["claude", "chatgpt", "gemini", "grok"];
-export const DOMESTIC_AGENTS: readonly AgentId[] = ["doubao", "workbuddy", "trae"];
-export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "trae", "chatgpt", "claude", "gemini", "grok"];
+export const FOREIGN_LOCKED_AGENTS: readonly ForeignAgentId[] = ["claude", "chatgpt", "gemini", "grok"];
+export const DOMESTIC_AGENTS: readonly DomesticAgentId[] = ["doubao", "workbuddy"];
+export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "chatgpt", "claude", "gemini", "grok"];
 
 export const DEFAULT_WORK_DIR = "D:\\work\\openclaw-hub\\workspace";
 export const DEFAULT_SAFE_SKILL_DIRS = [
@@ -53,16 +53,6 @@ export function defaultAgents(): Record<AgentId, AgentConfig> {
       defaultRole: "critic",
       favoriteModels: ["hy4flash-free"],
     },
-    trae: {
-      id: "trae",
-      name: "TRAE",
-      group: "worker",
-      capability: "work_chat",
-      locked: false,
-      power: "off",
-      defaultRole: "executor",
-      favoriteModels: [],
-    },
     claude: {
       id: "claude",
       name: "Claude",
@@ -104,7 +94,7 @@ export function defaultConfig(): HubConfig {
   const accessPin = generateSixDigitPin();
   const pinSalt = crypto.randomBytes(16).toString("hex");
   return {
-    version: 1,
+    version: 2,
     theme: "light",
     defaultWorkDir: DEFAULT_WORK_DIR,
     workDirWhitelist: [DEFAULT_WORK_DIR, "D:\\work"],
@@ -114,18 +104,9 @@ export function defaultConfig(): HubConfig {
     bridgeToken: crypto.randomBytes(18).toString("hex"),
     mcpToken: crypto.randomBytes(24).toString("hex"),
     desktopNotifications: true,
-    polishEngine: "doubao",
-    polishMode: "clean",
     requireSafeIpForForeign: false,
     prewarmDomesticOnBoot: true,
-    orchestration: {
-      defaultFacilitator: "doubao",
-      facilitatorModel: "",
-      facilitatorEffort: "",
-      requireApprovalBeforeDispatch: false,
-      defaultMaxRounds: 8,
-      sendShortcut: "enter",
-    },
+    sendShortcut: "enter",
     accessPin,
     pinSalt,
     pinHash: hashPin(accessPin, pinSalt),
@@ -134,18 +115,52 @@ export function defaultConfig(): HubConfig {
   };
 }
 
-export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined): HubConfig {
+export function normalizeBootConfig(raw: Partial<HubConfig> | Record<string, unknown> | null | undefined): HubConfig {
   const base = defaultConfig();
+  const src = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const legacyOrch =
+    src.orchestration && typeof src.orchestration === "object"
+      ? (src.orchestration as Record<string, unknown>)
+      : null;
+
+  const rawShortcut = src.sendShortcut ?? legacyOrch?.sendShortcut;
+  const sendShortcut: SendShortcut = rawShortcut === "ctrl_enter" ? "ctrl_enter" : "enter";
+
   const merged: HubConfig = {
-    ...base,
-    ...(raw ?? {}),
+    version: 2,
+    theme: src.theme === "dark" ? "dark" : "light",
+    defaultWorkDir: typeof src.defaultWorkDir === "string" && src.defaultWorkDir.trim() ? src.defaultWorkDir : base.defaultWorkDir,
+    workDirWhitelist:
+      Array.isArray(src.workDirWhitelist) && src.workDirWhitelist.length > 0
+        ? src.workDirWhitelist.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        : [...base.workDirWhitelist],
+    safeSkillDirs: Array.isArray(src.safeSkillDirs)
+      ? src.safeSkillDirs.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      : [...DEFAULT_SAFE_SKILL_DIRS],
+    powerOffAllOnBoot: Boolean(src.powerOffAllOnBoot),
+    browserBridgeEnabled: Boolean(src.browserBridgeEnabled),
+    bridgeToken: typeof src.bridgeToken === "string" && src.bridgeToken.length >= 16 ? src.bridgeToken : base.bridgeToken,
+    mcpToken: typeof src.mcpToken === "string" && src.mcpToken.length >= 24 ? src.mcpToken : base.mcpToken,
+    desktopNotifications: typeof src.desktopNotifications === "boolean" ? src.desktopNotifications : true,
+    requireSafeIpForForeign: Boolean(src.requireSafeIpForForeign),
+    prewarmDomesticOnBoot: typeof src.prewarmDomesticOnBoot === "boolean" ? src.prewarmDomesticOnBoot : true,
+    sendShortcut,
+    accessPin: typeof src.accessPin === "string" ? src.accessPin : base.accessPin,
+    pinSalt: typeof src.pinSalt === "string" ? src.pinSalt : base.pinSalt,
+    pinHash: typeof src.pinHash === "string" ? src.pinHash : base.pinHash,
+    sessionSecret: typeof src.sessionSecret === "string" && src.sessionSecret.length >= 32 ? src.sessionSecret : base.sessionSecret,
     agents: { ...base.agents },
   };
 
-  if (raw?.agents) {
+  if (merged.workDirWhitelist.length === 0) {
+    merged.workDirWhitelist = [...base.workDirWhitelist];
+  }
+
+  const rawAgents = src.agents && typeof src.agents === "object" ? (src.agents as Record<string, Partial<AgentConfig> | undefined>) : null;
+  if (rawAgents) {
     for (const id of ALL_AGENT_IDS) {
-      const incoming = raw.agents[id];
-      if (!incoming) continue;
+      const incoming = rawAgents[id];
+      if (!incoming || typeof incoming !== "object") continue;
       merged.agents[id] = {
         ...base.agents[id],
         ...incoming,
@@ -187,33 +202,6 @@ export function normalizeBootConfig(raw: Partial<HubConfig> | null | undefined):
     merged.pinSalt = crypto.randomBytes(16).toString("hex");
     merged.pinHash = hashPin(pin, merged.pinSalt);
   }
-  if (!merged.sessionSecret || merged.sessionSecret.length < 32) {
-    merged.sessionSecret = crypto.randomBytes(32).toString("hex");
-  }
-  if (!merged.bridgeToken || merged.bridgeToken.length < 16) {
-    merged.bridgeToken = crypto.randomBytes(18).toString("hex");
-  }
-  if (!merged.mcpToken || merged.mcpToken.length < 24) {
-    merged.mcpToken = crypto.randomBytes(24).toString("hex");
-  }
-  if (!Array.isArray(merged.workDirWhitelist) || merged.workDirWhitelist.length === 0) {
-    merged.workDirWhitelist = [...base.workDirWhitelist];
-  }
-  if (!Array.isArray(merged.safeSkillDirs)) {
-    merged.safeSkillDirs = [...DEFAULT_SAFE_SKILL_DIRS];
-  }
-  merged.orchestration = {
-    ...base.orchestration,
-    ...(raw?.orchestration ?? {}),
-  };
-  merged.desktopNotifications = typeof raw?.desktopNotifications === "boolean" ? raw.desktopNotifications : true;
-  merged.polishEngine =
-    raw?.polishEngine && (ALL_AGENT_IDS as readonly string[]).includes(raw.polishEngine)
-      ? raw.polishEngine
-      : "doubao";
-  merged.polishMode = raw?.polishMode === "expand" ? "expand" : "clean";
-  merged.requireSafeIpForForeign = Boolean(raw?.requireSafeIpForForeign);
-  merged.prewarmDomesticOnBoot = typeof raw?.prewarmDomesticOnBoot === "boolean" ? raw.prewarmDomesticOnBoot : true;
 
   return merged;
 }

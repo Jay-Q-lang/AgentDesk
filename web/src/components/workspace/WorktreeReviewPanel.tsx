@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
+  FileDiff,
   GitBranch,
   GitMerge,
   Loader2,
@@ -74,16 +75,20 @@ function parseUnifiedDiff(rawDiff: string): ParsedDiffLine[] {
   return out;
 }
 
+const MAIN_TARGET_ID = "__main_working_tree__";
+
 export function WorktreeReviewPanel({
   conversationId,
   workDir,
   project,
   directLoopback,
   agents,
+  primaryWorkerName = "主力干将",
   refreshTick,
   autoSelectSeq,
   autoSelectWorktreeId,
   onRefreshProjects,
+  onSendMainRework,
   onToast,
   onActiveCountChange,
 }: {
@@ -92,10 +97,12 @@ export function WorktreeReviewPanel({
   project?: Project | null;
   directLoopback?: boolean;
   agents: AgentConfig[];
+  primaryWorkerName?: string;
   refreshTick?: number;
   autoSelectSeq?: number;
   autoSelectWorktreeId?: string;
   onRefreshProjects?: () => void;
+  onSendMainRework?: (prompt: string) => void;
   onToast: (msg: string) => void;
   onActiveCountChange?: (count: number) => void;
 }) {
@@ -110,13 +117,13 @@ export function WorktreeReviewPanel({
   const [promptDraft, setPromptDraft] = useState("");
   const [dispatchBusy, setDispatchBusy] = useState(false);
 
+  // selectedId is either MAIN_TARGET_ID (main working tree uncommitted diff) or a WorktreeRecord.id
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [diff, setDiff] = useState<WorktreeDiffResult | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [reworkNote, setReworkNote] = useState("");
   const [actionBusy, setActionBusy] = useState<"rework" | "merge" | "discard" | null>(null);
 
-  // Orca-style inline diff comments + Verify Gate state
   const [inlineComments, setInlineComments] = useState<InlineDiffComment[]>([]);
   const [draftLineIdx, setDraftLineIdx] = useState<number | null>(null);
   const [draftLineText, setDraftLineText] = useState("");
@@ -130,8 +137,31 @@ export function WorktreeReviewPanel({
   }, [project?.id, project?.verifyCommand]);
 
   const parsedDiffLines = useMemo(() => (diff?.rawDiff ? parseUnifiedDiff(diff.rawDiff) : []), [diff?.rawDiff]);
-
   const onlineWorkers = agents.filter((a) => a.group === "worker" && !a.locked && a.power === "on");
+
+  const loadMainDiff = useCallback(async () => {
+    if (!conversationId) return;
+    setSelectedId(MAIN_TARGET_ID);
+    setInlineComments([]);
+    setDraftLineIdx(null);
+    setVerifyResult(null);
+    setLoadingDiff(true);
+    try {
+      const res = await api.getMainGitDiff(conversationId);
+      setDiff({
+        clean: res.clean,
+        files: res.files,
+        totalAdditions: res.totalAdditions,
+        totalDeletions: res.totalDeletions,
+        rawDiff: res.rawDiff,
+        truncated: res.truncated,
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "读取当前工作区 Diff 失败");
+    } finally {
+      setLoadingDiff(false);
+    }
+  }, [conversationId, onToast]);
 
   const loadDiff = useCallback(
     async (wtId: string) => {
@@ -174,7 +204,7 @@ export function WorktreeReviewPanel({
         setLoading(false);
       }
     },
-    [conversationId, workDir, onToast, onActiveCountChange, loadDiff]
+    [conversationId, onToast, onActiveCountChange, loadDiff]
   );
 
   useEffect(() => {
@@ -190,7 +220,10 @@ export function WorktreeReviewPanel({
   useEffect(() => {
     if (!refreshTick) return;
     void loadList();
-  }, [refreshTick, loadList]);
+    if (selectedId === MAIN_TARGET_ID) {
+      void loadMainDiff();
+    }
+  }, [refreshTick, loadList, selectedId, loadMainDiff]);
 
   useEffect(() => {
     if (!autoSelectSeq) return;
@@ -202,7 +235,7 @@ export function WorktreeReviewPanel({
     try {
       const res = await api.initWorktreeGit(conversationId);
       setGit(res.git);
-      onToast(`已初始化 Git 仓库（分支 ${res.git.branch || "main"}），现在可以开并发沙箱干活了`);
+      onToast(`已初始化 Git 仓库（分支 ${res.git.branch || "main"}）`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "初始化 Git 失败");
     } finally {
@@ -213,8 +246,7 @@ export function WorktreeReviewPanel({
   const handleCreateSandbox = async () => {
     const title = titleDraft.trim() || "沙箱改动";
     const prompt = promptDraft.trim();
-    const targets: AgentId[] =
-      targetPick === "race" ? ["doubao", "workbuddy"] : [targetPick];
+    const targets: AgentId[] = targetPick === "race" ? ["doubao", "workbuddy"] : [targetPick];
     setDispatchBusy(true);
     try {
       let lastId: string | null = null;
@@ -243,15 +275,38 @@ export function WorktreeReviewPanel({
     }
   };
 
-  const selectedWt = worktrees.find((w) => w.id === selectedId) ?? null;
+  const isMainSelected = selectedId === MAIN_TARGET_ID;
+  const selectedWt = !isMainSelected ? worktrees.find((w) => w.id === selectedId) ?? null : null;
 
   const handleSaveVerifyGate = async () => {
-    if (!project || savingVerify) return;
+    if (savingVerify) return;
+    const trimmed = verifyCmd.trim();
+    if (!project) {
+      if (!workDir) {
+        onToast("当前会话未绑定工作目录");
+        return;
+      }
+      if (!trimmed) {
+        onToast("请输入验证命令（如 npm test 或 pytest）");
+        return;
+      }
+      setSavingVerify(true);
+      try {
+        await api.createProject({ workDir, verifyCommand: trimmed, openConversation: false });
+        onRefreshProjects?.();
+        onToast(`已为当前目录启用项目自动验证门禁：${trimmed}`);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "保存验证门禁失败");
+      } finally {
+        setSavingVerify(false);
+      }
+      return;
+    }
     setSavingVerify(true);
     try {
-      await api.updateProject(project.id, { verifyCommand: verifyCmd.trim() || null });
+      await api.updateProject(project.id, { verifyCommand: trimmed || null });
       onRefreshProjects?.();
-      onToast(verifyCmd.trim() ? `已保存项目验证门禁：${verifyCmd.trim()}` : "已清空项目验证门禁");
+      onToast(trimmed ? `已保存项目验证门禁：${trimmed}` : "已清空项目验证门禁");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "保存验证门禁失败");
     } finally {
@@ -270,7 +325,11 @@ export function WorktreeReviewPanel({
     try {
       const res = await api.verifyWorktree(selectedWt.id, cmd);
       setVerifyResult(res.result);
-      onToast(res.result.ok ? `✅ 沙箱验证通过 (${res.result.durationMs}ms)` : `❌ 沙箱验证失败 (exit ${res.result.exitCode})`);
+      onToast(
+        res.result.ok
+          ? `✅ 沙箱验证通过 (${res.result.durationMs}ms)`
+          : `❌ 沙箱验证失败 (exit ${res.result.exitCode})`
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : "沙箱验证执行失败");
     } finally {
@@ -296,8 +355,7 @@ export function WorktreeReviewPanel({
     setDraftLineText("");
   };
 
-  const handleRework = async (extraPayload?: string) => {
-    if (!selectedWt) return;
+  const buildReworkPayload = (extraPayload?: string) => {
     const sections: string[] = [];
     if (inlineComments.length > 0) {
       sections.push(
@@ -316,14 +374,31 @@ export function WorktreeReviewPanel({
     if (extraPayload?.trim()) {
       sections.push(extraPayload.trim());
     }
-    const payload = sections.join("\n\n").trim();
+    return sections.join("\n\n").trim();
+  };
+
+  const handleRework = async (extraPayload?: string) => {
+    const payload = buildReworkPayload(extraPayload);
     if (!payload) return;
+
+    if (isMainSelected) {
+      if (!onSendMainRework) return;
+      onSendMainRework(payload);
+      setReworkNote("");
+      setInlineComments([]);
+      onToast(`已将改动批注发给 ${primaryWorkerName} 直接修改`);
+      return;
+    }
+
+    if (!selectedWt) return;
     setActionBusy("rework");
     try {
       await api.reworkWorktree(selectedWt.id, payload);
       setReworkNote("");
       setInlineComments([]);
-      onToast(`已将 ${inlineComments.length > 0 ? `${inlineComments.length} 条行内批注` : "批注"} 发回 ${selectedWt.agentId} 原沙箱精准返工`);
+      onToast(
+        `已将 ${inlineComments.length > 0 ? `${inlineComments.length} 条行内批注` : "批注"} 发回 ${selectedWt.agentId} 原沙箱精准返工`
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : "派发返工失败");
     } finally {
@@ -367,12 +442,14 @@ export function WorktreeReviewPanel({
     }
   };
 
+  const showDiffPanel = isMainSelected || Boolean(selectedWt && selectedWt.status === "active");
+
   return (
     <div className="min-w-0 max-w-full space-y-3 overflow-x-hidden">
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
           <GitBranch size={12} style={{ color: "var(--hub-accent)" }} />
-          Git 并发沙箱与代码审查
+          改动审查与自动验证门禁
         </span>
         <div className="flex items-center gap-1">
           {git?.isGitRepo && (
@@ -388,25 +465,87 @@ export function WorktreeReviewPanel({
           )}
           <button
             type="button"
-            onClick={() => void loadList()}
+            onClick={() => {
+              void loadList();
+              if (isMainSelected) void loadMainDiff();
+            }}
             className="rounded-lg p-1 hover:bg-[var(--hub-surface-hover)]"
             style={{ color: "var(--hub-text-muted)" }}
-            title="刷新沙箱状态"
+            title="刷新状态"
           >
             <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
           </button>
         </div>
       </div>
 
+      {/* Always-visible Project Automatic Verify Gate Config (shown ABOVE Git status / non-Git notice!) */}
+      <div
+        className="space-y-1.5 rounded-xl border p-2.5"
+        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text)" }}>
+            🛡️ 项目自动验证门禁
+          </span>
+          <span
+            className="rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
+            style={
+              project?.verifyCommand
+                ? { background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
+                : { background: "var(--hub-surface)", color: "var(--hub-text-muted)" }
+            }
+          >
+            {project?.verifyCommand ? "已启用" : "未设置"}
+          </span>
+        </div>
+        {directLoopback ? (
+          <div className="flex items-center gap-1.5">
+            <input
+              value={verifyCmd}
+              onChange={(e) => setVerifyCmd(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleSaveVerifyGate();
+              }}
+              placeholder="如 node test_calc.js / npm test / pytest"
+              className="min-w-0 flex-1 rounded-lg border px-2 py-1 font-mono text-[10.5px] outline-none"
+              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
+            />
+            <button
+              type="button"
+              disabled={savingVerify || (!project && !verifyCmd.trim())}
+              onClick={() => void handleSaveVerifyGate()}
+              title="保存为本项目自动验证门禁（干将改文件后与双人赛马自动执行）"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[10.5px] font-medium text-white disabled:opacity-50"
+              style={{ background: "var(--hub-accent)" }}
+            >
+              {savingVerify ? <Loader2 size={10} className="animate-spin" /> : <Save size={10} />}
+              保存
+            </button>
+          </div>
+        ) : (
+          <div
+            className="rounded-lg border px-2 py-1 font-mono text-[10.5px]"
+            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)", color: "var(--hub-text-secondary)" }}
+          >
+            {project?.verifyCommand || "（未配置验证命令，请在电脑端设置）"}
+          </div>
+        )}
+        <div className="text-[10px] leading-snug" style={{ color: "var(--hub-text-muted)" }}>
+          {project
+            ? "主力干将改完文件后与双人赛马都会自动运行此命令（非 Git 目录同样生效），结果直接亮牌在回复底部。"
+            : "输入命令点保存将自动为当前工作目录启用验证门禁（非 Git 目录同样生效）。"}
+        </div>
+      </div>
+
       {/* Non-Git Workspace Onboarding */}
       {git && !git.isGitRepo && (
         <div
-          className="rounded-xl border p-3 space-y-2"
+          className="space-y-2 rounded-xl border p-3"
           style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
         >
-          <div className="text-[11.5px] font-semibold">当前话题目录还不是 Git 仓库</div>
+          <div className="text-[11.5px] font-semibold">当前目录暂未初始化 Git 仓库</div>
           <p className="text-[10.5px] leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
-            初始化 Git 后，每次派豆包 / WorkBuddy 并发改代码都能自动分配独立隔离沙箱（Git Worktree），互不覆盖文件，还能在这里红绿对比 Diff 并一键合并进主干。
+            初始化 Git 后即可查看工作区红绿 Diff、逐行批注返工，并开启隔离沙箱与双人赛马。
           </p>
           <button
             type="button"
@@ -416,7 +555,7 @@ export function WorktreeReviewPanel({
             style={{ background: "var(--hub-accent)" }}
           >
             {initBusy ? <Loader2 size={12} className="animate-spin" /> : <GitBranch size={12} />}
-            {initBusy ? "正在初始化..." : "一键初始化 Git 仓库"}
+            {initBusy ? "正在初始化..." : "初始化 Git 仓库"}
           </button>
         </div>
       )}
@@ -429,62 +568,43 @@ export function WorktreeReviewPanel({
         >
           <span className="inline-flex items-center gap-1 font-mono font-medium">
             <GitBranch size={11} style={{ color: "var(--hub-emerald)" }} />
-            主干: {git.branch || "main"}
+            分支: {git.branch || "main"}
           </span>
           <span style={{ color: git.dirty ? "var(--hub-warn)" : "var(--hub-emerald)" }}>
-            {git.dirty ? "主干有未提交改动" : "主干干净"}
+            {git.dirty ? "有未提交改动" : "工作区干净"}
           </span>
         </div>
       )}
 
-      {/* Always-visible Project Automatic Verify Gate Config (before or after sandboxes exist!) */}
-      {directLoopback && project && (
-        <div
-          className="space-y-1.5 rounded-xl border p-2.5"
-          style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+      {/* Main Working Tree Uncommitted Diff Card (for default 1v1 edits!) */}
+      {git?.isGitRepo && git.dirty && (
+        <button
+          type="button"
+          onClick={() => void loadMainDiff()}
+          className="flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-all hover:border-[var(--hub-accent)]"
+          style={{
+            borderColor: isMainSelected ? "var(--hub-accent)" : "rgba(220, 104, 3, 0.35)",
+            background: isMainSelected ? "var(--hub-accent-soft)" : "var(--hub-warn-soft)",
+          }}
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text)" }}>
-              🛡️ 项目自动验证门禁
-            </span>
-            <span
-              className="rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
-              style={
-                project.verifyCommand
-                  ? { background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
-                  : { background: "var(--hub-surface)", color: "var(--hub-text-muted)" }
-              }
-            >
-              {project.verifyCommand ? "已启用" : "未设置"}
-            </span>
+          <div className="flex min-w-0 items-center gap-2">
+            <FileDiff size={15} className="shrink-0" style={{ color: isMainSelected ? "var(--hub-accent)" : "var(--hub-warn)" }} />
+            <div className="min-w-0">
+              <div className="truncate text-[11.5px] font-semibold" style={{ color: "var(--hub-text)" }}>
+                📝 当前工作区未提交改动
+              </div>
+              <div className="truncate text-[10px]" style={{ color: "var(--hub-text-secondary)" }}>
+                查看 {git.branch || "HEAD"} 红绿 Diff 并支持逐行批注返工
+              </div>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <input
-              value={verifyCmd}
-              onChange={(e) => setVerifyCmd(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleSaveVerifyGate();
-              }}
-              placeholder="如 node test_calc.js / npm test"
-              className="min-w-0 flex-1 rounded-lg border px-2 py-1 font-mono text-[10.5px] outline-none"
-              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
-            />
-            <button
-              type="button"
-              disabled={savingVerify}
-              onClick={() => void handleSaveVerifyGate()}
-              title="保存为本项目自动验证门禁（主理人验收与双人赛马会自动执行）"
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[10.5px] font-medium text-white disabled:opacity-50"
-              style={{ background: "var(--hub-accent)" }}
-            >
-              {savingVerify ? <Loader2 size={10} className="animate-spin" /> : <Save size={10} />}
-              保存
-            </button>
-          </div>
-          <div className="text-[10px] leading-snug" style={{ color: "var(--hub-text-muted)" }}>
-            主理人验收与双人赛马会自动在沙箱运行此命令，未通过则自动打回返工。
-          </div>
-        </div>
+          <span
+            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+            style={{ background: "var(--hub-surface)", color: "var(--hub-accent)" }}
+          >
+            {isMainSelected ? "查看中" : "查看 Diff"}
+          </span>
+        </button>
       )}
 
       {/* New Isolated Sandbox / Horse-Race Form */}
@@ -560,15 +680,18 @@ export function WorktreeReviewPanel({
         </div>
       )}
 
-      {/* Worktrees List */}
-      {git?.isGitRepo && worktrees.length === 0 && !creating && (
+      {/* Isolated Worktrees List */}
+      {git?.isGitRepo && worktrees.length === 0 && !creating && !git.dirty && (
         <p className="text-[11px] leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
-          暂无隔离沙箱。点右上角「+ 派沙箱活」，可让豆包或 WorkBuddy 在独立 Git 分支里安全写代码（甚至双人同时赛马），写完点开这里红绿看 Diff 一键合并。
+          当前工作区与沙箱均无未合并改动。主力干将直接改文件后可在此审查主干 Diff，或点右上角「+ 派沙箱活」开启隔离分支。
         </p>
       )}
 
       {worktrees.length > 0 && (
         <div className="space-y-1.5">
+          <div className="text-[10.5px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
+            隔离沙箱分支 ({worktrees.length})
+          </div>
           {worktrees.map((wt) => {
             const active = selectedId === wt.id;
             const isLive = wt.status === "active";
@@ -611,22 +734,24 @@ export function WorktreeReviewPanel({
         </div>
       )}
 
-      {/* Selected Worktree Red/Green Diff & Merge / Rework Console */}
-      {selectedWt && selectedWt.status === "active" && (
+      {/* Selected Main Working Tree OR Worktree Red/Green Diff & Inline Comment Console */}
+      {showDiffPanel && (
         <div
           className="min-w-0 max-w-full space-y-2.5 overflow-hidden rounded-xl border p-2.5"
           style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="truncate text-[11.5px] font-semibold">Diff 审查：{selectedWt.title}</div>
+              <div className="truncate text-[11.5px] font-semibold">
+                {isMainSelected ? "当前工作区 Diff" : `沙箱 Diff：${selectedWt?.title ?? ""}`}
+              </div>
               <div className="truncate font-mono text-[9.5px]" style={{ color: "var(--hub-text-muted)" }}>
-                对比基线 {selectedWt.baseBranch}
+                {isMainSelected ? `对比基线 HEAD (${git?.branch || "main"})` : `对比基线 ${selectedWt?.baseBranch}`}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => void loadDiff(selectedWt.id)}
+              onClick={() => (isMainSelected ? void loadMainDiff() : selectedWt && void loadDiff(selectedWt.id))}
               className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] hover:bg-[var(--hub-surface-hover)]"
               style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
             >
@@ -641,23 +766,26 @@ export function WorktreeReviewPanel({
               正在计算红绿代码差异…
             </div>
           ) : diff && diff.clean ? (
-            <div className="rounded-lg px-2.5 py-3 text-center text-[11px]" style={{ background: "var(--hub-surface-soft)", color: "var(--hub-text-muted)" }}>
-              该沙箱目前还没有文件改动（如果 AI 正在干活，稍等几秒点「刷新 Diff」）。
+            <div
+              className="rounded-lg px-2.5 py-3 text-center text-[11px]"
+              style={{ background: "var(--hub-surface-soft)", color: "var(--hub-text-muted)" }}
+            >
+              目前还没有未提交的文件改动。
             </div>
           ) : diff ? (
             <>
-              {/* File stat summary chips */}
               <div className="flex flex-wrap items-center gap-1">
-                <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: "rgba(16,185,129,0.14)", color: "#047857" }}>
+                <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}>
                   +{diff.totalAdditions}
                 </span>
-                <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: "rgba(239,68,68,0.13)", color: "#B91C1C" }}>
+                <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: "var(--hub-danger-soft)", color: "var(--hub-danger)" }}>
                   -{diff.totalDeletions}
                 </span>
                 <span className="text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
                   共 {diff.files.length} 个文件
                 </span>
               </div>
+
               <div className="flex flex-wrap gap-1">
                 {diff.files.map((f) => (
                   <span
@@ -669,153 +797,159 @@ export function WorktreeReviewPanel({
                       style={{
                         color:
                           f.status === "added"
-                            ? "#047857"
+                            ? "var(--hub-emerald)"
                             : f.status === "deleted"
-                              ? "#B91C1C"
+                              ? "var(--hub-danger)"
                               : "var(--hub-accent)",
                       }}
                     >
                       {f.status === "added" ? "新" : f.status === "deleted" ? "删" : "改"}
                     </span>
                     <span className="truncate">{f.path}</span>
-                    <span style={{ color: "#047857" }}>+{f.additions}</span>
-                    {f.deletions > 0 && <span style={{ color: "#B91C1C" }}>-{f.deletions}</span>}
+                    <span style={{ color: "var(--hub-emerald)" }}>+{f.additions}</span>
+                    {f.deletions > 0 && <span style={{ color: "var(--hub-danger)" }}>-{f.deletions}</span>}
                   </span>
                 ))}
               </div>
 
-              {/* Scrollable Red/Green Unified Diff with Orca-style Inline Line Comments */}
               <div className="flex items-center justify-between text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
-                <span>💡 点击任意红绿代码行可添加行内批注</span>
+                <span>💡 点击任意代码行可添加行内批注</span>
                 {inlineComments.length > 0 && (
                   <span className="font-semibold" style={{ color: "var(--hub-accent)" }}>
                     已批注 {inlineComments.length} 处
                   </span>
                 )}
               </div>
+
               <div
                 className="max-h-72 w-full max-w-full overflow-x-auto overflow-y-auto rounded-lg border py-1"
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-code-bg)" }}
               >
-                <div className="min-w-full w-max">
-                {parsedDiffLines.map((line) => {
-                  let bg = "transparent";
-                  let color = "var(--hub-text-secondary)";
-                  let fontWeight: number | undefined;
-                  if (line.kind === "header") {
-                    bg = "var(--hub-surface-hover)";
-                    color = "var(--hub-text)";
-                    fontWeight = 600;
-                  } else if (line.kind === "hunk") {
-                    bg = "rgba(47, 107, 255, 0.09)";
-                    color = "var(--hub-accent)";
-                  } else if (line.kind === "add") {
-                    bg = "rgba(16, 185, 129, 0.14)";
-                    color = "#047857";
-                  } else if (line.kind === "del") {
-                    bg = "rgba(239, 68, 68, 0.13)";
-                    color = "#B91C1C";
-                  } else if (line.kind === "meta") {
-                    color = "var(--hub-text-muted)";
-                  }
-                  const canComment = line.kind === "add" || line.kind === "del" || line.kind === "ctx";
-                  const lineComments = inlineComments.filter((c) => c.lineIdx === line.idx);
-                  const isDrafting = draftLineIdx === line.idx;
-                  return (
-                    <div key={line.idx}>
-                      <div
-                        onClick={() => {
-                          if (!canComment) return;
-                          setDraftLineIdx(isDrafting ? null : line.idx);
-                          setDraftLineText("");
-                        }}
-                        className={`group flex items-start gap-1.5 whitespace-pre px-2 py-[1px] font-mono text-[10.5px] leading-[1.45] ${canComment ? "cursor-pointer hover:brightness-95" : ""}`}
-                        style={{ background: bg, color, fontWeight }}
-                        title={canComment ? `点击给 ${line.file}:${line.lineNum ?? "?"} 添加行内批注` : undefined}
-                      >
-                        <span className="w-6 shrink-0 select-none text-right opacity-50">
-                          {line.lineNum ?? ""}
-                        </span>
-                        <span className="flex-1">{line.raw || " "}</span>
-                        {canComment && (
-                          <span className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100" style={{ color: "var(--hub-accent)" }}>
-                            <MessageSquarePlus size={11} />
+                <div className="w-max min-w-full">
+                  {parsedDiffLines.map((line) => {
+                    let bg = "transparent";
+                    let color = "var(--hub-text-secondary)";
+                    let fontWeight: number | undefined;
+                    if (line.kind === "header") {
+                      bg = "var(--hub-surface-hover)";
+                      color = "var(--hub-text)";
+                      fontWeight = 600;
+                    } else if (line.kind === "hunk") {
+                      bg = "var(--hub-accent-soft)";
+                      color = "var(--hub-accent)";
+                    } else if (line.kind === "add") {
+                      bg = "var(--hub-emerald-soft)";
+                      color = "var(--hub-emerald)";
+                    } else if (line.kind === "del") {
+                      bg = "var(--hub-danger-soft)";
+                      color = "var(--hub-danger)";
+                    } else if (line.kind === "meta") {
+                      color = "var(--hub-text-muted)";
+                    }
+                    const canComment = line.kind === "add" || line.kind === "del" || line.kind === "ctx";
+                    const lineComments = inlineComments.filter((c) => c.lineIdx === line.idx);
+                    const isDrafting = draftLineIdx === line.idx;
+                    return (
+                      <div key={line.idx}>
+                        <div
+                          onClick={() => {
+                            if (!canComment) return;
+                            setDraftLineIdx(isDrafting ? null : line.idx);
+                            setDraftLineText("");
+                          }}
+                          className={`group flex items-start gap-1.5 whitespace-pre px-2 py-[1px] font-mono text-[10.5px] leading-[1.45] ${canComment ? "cursor-pointer hover:brightness-95" : ""}`}
+                          style={{ background: bg, color, fontWeight }}
+                          title={canComment ? `点击给 ${line.file}:${line.lineNum ?? "?"} 添加行内批注` : undefined}
+                        >
+                          <span className="w-6 shrink-0 select-none text-right opacity-50">
+                            {line.lineNum ?? ""}
                           </span>
+                          <span className="flex-1">{line.raw || " "}</span>
+                          {canComment && (
+                            <span
+                              className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                              style={{ color: "var(--hub-accent)" }}
+                            >
+                              <MessageSquarePlus size={11} />
+                            </span>
+                          )}
+                        </div>
+
+                        {lineComments.map((c) => (
+                          <div
+                            key={c.id}
+                            className="sticky left-2 mx-2 my-1 flex max-w-[260px] items-start justify-between gap-2 whitespace-normal break-words rounded-lg border px-2 py-1 text-[10.5px]"
+                            style={{
+                              borderColor: "var(--hub-accent)",
+                              background: "var(--hub-accent-soft)",
+                              color: "var(--hub-text)",
+                            }}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span className="mr-1 font-mono text-[9.5px] font-semibold" style={{ color: "var(--hub-accent)" }}>
+                                {c.file}:{c.lineNum ?? "?"}
+                              </span>
+                              <span>{c.comment}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setInlineComments((prev) => prev.filter((x) => x.id !== c.id))}
+                              className="shrink-0 rounded p-0.5 hover:bg-black/10"
+                              style={{ color: "var(--hub-text-muted)" }}
+                            >
+                              <X size={10} />
+                            </button>
+                          </div>
+                        ))}
+
+                        {isDrafting && (
+                          <div
+                            className="sticky left-2 mx-2 my-1 flex max-w-[260px] gap-1.5 rounded-lg border p-1.5"
+                            style={{ borderColor: "var(--hub-accent)", background: "var(--hub-surface)" }}
+                          >
+                            <input
+                              autoFocus
+                              value={draftLineText}
+                              onChange={(e) => setDraftLineText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && draftLineText.trim()) handleAddInlineComment(line);
+                                if (e.key === "Escape") setDraftLineIdx(null);
+                              }}
+                              placeholder={`给 ${line.file}:${line.lineNum ?? "?"} 写行内批注…`}
+                              className="min-w-0 flex-1 rounded border px-2 py-0.5 text-[11px] outline-none"
+                              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+                            />
+                            <button
+                              type="button"
+                              disabled={!draftLineText.trim()}
+                              onClick={() => handleAddInlineComment(line)}
+                              className="rounded px-2 py-0.5 text-[10.5px] font-medium text-white disabled:opacity-40"
+                              style={{ background: "var(--hub-accent)" }}
+                            >
+                              添加
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDraftLineIdx(null)}
+                              className="rounded px-1.5 py-0.5 text-[10.5px]"
+                              style={{ color: "var(--hub-text-muted)" }}
+                            >
+                              取消
+                            </button>
+                          </div>
                         )}
                       </div>
-
-                      {lineComments.map((c) => (
-                        <div
-                          key={c.id}
-                          className="sticky left-2 mx-2 my-1 flex max-w-[235px] items-start justify-between gap-2 whitespace-normal break-words rounded-lg border px-2 py-1 text-[10.5px]"
-                          style={{
-                            borderColor: "var(--hub-accent)",
-                            background: "var(--hub-accent-soft)",
-                            color: "var(--hub-text)",
-                          }}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <span className="mr-1 font-mono text-[9.5px] font-semibold" style={{ color: "var(--hub-accent)" }}>
-                              {c.file}:{c.lineNum ?? "?"}
-                            </span>
-                            <span>{c.comment}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setInlineComments((prev) => prev.filter((x) => x.id !== c.id))}
-                            className="shrink-0 rounded p-0.5 hover:bg-black/10"
-                            style={{ color: "var(--hub-text-muted)" }}
-                          >
-                            <X size={10} />
-                          </button>
-                        </div>
-                      ))}
-
-                      {isDrafting && (
-                        <div
-                          className="sticky left-2 mx-2 my-1 flex max-w-[235px] gap-1.5 rounded-lg border p-1.5"
-                          style={{ borderColor: "var(--hub-accent)", background: "var(--hub-surface)" }}
-                        >
-                          <input
-                            autoFocus
-                            value={draftLineText}
-                            onChange={(e) => setDraftLineText(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && draftLineText.trim()) handleAddInlineComment(line);
-                              if (e.key === "Escape") setDraftLineIdx(null);
-                            }}
-                            placeholder={`给 ${line.file}:${line.lineNum ?? "?"} 写行内批注…`}
-                            className="min-w-0 flex-1 rounded border px-2 py-0.5 text-[11px] outline-none"
-                            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
-                          />
-                          <button
-                            type="button"
-                            disabled={!draftLineText.trim()}
-                            onClick={() => handleAddInlineComment(line)}
-                            className="rounded px-2 py-0.5 text-[10.5px] font-medium text-white disabled:opacity-40"
-                            style={{ background: "var(--hub-accent)" }}
-                          >
-                            添加
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDraftLineIdx(null)}
-                            className="rounded px-1.5 py-0.5 text-[10.5px]"
-                            style={{ color: "var(--hub-text-muted)" }}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                    );
+                  })}
                 </div>
               </div>
 
-              {/* Verify Gate Bar (Run real test/build inside this sandbox!) */}
-              {directLoopback && (
-                <div className="space-y-1.5 rounded-lg border p-2" style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}>
+              {/* Verify Sandbox Bar (Worktree mode only) */}
+              {directLoopback && selectedWt && (
+                <div
+                  className="space-y-1.5 rounded-lg border p-2"
+                  style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}
+                >
                   <div className="flex items-center gap-1.5">
                     <input
                       value={verifyCmd}
@@ -829,7 +963,7 @@ export function WorktreeReviewPanel({
                         type="button"
                         disabled={savingVerify}
                         onClick={() => void handleSaveVerifyGate()}
-                        title="保存为本项目自动验证门禁（主理人每次验收都会自动跑）"
+                        title="保存为本项目自动验证门禁（干将改文件后自动运行）"
                         className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] hover:bg-[var(--hub-surface-hover)]"
                         style={{ borderColor: "var(--hub-border)", color: "var(--hub-text-secondary)" }}
                       >
@@ -851,9 +985,14 @@ export function WorktreeReviewPanel({
                   {verifyResult && (
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[10.5px]">
-                        <span className="inline-flex items-center gap-1 font-semibold" style={{ color: verifyResult.ok ? "#047857" : "var(--hub-danger)" }}>
+                        <span
+                          className="inline-flex items-center gap-1 font-semibold"
+                          style={{ color: verifyResult.ok ? "var(--hub-emerald)" : "var(--hub-danger)" }}
+                        >
                           <CheckCircle2 size={11} />
-                          {verifyResult.ok ? `PASS (exit 0 · ${verifyResult.durationMs}ms)` : `FAIL (exit ${verifyResult.exitCode} · ${verifyResult.durationMs}ms)`}
+                          {verifyResult.ok
+                            ? `PASS (exit 0 · ${verifyResult.durationMs}ms)`
+                            : `FAIL (exit ${verifyResult.exitCode} · ${verifyResult.durationMs}ms)`}
                         </span>
                         {!verifyResult.ok && (
                           <button
@@ -884,7 +1023,7 @@ export function WorktreeReviewPanel({
             </>
           ) : null}
 
-          {/* Inline Review Annotation -> Directed Rework in same sandbox */}
+          {/* Rework Input & Actions */}
           <div className="space-y-1.5 border-t pt-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
             <div className="flex gap-1.5">
               <input
@@ -895,8 +1034,10 @@ export function WorktreeReviewPanel({
                 }}
                 placeholder={
                   inlineComments.length > 0
-                    ? `已有 ${inlineComments.length} 条行内批注，可补充总意见或直接点返工…`
-                    : "写一句批注打回返工（或点击上方 Diff 代码行逐行批注）…"
+                    ? `已有 ${inlineComments.length} 条行内批注，可补充总意见或直接发送…`
+                    : isMainSelected
+                      ? `写一句批注让 ${primaryWorkerName} 直接修改…`
+                      : "写一句批注打回原沙箱返工…"
                 }
                 className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-[11px] outline-none"
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
@@ -912,32 +1053,40 @@ export function WorktreeReviewPanel({
                 }}
               >
                 <RotateCcw size={11} />
-                {inlineComments.length > 0 ? `按 ${inlineComments.length} 条批注返工` : "返工"}
+                {isMainSelected
+                  ? inlineComments.length > 0
+                    ? `按 ${inlineComments.length} 条批注交给 ${primaryWorkerName}`
+                    : `交给 ${primaryWorkerName} 改`
+                  : inlineComments.length > 0
+                    ? `按 ${inlineComments.length} 条批注返工`
+                    : "返工"}
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={actionBusy !== null || !diff || diff.clean}
-                onClick={() => void handleMerge()}
-                className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-semibold text-white transition-opacity disabled:opacity-40"
-                style={{ background: "var(--hub-emerald)" }}
-              >
-                {actionBusy === "merge" ? <Loader2 size={12} className="animate-spin" /> : <GitMerge size={12} />}
-                一键合并进主干
-              </button>
-              <button
-                type="button"
-                disabled={actionBusy !== null}
-                onClick={() => void handleDiscard()}
-                className="inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium hover:bg-[var(--hub-danger-soft)] disabled:opacity-40"
-                style={{ borderColor: "var(--hub-border)", color: "var(--hub-danger)" }}
-              >
-                <Trash2 size={11} />
-                丢弃
-              </button>
-            </div>
+            {selectedWt && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={actionBusy !== null || !diff || diff.clean}
+                  onClick={() => void handleMerge()}
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-semibold text-white transition-opacity disabled:opacity-40"
+                  style={{ background: "var(--hub-emerald)" }}
+                >
+                  {actionBusy === "merge" ? <Loader2 size={12} className="animate-spin" /> : <GitMerge size={12} />}
+                  一键合并进主干
+                </button>
+                <button
+                  type="button"
+                  disabled={actionBusy !== null}
+                  onClick={() => void handleDiscard()}
+                  className="inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium hover:bg-[var(--hub-danger-soft)] disabled:opacity-40"
+                  style={{ borderColor: "var(--hub-border)", color: "var(--hub-danger)" }}
+                >
+                  <Trash2 size={11} />
+                  丢弃
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

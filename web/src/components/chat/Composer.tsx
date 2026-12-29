@@ -1,22 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AtSign,
   CheckCircle2,
-  ChevronDown,
-  Crown,
   Flag,
+  Lightbulb,
   Loader2,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
   Minimize2,
   Paperclip,
-  RotateCcw,
   SendHorizontal,
   Slash,
-  Sparkles,
   Square,
-  Wand2,
   X,
   Zap,
 } from "lucide-react";
@@ -24,20 +20,16 @@ import type {
   AgentConfig,
   AgentId,
   Artifact,
+  DomesticAgentId,
   Message,
-  ModelListResult,
-  ModeratorStatus,
-  PolishMode,
+  SendShortcut,
+  UploadedParseMeta,
 } from "../../../../server/types";
-import { api, type LocalSkill } from "../../api/client";
+import type { BridgeInfo, LocalSkill } from "../../api/client";
 import { useVoiceInput } from "../../hooks/useVoiceInput";
-import { ModelPickerPopover } from "../ModelPickerPopover";
 import { AgentBrandIcon } from "../PowerPopover";
 import { AttachmentChip } from "./AttachmentChip";
-import { buildMentionOptions, MentionMenu, type MentionOption } from "./MentionMenu";
 import { filterSlashItems, SlashMenu, type SlashItem } from "./SlashMenu";
-
-export type ComposerMode = "chat" | "captain" | "race";
 
 export interface UploadingFile {
   tempId: string;
@@ -47,17 +39,19 @@ export interface UploadingFile {
   size: number;
 }
 
+export interface PendingUploadItem {
+  artifact: Artifact;
+  parseMeta?: UploadedParseMeta;
+}
+
 export function Composer({
+  conversationId,
   agents,
-  modelsByAgent,
+  bridgeInfo,
   skills,
-  mode,
-  onModeChange,
+  primaryWorkerId,
   sendShortcut,
-  polishEngine,
-  polishMode,
-  onChangePolishPrefs,
-  onToast,
+  hasRunningMessage,
   quoteMessage,
   onClearQuote,
   pendingUploads,
@@ -67,68 +61,74 @@ export function Composer({
   onPreviewArtifact,
   activeSkill,
   onSelectSkill,
-  moderatorStatus,
   onSend,
-  onStartCaptain,
+  onSteer,
+  onStopRunning,
   onStartRace,
-  onInterject,
-  onConcludeModerator,
-  onStopModerator,
   onExecuteCommand,
-  onLoadModels,
-  onChangeModel,
-  onToggleFavorite,
+  onOpenPower,
+  uploadTriggerSeq,
 }: {
+  conversationId: string;
   agents: AgentConfig[];
-  modelsByAgent: Partial<Record<AgentId, ModelListResult>>;
+  bridgeInfo: BridgeInfo | null;
   skills: LocalSkill[];
-  mode: ComposerMode;
-  onModeChange: (m: ComposerMode) => void;
-  sendShortcut: "enter" | "ctrl_enter";
-  polishEngine: AgentId;
-  polishMode: PolishMode;
-  onChangePolishPrefs: (patch: { polishEngine?: AgentId; polishMode?: PolishMode }) => void;
-  onToast: (msg: string) => void;
+  primaryWorkerId: DomesticAgentId;
+  sendShortcut: SendShortcut;
+  hasRunningMessage: boolean;
   quoteMessage: Message | null;
   onClearQuote: () => void;
-  pendingUploads: Artifact[];
+  pendingUploads: PendingUploadItem[];
   uploadingFiles?: UploadingFile[];
   onUploadFile: (file: File) => void;
   onRemoveUpload: (id: string) => void;
   onPreviewArtifact: (art: Artifact) => void;
   activeSkill: LocalSkill | null;
   onSelectSkill: (skill: LocalSkill | null) => void;
-  moderatorStatus: ModeratorStatus;
-  onSend: (text: string) => Promise<void>;
-  onStartCaptain: (goal: string) => Promise<void>;
+  onSend: (text: string, opts?: { targetAgentId?: AgentId; includeDiff?: boolean }) => Promise<void>;
+  onSteer: (text: string) => Promise<void>;
+  onStopRunning: () => void;
   onStartRace: (goal: string) => Promise<void>;
-  onInterject: (text: string, mode: "gentle" | "force") => Promise<void>;
-  onConcludeModerator: () => void;
-  onStopModerator: () => void;
   onExecuteCommand: (cmdId: string, argText: string) => void;
-  onLoadModels: (id: AgentId, refresh?: boolean) => Promise<void>;
-  onChangeModel: (id: AgentId, model: string, effort?: string) => void;
-  onToggleFavorite: (id: AgentId, modelId: string) => void;
+  onOpenPower: () => void;
+  uploadTriggerSeq?: number;
 }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [slashForced, setSlashForced] = useState(false);
-  const [mentionForced, setMentionForced] = useState(false);
   const [menuIdx, setMenuIdx] = useState(0);
   const [expandedEditor, setExpandedEditor] = useState(false);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [polishing, setPolishing] = useState(false);
-  const [polishMenuOpen, setPolishMenuOpen] = useState(false);
-  const [prePolishText, setPrePolishText] = useState<string | null>(null);
+  const [brainMenuOpen, setBrainMenuOpen] = useState(false);
+  const [consultBrainId, setConsultBrainId] = useState<AgentId | null>(null);
+  const [includeDiff, setIncludeDiff] = useState(false);
+  const [raceMode, setRaceMode] = useState(false);
 
-  const onlineAgents = agents.filter((a) => !a.locked && a.power === "on");
-  const [pickerAgentId, setPickerAgentId] = useState<AgentId>("doubao");
-  const activePickerAgent = onlineAgents.find((a) => a.id === pickerAgentId) ?? onlineAgents[0] ?? agents[0];
+  useEffect(() => {
+    setConsultBrainId(null);
+    setIncludeDiff(false);
+    setRaceMode(false);
+    setBrainMenuOpen(false);
+    setSlashForced(false);
+  }, [conversationId]);
 
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const submitRef = useRef<(forceInterject?: boolean, overrideText?: string) => Promise<void>>(async () => {});
+  const submitRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
+
+  const primaryWorkerName = agents.find((a) => a.id === primaryWorkerId)?.name ?? primaryWorkerId;
+  const foreignBrains = useMemo(() => agents.filter((a) => a.group === "brain"), [agents]);
+  const openTabsSet = useMemo(() => new Set(bridgeInfo?.openProviders ?? []), [bridgeInfo?.openProviders]);
+  const activeBrain = consultBrainId ? foreignBrains.find((b) => b.id === consultBrainId) ?? null : null;
+
+  // Trigger hidden file input when welcome card "拖入 Office / PDF" is clicked
+  const prevTriggerRef = useRef(uploadTriggerSeq ?? 0);
+  useEffect(() => {
+    if (uploadTriggerSeq && uploadTriggerSeq !== prevTriggerRef.current) {
+      prevTriggerRef.current = uploadTriggerSeq;
+      fileRef.current?.click();
+    }
+  }, [uploadTriggerSeq]);
 
   const voice = useVoiceInput({
     currentText: text,
@@ -136,23 +136,13 @@ export function Composer({
       setText(next);
       if (!next.startsWith("/")) setSlashForced(false);
     },
-    onSpeechDone: (finalText) => {
-      // Auto-polish dictated speech in place so user can inspect & tweak before sending
-      void polishRef.current("clean", undefined, finalText);
-    },
-    onAutoSend: (finalText, { autoPolish: shouldPolish }) => {
-      if (shouldPolish) {
-        void polishRef.current("clean", undefined, finalText).then((polished) => {
-          void submitRef.current(false, polished ?? finalText);
-        });
-      } else {
-        void submitRef.current(false, finalText);
-      }
+    onAutoSend: (finalText) => {
+      void submitRef.current(finalText);
     },
     disabled: sending,
   });
 
-  // Compact auto-growing textarea (1 crisp line by default, grows smoothly up to 168px)
+  // Compact 1-line auto-growing textarea
   useEffect(() => {
     const el = areaRef.current;
     if (!el || expandedEditor) return;
@@ -169,76 +159,21 @@ export function Composer({
     return null;
   }, [text, slashForced, skills]);
 
-  const mentionMatch = useMemo(() => {
-    if (slashMatch !== null) return null;
-    if (mentionForced) return "";
-    const m = /(?:^|\s)@([^\s@]*)$/.exec(text);
-    return m ? m[1] : null;
-  }, [text, slashMatch, mentionForced]);
-
   const slashItems = useMemo(
     () => (slashMatch !== null ? filterSlashItems(slashMatch, skills) : []),
     [slashMatch, skills]
   );
-  const mentionOptions = useMemo(
-    () => (mentionMatch !== null ? buildMentionOptions(mentionMatch, agents) : []),
-    [mentionMatch, agents]
-  );
 
   useEffect(() => {
     setMenuIdx(0);
-  }, [slashMatch, mentionMatch]);
+  }, [slashMatch]);
 
-  const handlePolish = async (
-    overrideMode?: PolishMode,
-    overrideEngine?: AgentId,
-    overrideRawText?: string
-  ): Promise<string | null> => {
-    voice.stop({ triggerPolish: false });
-    const sourceText = overrideRawText ?? text;
-    const raw = sourceText.trim();
-    if (!raw || polishing || sending) return null;
-    const targetMode = overrideMode ?? polishMode;
-    const targetEngine = overrideEngine ?? polishEngine;
-    setPolishing(true);
-    setPolishMenuOpen(false);
-    try {
-      const res = await api.polish({ text: raw, mode: targetMode, engine: targetEngine });
-      setPrePolishText(sourceText);
-      setText(res.polished);
-      const engineName = agents.find((a) => a.id === res.engine)?.name ?? res.engine;
-      const secs = (res.durationMs / 1000).toFixed(1);
-      const speedHint =
-        res.engine === "doubao" && res.durationMs >= 10_000
-          ? " · 嫌慢可点 ▾ 切 WorkBuddy ⚡热池（仅需 3~4s）"
-          : "";
-      onToast(`✨ 已由 ${engineName} 完成${targetMode === "expand" ? "需求整理" : "语言润色"}（${secs}s）${speedHint}`);
-      areaRef.current?.focus();
-      return res.polished;
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "AI 润色失败");
-      return null;
-    } finally {
-      setPolishing(false);
-    }
-  };
-  const polishRef = useRef(handlePolish);
-  polishRef.current = handlePolish;
-
-  // Global Alt+P shortcut + Escape / click-outside dismissal for composer popovers
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "p") {
-        e.preventDefault();
-        void polishRef.current();
-        return;
-      }
       if (e.key === "Escape") {
-        if (polishMenuOpen || slashForced || mentionForced || modelPickerOpen) {
-          setPolishMenuOpen(false);
+        if (brainMenuOpen || slashForced) {
+          setBrainMenuOpen(false);
           setSlashForced(false);
-          setMentionForced(false);
-          setModelPickerOpen(false);
         }
       }
     };
@@ -246,9 +181,8 @@ export function Composer({
       const target = e.target as HTMLElement | null;
       if (target?.closest("[data-hub-popover]")) return;
       if (wrapRef.current && target && !wrapRef.current.contains(target)) {
-        setPolishMenuOpen(false);
+        setBrainMenuOpen(false);
         setSlashForced(false);
-        setMentionForced(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -257,7 +191,7 @@ export function Composer({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onMouseDown);
     };
-  }, [polishMenuOpen, slashForced, mentionForced, modelPickerOpen]);
+  }, [brainMenuOpen, slashForced]);
 
   const handlePickSlash = (item: SlashItem) => {
     setSlashForced(false);
@@ -267,13 +201,8 @@ export function Composer({
       areaRef.current?.focus();
       return;
     }
-    if (item.id === "cmd:memory") {
-      setText("/记忆 ");
-      areaRef.current?.focus();
-      return;
-    }
-    if (item.id === "cmd:todo") {
-      setText("/待办 ");
+    if (item.id === "cmd:rule") {
+      setText("/规则 ");
       areaRef.current?.focus();
       return;
     }
@@ -281,14 +210,10 @@ export function Composer({
     onExecuteCommand(item.id, "");
   };
 
-  const handlePickMention = (opt: MentionOption) => {
-    setMentionForced(false);
-    setText((prev) => (/@([^\s@]*)$/.test(prev) ? prev.replace(/@([^\s@]*)$/, opt.token) : `${prev}${prev && !prev.endsWith(" ") ? " " : ""}${opt.token}`));
-    areaRef.current?.focus();
-  };
+  const steerActive = hasRunningMessage && !consultBrainId && !raceMode;
 
-  const submit = async (forceInterject = false, overrideText?: string) => {
-    voice.stop({ triggerPolish: false });
+  const submit = async (overrideText?: string) => {
+    voice.stop();
     const trimmed = (overrideText ?? text).trim();
     if (!trimmed && pendingUploads.length === 0) return;
     if (sending) return;
@@ -297,42 +222,42 @@ export function Composer({
       const [cmd, ...rest] = trimmed.split(/\s+/);
       const arg = rest.join(" ").trim();
       const map: Record<string, string> = {
-        "/主理人": "cmd:moderator",
-        "/互评": "cmd:peer",
-        "/话题": "cmd:topic",
-        "/新枝": "cmd:branch",
-        "/产物": "cmd:artifacts",
-        "/模型": "cmd:model",
-        "/记忆": "cmd:memory",
-        "/待办": "cmd:todo",
+        "/规则": "cmd:rule",
+        "/文件": "cmd:files",
+        "/改动": "cmd:review",
+        "/终端": "cmd:terminal",
+        "/电源": "cmd:power",
         "/ip": "cmd:ip",
       };
-      if (map[cmd.toLowerCase()] || map[cmd]) {
+      const matched = map[cmd.toLowerCase()] ?? map[cmd];
+      if (matched) {
         setText("");
         setSlashForced(false);
-        onExecuteCommand(map[cmd.toLowerCase()] ?? map[cmd], arg);
+        onExecuteCommand(matched, arg);
         return;
       }
     }
 
     setSending(true);
     setSlashForced(false);
-    setMentionForced(false);
+    setBrainMenuOpen(false);
     setExpandedEditor(false);
     try {
-      if (moderatorStatus.running) {
-        await onInterject(trimmed, forceInterject ? "force" : "gentle");
-      } else if (mode === "captain") {
-        await onStartCaptain(trimmed);
-      } else if (mode === "race") {
+      if (raceMode) {
         await onStartRace(trimmed);
+        setRaceMode(false);
+      } else if (consultBrainId) {
+        await onSend(trimmed, { targetAgentId: consultBrainId, includeDiff });
+        setConsultBrainId(null);
+        setIncludeDiff(false);
+      } else if (hasRunningMessage) {
+        await onSteer(trimmed);
       } else {
         await onSend(trimmed);
       }
       setText("");
-      setPrePolishText(null);
     } catch {
-      // Error toast already surfaced by caller; preserve user's draft text
+      // Error toast surfaced by caller; preserve user's draft
     } finally {
       setSending(false);
     }
@@ -365,38 +290,14 @@ export function Composer({
       }
     }
 
-    if (mentionOptions.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMenuIdx((i) => (i + 1) % mentionOptions.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMenuIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
-        return;
-      }
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        handlePickMention(mentionOptions[menuIdx] ?? mentionOptions[0]);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setMentionForced(false);
-        setText((prev) => prev.replace(/@([^\s@]*)$/, ""));
-        return;
-      }
-    }
-
     const isTouch = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
     if (!isTouch && e.key === "Enter") {
       if (sendShortcut === "ctrl_enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        void submit(false);
+        void submit();
       } else if (sendShortcut === "enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        void submit(false);
+        void submit();
       }
     }
   };
@@ -413,15 +314,23 @@ export function Composer({
 
   const placeholder = voice.listening
     ? "正在听你说话…"
-    : moderatorStatus.running
-      ? "随时输入插话…"
-      : mode === "captain"
-        ? "把目标交给主理人…"
-        : mode === "race"
-          ? "输入需求，让豆包和 WorkBuddy 在双沙箱同时赛马并自动实测打分…"
-          : "说点什么…（/ 技能 · @ 点名）";
+    : steerActive
+      ? "输入纠偏或补充要求，按回车立即插话微调…"
+      : activeBrain
+        ? `向 ${activeBrain.name} 咨询方案或分析已上传文档（纯只读不改文件）…`
+        : raceMode
+          ? "输入需求，让豆包与 WorkBuddy 在双沙箱同时实现并自动实测打分…"
+          : `直接交给 ${primaryWorkerName} 干活，拖入文档自动解析，输入 / 调技能…`;
 
-  const hasAttachments = Boolean(activeSkill) || uploadingFiles.length > 0 || pendingUploads.length > 0;
+  const hasTopStrip =
+    Boolean(activeBrain) ||
+    raceMode ||
+    Boolean(quoteMessage) ||
+    Boolean(activeSkill) ||
+    uploadingFiles.length > 0 ||
+    pendingUploads.length > 0;
+
+  const canSubmit = Boolean(text.trim() || pendingUploads.length > 0) && !sending;
 
   const composerCard = (
     <div
@@ -429,63 +338,202 @@ export function Composer({
         expandedEditor ? "h-full" : ""
       }`}
       style={{
-        borderColor: moderatorStatus.running || mode !== "chat" ? "var(--hub-accent)" : "var(--hub-border)",
+        borderColor: activeBrain
+          ? "var(--hub-emerald)"
+          : raceMode || steerActive
+            ? "var(--hub-accent)"
+            : "var(--hub-border)",
         background: "var(--hub-surface)",
         boxShadow: "var(--hub-shadow-card)",
       }}
     >
-      {/* Inline Attachment & Active Skill Strip INSIDE card top (instant 0ms visibility on mobile & desktop!) */}
-      {hasAttachments && (
+      {/* Top context strip: Foreign Brain Consult Banner / Race Mode Banner / Quote / Pending Attachments */}
+      {hasTopStrip && (
         <div
-          className="flex flex-wrap items-center gap-1.5 border-b px-3 py-2"
+          className="space-y-1.5 border-b px-3 py-2"
           style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}
         >
-          {activeSkill && (
-            <span
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-              style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
+          {/* Active Foreign Brain Consult Banner */}
+          {activeBrain && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11.5px]"
+              style={{
+                borderColor: "rgba(16, 185, 129, 0.35)",
+                background: "var(--hub-emerald-soft)",
+                color: "var(--hub-text)",
+              }}
             >
-              技能：/{activeSkill.name}
-              <button type="button" onClick={() => onSelectSkill(null)}>
-                <X size={11} />
-              </button>
-            </span>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <AgentBrandIcon id={activeBrain.id} size={16} />
+                <span className="font-medium">
+                  💡 本次向 {activeBrain.name} 提问（纯只读外脑 · 自动附带已解析资料）
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-1 text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
+                  <input
+                    type="checkbox"
+                    checked={includeDiff}
+                    onChange={(e) => setIncludeDiff(e.target.checked)}
+                  />
+                  <span>附带当前 Git Diff</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConsultBrainId(null);
+                    setIncludeDiff(false);
+                  }}
+                  aria-label="取消外脑咨询"
+                  className="rounded p-0.5 hover:bg-black/10"
+                  style={{ color: "var(--hub-text-secondary)" }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
           )}
-          {uploadingFiles.map((item) => (
-            <span
-              key={item.tempId}
-              className="inline-flex max-w-[210px] items-center gap-1.5 rounded-xl border px-2 py-1 text-[11px]"
+
+          {/* Active Horse Race Mode Banner */}
+          {raceMode && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11.5px]"
+              style={{
+                borderColor: "rgba(47, 107, 255, 0.35)",
+                background: "var(--hub-accent-soft)",
+                color: "var(--hub-text)",
+              }}
+            >
+              <span className="font-medium">
+                🏁 双人赛马：豆包与 WorkBuddy 在独立 Git 沙箱同时实现并自动跑验证门禁打分
+              </span>
+              <button
+                type="button"
+                onClick={() => setRaceMode(false)}
+                aria-label="取消双人赛马"
+                className="rounded p-0.5 hover:bg-black/10"
+                style={{ color: "var(--hub-text-secondary)" }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {/* Quote preview */}
+          {quoteMessage && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-xl border-l-2 px-2.5 py-1 text-[11px]"
               style={{
                 borderColor: "var(--hub-accent)",
                 background: "var(--hub-surface)",
                 color: "var(--hub-text-secondary)",
               }}
             >
-              {item.previewUrl ? (
-                <img src={item.previewUrl} alt={item.name} className="h-4 w-4 shrink-0 rounded object-cover opacity-75" />
-              ) : (
-                <Loader2 size={12} className="shrink-0 animate-spin" style={{ color: "var(--hub-accent)" }} />
-              )}
-              <span className="truncate font-medium">{item.name}</span>
-              <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px]" style={{ color: "var(--hub-accent)" }}>
-                {item.previewUrl && <Loader2 size={10} className="animate-spin" />}
-                上传中
+              <span className="truncate">
+                引用 {quoteMessage.role === "user" ? "我" : agents.find((a) => a.id === quoteMessage.agentId)?.name ?? "AI"}：
+                {quoteMessage.content.replace(/\s+/g, " ").slice(0, 90)}
               </span>
-            </span>
-          ))}
-          {pendingUploads.map((up) => (
-            <AttachmentChip
-              key={up.id}
-              artifact={up}
-              variant="composer"
-              onPreview={onPreviewArtifact}
-              onRemove={onRemoveUpload}
-            />
-          ))}
+              <button
+                type="button"
+                onClick={onClearQuote}
+                className="shrink-0 rounded p-0.5 hover:bg-[var(--hub-surface-hover)]"
+                style={{ color: "var(--hub-text-muted)" }}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
+
+          {/* Active Skill & Attachment Chips */}
+          {(activeSkill || uploadingFiles.length > 0 || pendingUploads.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeSkill && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                  style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
+                >
+                  技能：/{activeSkill.name}
+                  <button type="button" onClick={() => onSelectSkill(null)}>
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
+              {uploadingFiles.map((item) => (
+                <span
+                  key={item.tempId}
+                  className="inline-flex max-w-[220px] items-center gap-1.5 rounded-xl border px-2 py-1 text-[11px]"
+                  style={{
+                    borderColor: "var(--hub-accent)",
+                    background: "var(--hub-surface)",
+                    color: "var(--hub-text-secondary)",
+                  }}
+                >
+                  {item.previewUrl ? (
+                    <img src={item.previewUrl} alt={item.name} className="h-4 w-4 shrink-0 rounded object-cover opacity-75" />
+                  ) : (
+                    <Loader2 size={12} className="shrink-0 animate-spin" style={{ color: "var(--hub-accent)" }} />
+                  )}
+                  <span className="truncate font-medium">{item.name}</span>
+                  <span className="shrink-0 text-[10px]" style={{ color: "var(--hub-accent)" }}>
+                    上传解析中…
+                  </span>
+                </span>
+              ))}
+              {pendingUploads.map((item) => (
+                <AttachmentChip
+                  key={item.artifact.id}
+                  artifact={item.artifact}
+                  parseMeta={item.parseMeta}
+                  variant="composer"
+                  onPreview={onPreviewArtifact}
+                  onRemove={onRemoveUpload}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Upper Layer: Compact auto-growing editor + top-right expand toggle */}
+      {/* Voice listening banner */}
+      {voice.listening && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px]"
+          style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-danger-soft)", color: "var(--hub-danger)" }}
+        >
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-3 items-center gap-0.5">
+              <span className="hub-voice-bar h-full w-0.5 rounded-full bg-current" />
+              <span className="hub-voice-bar h-full w-0.5 rounded-full bg-current [animation-delay:140ms]" />
+              <span className="hub-voice-bar h-full w-0.5 rounded-full bg-current [animation-delay:280ms]" />
+            </span>
+            <span className="font-medium">
+              {voice.autoSendPending ? "停顿自动发送中…" : voice.interimText ? `识别中：${voice.interimText}` : "正在收音（Alt+V 停止）"}
+            </span>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-1 text-[10.5px]" style={{ color: "var(--hub-text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={voice.autoSend}
+              onChange={(e) => voice.setAutoSend(e.target.checked)}
+            />
+            <span>停顿自动发</span>
+          </label>
+        </div>
+      )}
+
+      {voice.error && (
+        <div
+          className="flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px]"
+          style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
+        >
+          <span>{voice.error}</span>
+          <button type="button" onClick={voice.clearError} className="rounded p-0.5">
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      {/* Upper Layer: Sleek 1-line auto-growing editor + subtle expand icon */}
       <div className={`relative flex ${expandedEditor ? "min-h-0 flex-1" : ""}`}>
         <textarea
           ref={areaRef}
@@ -493,13 +541,12 @@ export function Composer({
           value={text}
           onChange={(e) => {
             setText(e.target.value);
-            if (prePolishText !== null) setPrePolishText(null);
             if (!e.target.value.startsWith("/")) setSlashForced(false);
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder={placeholder}
-          className={`w-full resize-none bg-transparent px-3.5 pt-2 pb-1.5 pr-11 text-[15px] leading-snug outline-none placeholder:text-[var(--hub-text-muted)] sm:pr-20 md:text-[14px] ${
+          className={`w-full resize-none bg-transparent px-3.5 pt-2.5 pb-2 pr-10 text-[15px] leading-snug outline-none placeholder:text-[var(--hub-text-muted)] md:text-[14px] ${
             expandedEditor ? "h-full" : "min-h-[38px]"
           }`}
         />
@@ -507,25 +554,23 @@ export function Composer({
           type="button"
           onClick={() => {
             setSlashForced(false);
-            setMentionForced(false);
-            setPolishMenuOpen(false);
+            setBrainMenuOpen(false);
             setExpandedEditor((v) => !v);
           }}
-          title={expandedEditor ? "收起编辑器" : "放大长文编辑"}
-          className="absolute right-2 top-1.5 inline-flex items-center gap-1 rounded-lg border px-1.5 py-1 text-[11px] transition-colors hover:bg-[var(--hub-surface-hover)]"
-          style={{ borderColor: "var(--hub-border-subtle)", color: "var(--hub-text-muted)", background: "var(--hub-surface-soft)" }}
+          title={expandedEditor ? "收起输入框" : "放大编辑长需求"}
+          className="absolute right-2 top-2 rounded-lg p-1 transition-colors hover:bg-[var(--hub-surface-hover)]"
+          style={{ color: "var(--hub-text-muted)" }}
         >
-          {expandedEditor ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
-          <span className="hidden sm:inline">{expandedEditor ? "收起" : "放大"}</span>
+          {expandedEditor ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
         </button>
       </div>
 
-      {/* Lower Layer: Container-aware Command Toolbar (single row on >=620px box, cleanly wraps when right preview narrows chat) */}
+      {/* Bottom Toolbar (@container responsive) */}
       <div
-        className="flex flex-wrap items-center justify-between gap-1 border-t px-2 py-1.5 @[620px]:flex-nowrap"
+        className="flex flex-wrap items-center justify-between gap-1.5 border-t px-2.5 py-1.5 @[520px]:flex-nowrap"
         style={{ borderColor: "var(--hub-border-subtle)" }}
       >
-        {/* Left: Attach + Slash + Mention + Mode Switcher */}
+        {/* Left: [📎 附件] [/ 技能] [💡 问外脑] [🏁 双人赛马] */}
         <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
           <input
             ref={fileRef}
@@ -540,554 +585,268 @@ export function Composer({
               }, 0);
             }}
           />
+
           <button
             type="button"
             onClick={() => fileRef.current?.click()}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{ color: "var(--hub-text-secondary)" }}
-            title="上传附件或截图"
+            title="上传附件（Office / PDF / 图片 / 代码）"
           >
             <Paperclip size={14} />
-            <span className="hidden lg:inline">附件</span>
+            <span className="hidden @[480px]:inline">附件</span>
           </button>
 
           <button
             type="button"
             onClick={() => {
-              setMentionForced(false);
-              setPolishMenuOpen(false);
+              setBrainMenuOpen(false);
               setSlashForced((v) => !v);
               areaRef.current?.focus();
             }}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{
               color: slashForced || slashMatch !== null ? "var(--hub-accent)" : "var(--hub-text-secondary)",
               background: slashForced || slashMatch !== null ? "var(--hub-accent-soft)" : "transparent",
             }}
-            title="命令与本地技能 (/)"
+            title="工作台命令与本地技能 (/)"
           >
             <Slash size={13} />
-            <span className="hidden lg:inline">技能</span>
+            <span className="hidden @[480px]:inline">技能</span>
           </button>
 
+          {/* 💡 Consult Foreign Brain button (popover anchored to wrapper so 390px mobile never overflows!) */}
           <button
             type="button"
             onClick={() => {
               setSlashForced(false);
-              setPolishMenuOpen(false);
-              setMentionForced((v) => !v);
-              areaRef.current?.focus();
+              setBrainMenuOpen((v) => !v);
             }}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
-            style={{
-              color: mentionForced || mentionMatch !== null ? "var(--hub-accent)" : "var(--hub-text-secondary)",
-              background: mentionForced || mentionMatch !== null ? "var(--hub-accent-soft)" : "transparent",
-            }}
-            title="点名在线 AI 成员 (@)"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={
+              activeBrain || brainMenuOpen
+                ? { background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }
+                : { color: "var(--hub-text-secondary)" }
+            }
+            title="按需咨询国外免费网页外脑（纯只读 · 自动附带已解析资料）"
           >
-            <AtSign size={13} />
-            <span className="hidden lg:inline">成员</span>
+            <Lightbulb size={13} />
+            <span>{activeBrain ? `外脑:${activeBrain.name}` : "问外脑"}</span>
           </button>
 
-          <span className="mx-0.5 hidden h-4 w-px sm:inline-block" style={{ background: "var(--hub-border)" }} />
-
-          {/* Compact Single-Row 3-Segment Mode Switcher */}
-          <div className="inline-flex shrink-0 rounded-xl p-0.5 text-[11px]" style={{ background: "var(--hub-surface-soft)" }}>
-            {(
-              [
-                ["chat", "直聊", Zap, "自由并发直聊：多 AI 同时回复或 @点名"],
-                ["captain", "主理人", Crown, "主理人智能托管：自动拆单省额度执行与验收"],
-                ["race", "赛马", Flag, "双人赛马：豆包 + WorkBuddy 双沙箱同时写并实测打分"],
-              ] as const
-            ).map(([k, label, Icon, tip]) => {
-              const on = mode === k;
-              const activeBg = k === "race" ? "#059669" : "var(--hub-accent)";
-              const activeShadow =
-                k === "race" ? "0 1px 3px rgba(5,150,105,0.28)" : "0 1px 3px rgba(47,107,255,0.28)";
-              return (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => onModeChange(k)}
-                  title={tip}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium transition-all"
-                  style={
-                    on
-                      ? { background: activeBg, color: "#fff", boxShadow: activeShadow }
-                      : { color: "var(--hub-text-secondary)" }
-                  }
-                >
-                  <Icon size={11} />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </div>
+          {/* 🏁 Dual-Worker Horse Race toggle */}
+          <button
+            type="button"
+            onClick={() => {
+              setBrainMenuOpen(false);
+              setConsultBrainId(null);
+              setRaceMode((v) => !v);
+              areaRef.current?.focus();
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={
+              raceMode
+                ? { background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
+                : { color: "var(--hub-text-secondary)" }
+            }
+            title="双人赛马：豆包与 WorkBuddy 在独立 Git 沙箱同时实现并实测对比"
+          >
+            <Flag size={13} />
+            <span className="hidden @[400px]:inline">双人赛马</span>
+          </button>
         </div>
 
-        {/* Right: Member Model Picker Pill + Polish + Voice + Send (always single-row, fixed compact width) */}
-        <div className="flex shrink-0 items-center gap-1">
-          {activePickerAgent && !activePickerAgent.locked && activePickerAgent.power === "on" && (
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setModelPickerOpen((v) => !v)}
-                title="切换普通聊天 / 干活成员的模型"
-                className="inline-flex max-w-[132px] items-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
-                style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }}
-              >
-                <AgentBrandIcon id={activePickerAgent.id} size={15} />
-                <span className="truncate">
-                  {activePickerAgent.name} · {activePickerAgent.model || "默认"}
-                </span>
-                <ChevronDown size={12} className="shrink-0" style={{ color: "var(--hub-text-muted)" }} />
-              </button>
-              <ModelPickerPopover
-                open={modelPickerOpen}
-                onClose={() => setModelPickerOpen(false)}
-                agents={agents}
-                activeAgentId={activePickerAgent.id}
-                onSwitchAgent={setPickerAgentId}
-                modelsByAgent={modelsByAgent}
-                onLoadModels={onLoadModels}
-                onPickModel={onChangeModel}
-                onToggleFavorite={onToggleFavorite}
-                align="right"
-                placement="above"
-              />
-            </div>
-          )}
-
-          {moderatorStatus.running && (text.trim() || pendingUploads.length > 0) && (
-            <button
-              type="button"
-              disabled={sending}
-              onClick={() => void submit(true)}
-              title="立即打断当前发言并插话"
-              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-xl px-2 text-xs font-medium text-white disabled:opacity-45"
-              style={{ background: "var(--hub-warn)" }}
-            >
-              <Zap size={12} />
-              打断
-            </button>
-          )}
-
-          {prePolishText !== null && (
-            <button
-              type="button"
-              onClick={() => {
-                setText(prePolishText);
-                setPrePolishText(null);
-                areaRef.current?.focus();
-              }}
-              title="还原润色前的原文"
-              className="inline-flex h-8 items-center gap-1 rounded-xl border px-2 text-[11px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
-              style={{
-                borderColor: "var(--hub-border)",
-                background: "var(--hub-surface-soft)",
-                color: "var(--hub-text-secondary)",
-              }}
-            >
-              <RotateCcw size={11} />
-              <span className="hidden sm:inline">还原原文</span>
-            </button>
-          )}
-
-          {/* AI Polish Split Button (Doubao default + WorkBuddy warm fast / online AIs) */}
-          <div className="relative inline-flex items-center">
-            <button
-              type="button"
-              disabled={sending || polishing || !text.trim()}
-              onClick={() => void handlePolish()}
-              title={`使用 ${agents.find((a) => a.id === polishEngine)?.name ?? polishEngine} ${polishMode === "expand" ? "整理扩写需求" : "轻量语言润色"} (Alt+P)`}
-              className="inline-flex h-8 items-center gap-1 rounded-l-xl border border-r-0 px-2.5 text-xs font-medium transition-all hover:bg-[var(--hub-surface-hover)] disabled:opacity-40"
-              style={{
-                borderColor: polishing ? "#D97706" : "var(--hub-border)",
-                background: polishing ? "rgba(245, 158, 11, 0.14)" : "var(--hub-surface-soft)",
-                color: polishing ? "#B45309" : "var(--hub-text-secondary)",
-              }}
-            >
-              {polishing ? <Loader2 size={13} className="animate-spin" /> : polishMode === "expand" ? <Wand2 size={13} style={{ color: "#D97706" }} /> : <Sparkles size={13} style={{ color: "#D97706" }} />}
-              <span className="hidden sm:inline">{polishing ? "润色中…" : polishMode === "expand" ? "理需求" : "润色"}</span>
-            </button>
-            <button
-              type="button"
-              disabled={sending || polishing}
-              onClick={() => setPolishMenuOpen((v) => !v)}
-              title="切换润色模式与 AI 引擎（豆包默认 / WorkBuddy 热池极速）"
-              className="inline-flex h-8 items-center rounded-r-xl border px-1.5 transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-40"
-              style={{
-                borderColor: polishMenuOpen ? "#D97706" : "var(--hub-border)",
-                background: polishMenuOpen ? "rgba(245, 158, 11, 0.12)" : "var(--hub-surface-soft)",
-                color: "var(--hub-text-muted)",
-              }}
-            >
-              <ChevronDown size={11} />
-            </button>
-
-            {polishMenuOpen && (
-              <div
-                className="absolute right-0 bottom-full z-40 mb-2 w-60 rounded-2xl border p-2.5 text-xs"
-                style={{
-                  borderColor: "var(--hub-border)",
-                  background: "var(--hub-surface)",
-                  boxShadow: "var(--hub-shadow-popover)",
-                }}
-              >
-                <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
-                    润色模式（Alt+P）
-                  </span>
-                  <button type="button" onClick={() => setPolishMenuOpen(false)} style={{ color: "var(--hub-text-muted)" }}>
-                    <X size={12} />
-                  </button>
-                </div>
-                <div className="space-y-1">
-                  {(
-                    [
-                      ["clean", "✨ 轻润色纠错", "修语音同音错字与标点，保留原语气和 @点名"],
-                      ["expand", "🪄 扩写清晰需求", "把零散口述理成目标/现状/期望结构"],
-                    ] as const
-                  ).map(([m, label, desc]) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => {
-                        onChangePolishPrefs({ polishMode: m });
-                        if (text.trim()) void handlePolish(m, polishEngine);
-                        else setPolishMenuOpen(false);
-                      }}
-                      className="w-full rounded-xl border px-2.5 py-1.5 text-left transition-colors"
-                      style={
-                        polishMode === m
-                          ? { borderColor: "#D97706", background: "rgba(245,158,11,0.10)" }
-                          : { borderColor: "transparent", background: "var(--hub-surface-soft)" }
-                      }
-                    >
-                      <div className="font-medium">{label}</div>
-                      <div className="text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
-                        {desc}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-
-                <div className="mt-2.5 mb-1 flex items-center justify-between text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
-                  <span>润色引擎</span>
-                  <span className="font-normal text-[10px]">WorkBuddy ~4s · 豆包ACP ~9s</span>
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {agents
-                    .filter((a) => a.id === "doubao" || a.id === "workbuddy" || (!a.locked && a.power === "on"))
-                    .map((a) => {
-                      const picked = polishEngine === a.id;
-                      const isOn = !a.locked && a.power === "on";
-                      return (
-                        <button
-                          key={a.id}
-                          type="button"
-                          onClick={() => {
-                            onChangePolishPrefs({ polishEngine: a.id });
-                            setPolishMenuOpen(false);
-                          }}
-                          title={a.id === "workbuddy" ? "常驻热池，热身后仅需 3~4 秒（最快）" : a.id === "doubao" ? "豆包 ACP 常驻热池，约 8~10 秒" : undefined}
-                          className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
-                          style={
-                            picked
-                              ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
-                              : { borderColor: "var(--hub-border)", color: isOn ? "var(--hub-text-secondary)" : "var(--hub-text-muted)" }
-                          }
-                        >
-                          <AgentBrandIcon id={a.id} size={13} />
-                          <span>{a.name}{a.id === "workbuddy" ? " ⚡极速" : a.id === "doubao" ? " ⚡热池" : ""}</span>
-                          {!isOn && <span className="text-[9px] opacity-65">(关)</span>}
-                        </button>
-                      );
-                    })}
-                </div>
-              </div>
-            )}
-          </div>
-
+        {/* Right: [🎤 语音 (if supported)] + Primary Action ('发送' or '⚡ 插话微调' + '■ 停止') */}
+        <div className="flex shrink-0 items-center gap-1.5">
           {voice.supported && (
             <button
               type="button"
-              disabled={sending}
               onClick={voice.toggle}
-              title={voice.listening ? "停止语音输入 (Alt+V)" : "中文语音口述 (Alt+V)"}
-              className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition-all ${
-                voice.listening ? "animate-pulse" : "hover:bg-[var(--hub-surface-hover)]"
-              }`}
+              title={voice.listening ? "停止语音听写 (Alt+V)" : "语音听写输入 (Alt+V)"}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--hub-surface-hover)]"
               style={
                 voice.listening
-                  ? {
-                      borderColor: "var(--hub-danger)",
-                      background: "var(--hub-danger)",
-                      color: "#fff",
-                      boxShadow: "0 0 0 3px rgba(239,68,68,0.18)",
-                    }
-                  : {
-                      borderColor: "var(--hub-border)",
-                      background: "var(--hub-surface-soft)",
-                      color: "var(--hub-text-secondary)",
-                    }
+                  ? { background: "var(--hub-danger-soft)", color: "var(--hub-danger)" }
+                  : { color: "var(--hub-text-secondary)" }
               }
             >
-              {voice.listening ? <MicOff size={13} /> : <Mic size={13} />}
-              <span className="hidden sm:inline">{voice.listening ? "停止" : "语音"}</span>
+              {voice.listening ? <MicOff size={14} /> : <Mic size={14} />}
+              <span className="hidden @[560px]:inline">{voice.listening ? "停麦" : "语音"}</span>
             </button>
           )}
 
-          <button
-            type="button"
-            disabled={sending || (!text.trim() && pendingUploads.length === 0)}
-            onClick={() => void submit(false)}
-            title={sendShortcut === "ctrl_enter" ? "Ctrl+Enter 发送" : "Enter 发送（Shift+Enter 换行）"}
-            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-3 text-xs font-medium text-white transition-opacity disabled:opacity-35"
-            style={{ background: !moderatorStatus.running && mode === "race" ? "#059669" : "var(--hub-accent)" }}
-          >
-            <SendHorizontal size={13} />
-            <span className="hidden sm:inline">
-              {moderatorStatus.running
-                ? "插话"
-                : mode === "captain"
-                  ? "派单"
-                  : mode === "race"
-                    ? "开赛"
-                    : "发送"}
-            </span>
-          </button>
+          {steerActive ? (
+            <>
+              <button
+                type="button"
+                onClick={onStopRunning}
+                title="直接停止当前执行"
+                className="inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors hover:brightness-95"
+                style={{
+                  borderColor: "rgba(217, 45, 32, 0.35)",
+                  background: "var(--hub-danger-soft)",
+                  color: "var(--hub-danger)",
+                }}
+              >
+                <Square size={10} fill="currentColor" />
+                <span>停止</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canSubmit}
+                onClick={() => void submit()}
+                className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-opacity disabled:opacity-40"
+                style={{ background: "var(--hub-warn)" }}
+                title="打断当前跑偏输出，保留已完成改动并按新要求继续执行"
+              >
+                {sending ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
+                <span>插话微调</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={!canSubmit}
+              onClick={() => void submit()}
+              className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-opacity disabled:opacity-40"
+              style={{
+                background: activeBrain
+                  ? "var(--hub-emerald)"
+                  : raceMode
+                    ? "#059669"
+                    : "var(--hub-accent)",
+              }}
+            >
+              {sending ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : raceMode ? (
+                <Flag size={13} />
+              ) : (
+                <SendHorizontal size={13} />
+              )}
+              <span>
+                {raceMode ? "发起赛马" : activeBrain ? `问 ${activeBrain.name}` : "发送"}
+              </span>
+            </button>
+          )}
         </div>
       </div>
     </div>
   );
 
   return (
-    <>
-      <div
-        className="shrink-0 px-2.5 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-6"
-        style={{ background: "var(--hub-bg)" }}
-      >
-        <div ref={wrapRef} className="@container relative mx-auto w-full max-w-4xl">
-          {!expandedEditor && slashItems.length > 0 && (
-            <SlashMenu items={slashItems} selectedIndex={menuIdx} onSelect={handlePickSlash} />
-          )}
-          {!expandedEditor && mentionOptions.length > 0 && (
-            <MentionMenu options={mentionOptions} selectedIndex={menuIdx} onSelect={handlePickMention} />
-          )}
+    <div
+      ref={wrapRef}
+      className="relative z-10 shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6"
+    >
+      <div className="@container relative mx-auto w-full max-w-4xl">
+        {!expandedEditor && slashItems.length > 0 && (
+          <SlashMenu items={slashItems} selectedIndex={menuIdx} onSelect={handlePickSlash} />
+        )}
 
-          {voice.listening && (
-            <div
-              className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs"
-              style={{
-                borderColor: "rgba(239,68,68,0.35)",
-                background: "rgba(239,68,68,0.08)",
-                color: "var(--hub-text)",
-              }}
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="inline-flex h-3.5 items-center gap-0.5" aria-hidden="true">
-                  {[0, 120, 240, 90].map((delayMs, i) => (
-                    <span
-                      key={i}
-                      className="hub-voice-bar inline-block h-3.5 w-[2.5px] rounded-full"
-                      style={{ background: "var(--hub-danger)", animationDelay: `${delayMs}ms` }}
-                    />
-                  ))}
-                </span>
-                <span className="font-medium" style={{ color: "var(--hub-danger)" }}>
-                  {voice.autoSendPending ? "停顿完毕，即将自动发送…" : "正在聆听（中文）"}
-                </span>
-                {voice.interimText ? (
-                  <span className="truncate text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
-                    「{voice.interimText}」
-                  </span>
-                ) : (
-                  <span className="hidden truncate text-[11px] sm:inline" style={{ color: "var(--hub-text-muted)" }}>
-                    说「艾特豆包 / Gemini / Grok」可自动点名 · Alt+V 结束
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5">
-                {voice.autoSendPending && (
-                  <button
-                    type="button"
-                    onClick={voice.clearAutoSendTimer}
-                    className="rounded-lg border px-2 py-0.5 text-[11px] font-medium"
-                    style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
-                  >
-                    取消自动发
-                  </button>
-                )}
-                <label
-                  className="inline-flex cursor-pointer select-none items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px]"
-                  style={{
-                    borderColor: voice.autoPolish ? "#D97706" : "var(--hub-border)",
-                    background: voice.autoPolish ? "rgba(245,158,11,0.12)" : "var(--hub-surface)",
-                    color: voice.autoPolish ? "#B45309" : "var(--hub-text-secondary)",
-                  }}
-                  title="说完后自动修正语速过快、口吃与同音错字，润色完留在框里给你微调再发"
-                >
-                  <input
-                    type="checkbox"
-                    checked={voice.autoPolish}
-                    onChange={(e) => voice.setAutoPolish(e.target.checked)}
-                    className="h-3 w-3 accent-amber-600"
-                  />
-                  说完自动润色
-                </label>
-                <label
-                  className="inline-flex cursor-pointer select-none items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px]"
-                  style={{
-                    borderColor: voice.autoSend ? "var(--hub-accent)" : "var(--hub-border)",
-                    background: voice.autoSend ? "var(--hub-accent-soft)" : "var(--hub-surface)",
-                    color: voice.autoSend ? "var(--hub-accent)" : "var(--hub-text-secondary)",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={voice.autoSend}
-                    onChange={(e) => voice.setAutoSend(e.target.checked)}
-                    className="h-3 w-3 accent-[var(--hub-accent)]"
-                  />
-                  说完自动发
-                </label>
-                {text && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      voice.stop({ triggerPolish: false });
-                      setText("");
+        {brainMenuOpen && !expandedEditor && (
+          <div
+            data-hub-popover="brain-picker"
+            className="absolute bottom-full left-0 right-0 z-40 mb-2 rounded-2xl border p-2 text-xs sm:right-auto sm:w-80"
+            style={{
+              borderColor: "var(--hub-border)",
+              background: "var(--hub-surface)",
+              boxShadow: "var(--hub-shadow-popover)",
+            }}
+          >
+            <div className="mb-1.5 flex items-center justify-between px-1.5">
+              <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text)" }}>
+                💡 选择国外外脑（纯只读顾问）
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setBrainMenuOpen(false);
+                  onOpenPower();
+                }}
+                className="text-[10.5px] font-medium hover:underline"
+                style={{ color: "var(--hub-accent)" }}
+              >
+                电源管理
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              {foreignBrains.map((brain) => {
+                const isOn = !brain.locked && brain.power === "on";
+                const tabOpen = openTabsSet.has(brain.id);
+                const picked = consultBrainId === brain.id;
+                return (
+                  <div
+                    key={brain.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 transition-colors"
+                    style={{
+                      borderColor: picked ? "var(--hub-emerald)" : "var(--hub-border-subtle)",
+                      background: picked ? "var(--hub-emerald-soft)" : "var(--hub-surface-soft)",
                     }}
-                    className="rounded-lg px-2 py-0.5 text-[11px] hover:bg-black/5"
-                    style={{ color: "var(--hub-text-muted)" }}
                   >
-                    清空
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => voice.stop({ triggerPolish: true })}
-                  className="rounded-lg px-2 py-0.5 text-[11px] font-semibold"
-                  style={{ color: "var(--hub-danger)" }}
-                >
-                  完成
-                </button>
-              </div>
+                    <button
+                      type="button"
+                      disabled={!isOn}
+                      onClick={() => {
+                        setConsultBrainId(picked ? null : brain.id);
+                        setRaceMode(false);
+                        setBrainMenuOpen(false);
+                        areaRef.current?.focus();
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      <AgentBrandIcon id={brain.id} size={22} />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold">
+                          <span>{brain.name}</span>
+                          {picked && <CheckCircle2 size={12} style={{ color: "var(--hub-emerald)" }} />}
+                        </div>
+                        <div className="text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
+                          {brain.locked
+                            ? "已锁定 · 请先在扩展桥解锁"
+                            : !isOn
+                              ? "已断电 · 核验 IP 后手动开启"
+                              : tabOpen
+                                ? "在线 · 网页标签就绪"
+                                : "已通电 · 待开网页标签"}
+                        </div>
+                      </div>
+                    </button>
+
+                    {!isOn && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBrainMenuOpen(false);
+                          onOpenPower();
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-medium hover:bg-[var(--hub-surface-hover)]"
+                        style={{
+                          borderColor: "var(--hub-border)",
+                          background: "var(--hub-surface)",
+                          color: "var(--hub-accent)",
+                        }}
+                      >
+                        {brain.locked ? <Lock size={10} /> : <Zap size={10} />}
+                        {brain.locked ? "去解锁" : "去通电"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          )}
-
-          {voice.error && !voice.listening && (
-            <div
-              className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs"
-              style={{
-                borderColor: "rgba(239,68,68,0.3)",
-                background: "rgba(239,68,68,0.06)",
-                color: "var(--hub-danger)",
-              }}
-            >
-              <span>🎤 {voice.error}</span>
-              <button type="button" onClick={voice.clearError}>
-                <X size={13} />
-              </button>
-            </div>
-          )}
-
-          {moderatorStatus.running && (
-            <div
-              className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs"
-              style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
-            >
-              <span className="flex items-center gap-2 font-medium">
-                <span className="h-2 w-2 animate-pulse rounded-full bg-current" />
-                {moderatorStatus.phase === "concluding"
-                  ? "主理人正在生成会后总结…"
-                  : moderatorStatus.phase === "checking"
-                    ? `主理人静默旁听研判中（第 ${moderatorStatus.round} 轮）· 偏题时自动牵引`
-                    : `自由交锋中（第 ${moderatorStatus.round} 轮）· 输入即可随时插话`}
-              </span>
-              <div className="flex items-center gap-1.5">
-                {moderatorStatus.phase !== "concluding" && (
-                  <button
-                    type="button"
-                    onClick={onConcludeModerator}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:bg-black/5"
-                    style={{ color: "var(--hub-accent)" }}
-                    title="立刻结束讨论并让主理人输出会后总结"
-                  >
-                    <CheckCircle2 size={11} />
-                    会后总结
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={onStopModerator}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:bg-black/5"
-                  style={{ color: "var(--hub-danger)" }}
-                >
-                  <Square size={10} fill="currentColor" />
-                  停止
-                </button>
-              </div>
-            </div>
-          )}
-
-          {quoteMessage && (
-            <div
-              className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs"
-              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
-            >
-              <span className="truncate" style={{ color: "var(--hub-text-secondary)" }}>
-                引用：{quoteMessage.content.slice(0, 90)}
-              </span>
-              <button type="button" onClick={onClearQuote} style={{ color: "var(--hub-text-muted)" }}>
-                <X size={13} />
-              </button>
-            </div>
-          )}
-
-          {polishing && !voice.listening && (
-            <div
-              className="mb-1.5 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs"
-              style={{
-                borderColor: "var(--hub-warn)",
-                background: "var(--hub-warn-soft)",
-                color: "var(--hub-warn)",
-              }}
-            >
-              <Loader2 size={13} className="animate-spin" />
-              <span>
-                正在用 {agents.find((a) => a.id === polishEngine)?.name ?? polishEngine} 自动润色你的表达，润色完留在框里给你微调…
-              </span>
-            </div>
-          )}
-
-          {!expandedEditor && composerCard}
-        </div>
-      </div>
-
-      {/* Fullscreen Long-Prompt Editor Modal */}
-      {expandedEditor && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
-          onClick={() => {
-            setSlashForced(false);
-            setMentionForced(false);
-            setPolishMenuOpen(false);
-            setExpandedEditor(false);
-          }}
-        >
-          <div className="@container relative h-[75vh] w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
-            {slashItems.length > 0 && (
-              <SlashMenu items={slashItems} selectedIndex={menuIdx} onSelect={handlePickSlash} />
-            )}
-            {mentionOptions.length > 0 && (
-              <MentionMenu options={mentionOptions} selectedIndex={menuIdx} onSelect={handlePickMention} />
-            )}
-            {composerCard}
           </div>
-        </div>
-      )}
-    </>
+        )}
+
+        {expandedEditor ? (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px] md:p-8">
+            <div className="relative h-[78vh] w-full max-w-3xl">{composerCard}</div>
+          </div>
+        ) : (
+          composerCard
+        )}
+      </div>
+    </div>
   );
 }

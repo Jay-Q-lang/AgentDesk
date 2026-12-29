@@ -62,15 +62,15 @@ function phaseMeta(phase: HorseRaceRun["phase"]): {
       return {
         label: "跑自动实测门禁中…",
         active: true,
-        bg: "rgba(245, 158, 11, 0.14)",
-        color: "#B45309",
+        bg: "var(--hub-warn-soft)",
+        color: "var(--hub-warn)",
       };
     case "judging":
       return {
         label: "裁判打分评审中…",
         active: true,
-        bg: "rgba(245, 158, 11, 0.14)",
-        color: "#B45309",
+        bg: "var(--hub-warn-soft)",
+        color: "var(--hub-warn)",
       };
     case "concluded":
       return {
@@ -108,7 +108,7 @@ function scoreTone(score: number): { bg: string; color: string } {
     return { bg: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" };
   }
   if (score >= 60) {
-    return { bg: "rgba(245, 158, 11, 0.15)", color: "#B45309" };
+    return { bg: "var(--hub-warn-soft)", color: "var(--hub-warn)" };
   }
   return { bg: "var(--hub-danger-soft)", color: "var(--hub-danger)" };
 }
@@ -204,11 +204,12 @@ export function HorseRaceCard({
           </span>
           <span
             className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-            style={{ background: "rgba(245, 158, 11, 0.14)", color: "#B45309" }}
+            style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
           >
             <Scale size={11} />
-            裁判：{agentName(race.judgeAgentId)}
-            {race.judgeModel ? ` · ${race.judgeModel}` : ""}
+            {race.judgeAgentId
+              ? `裁判：${agentName(race.judgeAgentId)}${race.judgeModel ? ` · ${race.judgeModel}` : ""}`
+              : "⚖️ 门禁与实测客观判定"}
           </span>
         </div>
 
@@ -283,8 +284,8 @@ export function HorseRaceCard({
                             <span
                               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
                               style={{
-                                background: "rgba(245, 158, 11, 0.18)",
-                                color: "#B45309",
+                                background: "var(--hub-warn-soft)",
+                                color: "var(--hub-warn)",
                               }}
                             >
                               <Trophy size={10} />
@@ -312,7 +313,7 @@ export function HorseRaceCard({
                       <span
                         title={`独立 Git 沙箱分支：${racer.branch}`}
                         className="inline-flex max-w-full items-center gap-1 truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium"
-                        style={{ background: "rgba(16, 185, 129, 0.12)", color: "#047857" }}
+                        style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
                       >
                         <GitBranch size={10} className="shrink-0" />
                         <span className="truncate">🌿 {racer.branch}</span>
@@ -455,7 +456,7 @@ export function HorseRaceCard({
                         <div
                           key={`con-${idx}`}
                           className="flex items-start gap-1.5"
-                          style={{ color: "#B45309" }}
+                          style={{ color: "var(--hub-warn)" }}
                         >
                           <span className="mt-0.5 shrink-0 text-[10px] leading-none">●</span>
                           <span>{con}</span>
@@ -522,10 +523,10 @@ export function HorseRaceCard({
             className="rounded-xl border px-3.5 py-2.5 text-xs"
             style={{
               borderColor: "rgba(245, 158, 11, 0.35)",
-              background: "rgba(245, 158, 11, 0.08)",
+              background: "var(--hub-warn-soft)",
             }}
           >
-            <div className="flex items-center gap-1.5 font-semibold" style={{ color: "#B45309" }}>
+            <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--hub-warn)" }}>
               <Trophy size={13} />
               <span>裁判结论：{race.verdict.summary}</span>
             </div>

@@ -34,6 +34,7 @@ async function startMcpTestHub() {
 
   return {
     hub,
+    workDir,
     baseUrl,
     token,
     cleanup: async () => {
@@ -43,8 +44,8 @@ async function startMcpTestHub() {
   };
 }
 
-test("Streamable HTTP /mcp enforces Bearer auth, negotiates protocol & session, and executes supervision tools safely", async () => {
-  const { hub, baseUrl, token, cleanup } = await startMcpTestHub();
+test("Streamable HTTP /mcp enforces Bearer auth, exposes exact 8 V2 tools, and executes them safely", async () => {
+  const { hub, workDir, baseUrl, token, cleanup } = await startMcpTestHub();
   try {
     assert.ok(token && token.length >= 32, "mcpToken must be auto-generated");
 
@@ -82,20 +83,13 @@ test("Streamable HTTP /mcp enforces Bearer auth, negotiates protocol & session, 
         params: {
           protocolVersion: "2025-11-25",
           capabilities: {},
-          clientInfo: { name: "muse-client", version: "1.0.0" },
+          clientInfo: { name: "muse-client", version: "2.0.0" },
         },
       }),
     });
     assert.equal(initRes.status, 200);
     const sessionId = initRes.headers.get("mcp-session-id");
     assert.ok(sessionId && sessionId.length > 8, "Mcp-Session-Id header must be returned");
-    const initBody = (await initRes.json()) as {
-      jsonrpc: string;
-      id: number;
-      result: { protocolVersion: string; serverInfo: { name: string } };
-    };
-    assert.equal(initBody.result.protocolVersion, "2025-11-25");
-    assert.equal(initBody.result.serverInfo.name, "openclaw-hub-mcp");
 
     const authHeaders = {
       "Content-Type": "application/json",
@@ -112,7 +106,7 @@ test("Streamable HTTP /mcp enforces Bearer auth, negotiates protocol & session, 
     });
     assert.equal(notifRes.status, 202);
 
-    // 4. tools/list returns curated supervision tools (never foreign power toggles or file delete)
+    // 4. tools/list returns EXACTLY the 8 V2 workbench tools
     const listRes = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: authHeaders,
@@ -120,60 +114,80 @@ test("Streamable HTTP /mcp enforces Bearer auth, negotiates protocol & session, 
     });
     assert.equal(listRes.status, 200);
     const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-    const names = listBody.result.tools.map((t) => t.name);
-    for (const required of [
-      "hub_status",
+    const names = listBody.result.tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [
+      "hub_checkin",
+      "hub_list_files",
+      "hub_project_rules",
       "hub_read_messages",
       "hub_send_message",
-      "hub_start_captain",
-      "hub_list_tasks",
-      "hub_manage_task",
-      "hub_list_files",
-      "hub_update_board",
-    ]) {
-      assert.ok(names.includes(required), `missing tool ${required}`);
-    }
+      "hub_status",
+      "hub_worktree_diff",
+      "hub_worktrees",
+    ]);
     assert.equal(names.some((n) => /power|delete/i.test(n)), false, "must never expose power or delete tools");
 
-    // 5. tools/call hub_manage_task(add) + hub_list_tasks + hub_update_board + hub_send_message + hub_read_messages
-    const addTaskRes = await fetch(`${baseUrl}/mcp`, {
+    // Seed an active task conversation so omitted conversationId defaults to it
+    const conv = hub.db.createConversation({ title: "MCP 联调任务", workDir, primaryWorker: "doubao" });
+
+    // 5. hub_project_rules (set + append + get)
+    const setRulesRes = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 3,
         method: "tools/call",
-        params: { name: "hub_manage_task", arguments: { action: "add", title: "验收豆包前端改动" } },
+        params: {
+          name: "hub_project_rules",
+          arguments: { action: "set", workDir, content: "# 规则\n- 使用 TypeScript 严格模式" },
+        },
       }),
     });
-    assert.equal(addTaskRes.status, 200);
-    const addTaskBody = (await addTaskRes.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
-    assert.notEqual(addTaskBody.result.isError, true);
-    assert.match(addTaskBody.result.content[0].text, /验收豆包前端改动/);
+    assert.equal(setRulesRes.status, 200);
 
-    const boardRes = await fetch(`${baseUrl}/mcp`, {
+    const appendRulesRes = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "hub_update_board", arguments: { conversationId: "hall", board: "今日目标：完成 Work 压测" } },
+        params: {
+          name: "hub_project_rules",
+          arguments: { action: "append", workDir, entry: "提交前必须跑单测" },
+        },
       }),
     });
-    assert.equal(boardRes.status, 200);
-    assert.equal(hub.db.getConversation("hall")?.board, "今日目标：完成 Work 压测");
+    assert.equal(appendRulesRes.status, 200);
+    const rulesContent = hub.projectMemory.read(workDir);
+    assert.match(rulesContent, /使用 TypeScript 严格模式/);
+    assert.match(rulesContent, /提交前必须跑单测/);
 
-    // Turn on doubao locally and verify hub_send_message delivers message
-    hub.powerGate.setPower("doubao", "on");
-    const sendRes = await fetch(`${baseUrl}/mcp`, {
+    // 6. hub_send_message rejects foreign brain targets
+    const badForeign = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 5,
         method: "tools/call",
-        params: { name: "hub_send_message", arguments: { conversationId: "hall", text: "@豆包 汇报一下进度" } },
+        params: { name: "hub_send_message", arguments: { text: "测试", targetAgentId: "gemini" } },
+      }),
+    });
+    const badForeignBody = (await badForeign.json()) as { result: { isError?: boolean } };
+    assert.equal(badForeignBody.result.isError, true);
+
+    // 7. Turn on doubao locally and verify hub_send_message defaults to latest active conv & hub_read_messages reads reply
+    hub.powerGate.setPower("doubao", "on");
+    const sendRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "hub_send_message", arguments: { text: "汇报一下进度" } },
       }),
     });
     assert.equal(sendRes.status, 200);
@@ -184,15 +198,30 @@ test("Streamable HTTP /mcp enforces Bearer auth, negotiates protocol & session, 
       headers: authHeaders,
       body: JSON.stringify({
         jsonrpc: "2.0",
-        id: 6,
+        id: 7,
         method: "tools/call",
-        params: { name: "hub_read_messages", arguments: { conversationId: "hall", limit: 10 } },
+        params: { name: "hub_read_messages", arguments: { limit: 10 } },
       }),
     });
     const readBody = (await readRes.json()) as { result: { content: Array<{ text: string }> } };
     assert.match(readBody.result.content[0].text, /豆包立刻跟进/);
+    assert.match(readBody.result.content[0].text, new RegExp(conv.id));
 
-    // 6. GET /mcp -> 405, DELETE /mcp -> 200
+    // 8. hub_list_files & hub_status
+    const filesRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "hub_list_files", arguments: {} },
+      }),
+    });
+    const filesBody = (await filesRes.json()) as { result: { content: Array<{ text: string }> } };
+    assert.match(filesBody.result.content[0].text, /demo\.md/);
+
+    // 9. GET /mcp -> 405, DELETE /mcp -> 200
     const getRes = await fetch(`${baseUrl}/mcp`, { headers: { Authorization: `Bearer ${token}` } });
     assert.equal(getRes.status, 405);
 

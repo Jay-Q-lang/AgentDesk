@@ -99,7 +99,8 @@ test("HTTP Worktree API supports init-git, create sandbox, inspect diff, and mer
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    const initRes = await fetch(`${baseUrl}/api/conversations/hall/worktrees/init-git`, {
+    const conv = hub.db.createConversation({ title: "Worktree API 测试", workDir });
+    const initRes = await fetch(`${baseUrl}/api/conversations/${conv.id}/worktrees/init-git`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}",
@@ -108,7 +109,7 @@ test("HTTP Worktree API supports init-git, create sandbox, inspect diff, and mer
     const initData = (await initRes.json()) as { git: { isGitRepo: boolean } };
     assert.equal(initData.git.isGitRepo, true);
 
-    const createRes = await fetch(`${baseUrl}/api/conversations/hall/worktrees`, {
+    const createRes = await fetch(`${baseUrl}/api/conversations/${conv.id}/worktrees`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ agentId: "doubao", title: "api-test" }),

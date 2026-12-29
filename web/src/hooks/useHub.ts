@@ -3,20 +3,15 @@ import type {
   AgentConfig,
   AgentId,
   Artifact,
-  BotSuggestion,
-  BriefingSnapshot,
   Conversation,
   EgressIpInfo,
   HorseRaceRun,
   HubEvent,
-  LedgerTask,
-  Memory,
   Message,
   ModelListResult,
-  ModeratorStatus,
-  OrchestrationRun,
   Project,
   TaskRun,
+  TerminalSnapshot,
 } from "../../../server/types";
 import {
   api,
@@ -27,12 +22,75 @@ import {
   type NetworkInfo,
 } from "../api/client";
 
+const TERMINAL_RING_MAX_CHARS = 65_536;
+
 function sortConversations(list: Conversation[]): Conversation[] {
   return [...list].sort((a, b) => {
-    if (a.isHall !== b.isHall) return a.isHall ? -1 : 1;
     if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
     return b.updatedAt.localeCompare(a.updatedAt);
   });
+}
+
+function appendTerminalRing(prev: string, chunk: string): string {
+  const combined = prev + chunk;
+  if (combined.length <= TERMINAL_RING_MAX_CHARS) return combined;
+  const sliced = combined.slice(combined.length - TERMINAL_RING_MAX_CHARS);
+  const nl = sliced.indexOf("\n");
+  return nl >= 0 && nl < 256 ? sliced.slice(nl + 1) : sliced;
+}
+
+function isTerminalFinished(status: TerminalSnapshot["status"]): boolean {
+  return status === "exited" || status === "stopped" || status === "error";
+}
+
+function mergeTerminalSnapshot(
+  prev: TerminalSnapshot | undefined,
+  snap: TerminalSnapshot
+): TerminalSnapshot {
+  if (!prev) return snap;
+
+  // Do not regress an active or completed run back to an empty idle snapshot
+  if (snap.status === "idle" && !snap.startedAt && prev.status !== "idle") {
+    return prev;
+  }
+
+  // Strictly older run arriving late -> ignore
+  if (prev.startedAt && snap.startedAt && snap.startedAt < prev.startedAt) {
+    return prev;
+  }
+
+  // Strictly newer run -> replace cleanly
+  if (prev.startedAt && snap.startedAt && snap.startedAt > prev.startedAt) {
+    return snap;
+  }
+
+  // Synthetic placeholder created by terminal.output before first server snapshot
+  if (!prev.startedAt && snap.startedAt) {
+    const detectedUrls = Array.from(new Set([...prev.detectedUrls, ...snap.detectedUrls]));
+    return {
+      ...snap,
+      output: snap.output.length >= prev.output.length ? snap.output : prev.output,
+      detectedUrls,
+    };
+  }
+
+  // Same run (same startedAt): monotonic merge so late HTTP start response never overwrites newer SSE output/exit state
+  const keepFinishedStatus = isTerminalFinished(prev.status) && snap.status === "running";
+  const status = keepFinishedStatus ? prev.status : snap.status;
+  const exitCode = keepFinishedStatus ? prev.exitCode : (snap.exitCode ?? prev.exitCode);
+  const durationMs = keepFinishedStatus ? prev.durationMs : (snap.durationMs ?? prev.durationMs);
+  const output = snap.output.length >= prev.output.length ? snap.output : prev.output;
+  const detectedUrls = Array.from(new Set([...prev.detectedUrls, ...snap.detectedUrls]));
+
+  return {
+    ...prev,
+    ...snap,
+    status,
+    exitCode,
+    durationMs,
+    output,
+    detectedUrls,
+  };
 }
 
 export function useHub() {
@@ -49,19 +107,23 @@ export function useHub() {
   const [skills, setSkills] = useState<LocalSkill[]>([]);
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const conversationsRef = useRef<Conversation[]>([]);
+  conversationsRef.current = conversations;
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeId, setActiveId] = useState<string>(() => {
     try {
-      return sessionStorage.getItem("hub_active_conv_id") || "hall";
+      return sessionStorage.getItem("hub_active_conv_id") || "";
     } catch {
-      return "hall";
+      return "";
     }
   });
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
   useEffect(() => {
     try {
-      sessionStorage.setItem("hub_active_conv_id", activeId);
+      if (activeId) sessionStorage.setItem("hub_active_conv_id", activeId);
+      else sessionStorage.removeItem("hub_active_conv_id");
     } catch {
       /* ignore */
     }
@@ -69,21 +131,12 @@ export function useHub() {
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
-  const [memories, setMemories] = useState<Memory[]>([]);
   const [tasks, setTasks] = useState<TaskRun[]>([]);
-  const [ledgerTasks, setLedgerTasks] = useState<LedgerTask[]>([]);
-  const [briefing, setBriefing] = useState<BriefingSnapshot | null>(null);
-  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
-  const [orchestrations, setOrchestrations] = useState<OrchestrationRun[]>([]);
   const [races, setRaces] = useState<HorseRaceRun[]>([]);
-  const [botSuggestions, setBotSuggestions] = useState<BotSuggestion[]>([]);
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [worktreeTick, setWorktreeTick] = useState(0);
-  const [moderatorStatus, setModeratorStatus] = useState<ModeratorStatus>({
-    conversationId: "hall",
-    running: false,
-    round: 0,
-    maxRounds: 5,
-  });
+  const [projectMemoryTick, setProjectMemoryTick] = useState(0);
+  const [terminalByConv, setTerminalByConv] = useState<Record<string, TerminalSnapshot>>({});
 
   const [toast, setToast] = useState<{ text: string; sticky?: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -117,21 +170,28 @@ export function useHub() {
     };
   }, []);
 
-  const loadConversation = useCallback(async (id: string) => {
-    try {
-      const detail = await api.getConversation(id);
-      if (activeIdRef.current !== id) return;
-      setMessages(detail.messages);
-      setArtifacts(detail.artifacts);
-      setMemories(detail.memories);
-      setTasks(detail.tasks);
-      setOrchestrations(detail.orchestrations ?? []);
-      setRaces(detail.races ?? []);
-      setModeratorStatus(detail.moderatorStatus);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "加载会话失败");
-    }
-  }, [showToast]);
+  const loadConversation = useCallback(
+    async (id: string) => {
+      if (!id) {
+        setMessages([]);
+        setArtifacts([]);
+        setTasks([]);
+        setRaces([]);
+        return;
+      }
+      try {
+        const detail = await api.getConversation(id);
+        if (activeIdRef.current !== id) return;
+        setMessages(detail.messages);
+        setArtifacts(detail.artifacts);
+        setTasks(detail.tasks);
+        setRaces(detail.races ?? []);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "加载会话失败");
+      }
+    },
+    [showToast]
+  );
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -142,8 +202,24 @@ export function useHub() {
     }
   }, []);
 
+  const syncTerminalSnapshot = useCallback((snap: TerminalSnapshot) => {
+    setTerminalByConv((prev) => {
+      const merged = mergeTerminalSnapshot(prev[snap.conversationId], snap);
+      if (merged === prev[snap.conversationId]) return prev;
+      return { ...prev, [snap.conversationId]: merged };
+    });
+  }, []);
+
+  const clearTerminalOutput = useCallback((convId: string) => {
+    setTerminalByConv((prev) => {
+      const cur = prev[convId];
+      if (!cur) return prev;
+      return { ...prev, [convId]: { ...cur, output: "" } };
+    });
+  }, []);
+
   const bootstrap = useCallback(async () => {
-    const [aRes, cRes, pRes, sRes, nRes, skRes, bRes, lRes, brRes, sugRes] = await Promise.all([
+    const [aRes, cRes, pRes, sRes, nRes, skRes, bRes] = await Promise.all([
       api.listAgents(),
       api.listConversations(),
       api.listProjects(),
@@ -151,12 +227,17 @@ export function useHub() {
       api.networkInfo(),
       api.listSkills(),
       api.bridgeStatus(),
-      api.listLedger("all"),
-      api.getBriefing(),
-      api.listBotSuggestions({ status: "all" }).catch(() => ({ suggestions: [] })),
     ]);
     setAgents(aRes.agents);
-    const sorted = sortConversations(cRes.conversations);
+    let sorted = sortConversations(cRes.conversations);
+    if (sorted.length === 0) {
+      try {
+        const created = await api.createConversation({ title: "新任务" });
+        sorted = [created.conversation];
+      } catch {
+        /* leave empty if creation fails */
+      }
+    }
     setConversations(sorted);
     setProjects(pRes.projects);
     setSettings(sRes);
@@ -165,9 +246,6 @@ export function useHub() {
     if (nRes.lastEgressIp) setEgressIp(nRes.lastEgressIp);
     setSkills(skRes.skills);
     setBridgeInfo(bRes);
-    setLedgerTasks(lRes.items);
-    setBriefing(brRes.briefing);
-    setBotSuggestions(sugRes.suggestions);
     if (sRes.directLoopback) {
       void api
         .getAutostartStatus()
@@ -175,10 +253,14 @@ export function useHub() {
         .catch(() => {});
     }
 
-    const targetId = sorted.some((c) => c.id === activeIdRef.current) ? activeIdRef.current : sorted[0]?.id ?? "hall";
+    const targetId = sorted.some((c) => c.id === activeIdRef.current)
+      ? activeIdRef.current
+      : sorted[0]?.id ?? "";
     setActiveId(targetId);
     activeIdRef.current = targetId;
-    await loadConversation(targetId);
+    if (targetId) {
+      await loadConversation(targetId);
+    }
   }, [loadConversation]);
 
   const checkAuth = useCallback(async () => {
@@ -199,34 +281,20 @@ export function useHub() {
     void checkAuth();
   }, [checkAuth]);
 
-  // Clear unread tab title & refresh briefing after long away/sleep when user returns to browser tab
+  // Clear unread title indicator on return
   useEffect(() => {
     if (!authenticated) return;
-    let hiddenAt = 0;
-    const onVisibility = () => {
-      if (document.hidden) {
-        hiddenAt = Date.now();
-      } else {
-        if (document.title.startsWith("(●)")) document.title = "AI 协作室";
-        if (hiddenAt && Date.now() - hiddenAt >= 10 * 60_000) {
-          void Promise.all([api.listLedger("all"), api.getBriefing()])
-            .then(([l, b]) => {
-              setLedgerTasks(l.items);
-              setBriefing(b.briefing);
-            })
-            .catch(() => {});
-        }
-        hiddenAt = 0;
-      }
+    const clearTitle = () => {
+      if (document.title.startsWith("(●)")) document.title = "AgentDesk";
     };
-    const onFocus = () => {
-      if (document.title.startsWith("(●)")) document.title = "AI 协作室";
+    const onVisibility = () => {
+      if (!document.hidden) clearTitle();
     };
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", onFocus);
+    window.addEventListener("focus", clearTitle);
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("focus", clearTitle);
     };
   }, [authenticated]);
 
@@ -236,16 +304,18 @@ export function useHub() {
     let openedOnce = false;
     const es = new EventSource("/api/events");
     es.onopen = () => {
-      if (openedOnce) {
-        // Resync active conversation after mobile sleep / reconnect
+      if (openedOnce && activeIdRef.current) {
         void loadConversation(activeIdRef.current);
       }
       openedOnce = true;
     };
     es.onerror = () => {
-      void api.authStatus().then((st) => {
-        if (!st.authenticated) setAuthenticated(false);
-      }).catch(() => {});
+      void api
+        .authStatus()
+        .then((st) => {
+          if (!st.authenticated) setAuthenticated(false);
+        })
+        .catch(() => {});
     };
     es.onmessage = (ev) => {
       let parsed: HubEvent;
@@ -265,11 +335,19 @@ export function useHub() {
           return sortConversations(next);
         });
       } else if (parsed.type === "conversation.delete") {
-        setConversations((prev) => prev.filter((c) => c.id !== parsed.conversationId));
+        const remaining = conversationsRef.current.filter((c) => c.id !== parsed.conversationId);
+        setConversations(remaining);
+        setTerminalByConv((prev) => {
+          if (!(parsed.conversationId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[parsed.conversationId];
+          return copy;
+        });
         if (activeIdRef.current === parsed.conversationId) {
-          activeIdRef.current = "hall";
-          setActiveId("hall");
-          void loadConversation("hall");
+          const fallbackId = remaining[0]?.id ?? "";
+          activeIdRef.current = fallbackId;
+          setActiveId(fallbackId);
+          void loadConversation(fallbackId);
         }
       } else if (parsed.type === "message.upsert") {
         if (parsed.message.conversationId !== activeIdRef.current) return;
@@ -282,6 +360,10 @@ export function useHub() {
           }
           return [...prev, parsed.message];
         });
+        // Bump worktree tick when a domestic worker finishes editing files so main diff refreshes cleanly
+        if (parsed.message.role === "assistant" && parsed.message.status === "done") {
+          setWorktreeTick((n) => n + 1);
+        }
       } else if (parsed.type === "message.delta") {
         if (parsed.conversationId !== activeIdRef.current) return;
         setMessages((prev) =>
@@ -311,14 +393,7 @@ export function useHub() {
           return [parsed.artifact, ...prev];
         });
       } else if (parsed.type === "memory.changed") {
-        const reqConvId = activeIdRef.current;
-        if (parsed.conversationId && parsed.conversationId !== reqConvId) return;
-        void api
-          .getConversation(reqConvId)
-          .then((d) => {
-            if (activeIdRef.current === reqConvId) setMemories(d.memories);
-          })
-          .catch(() => {});
+        setProjectMemoryTick((n) => n + 1);
       } else if (parsed.type === "task.upsert") {
         if (parsed.task.conversationId !== activeIdRef.current) return;
         setTasks((prev) => {
@@ -329,20 +404,6 @@ export function useHub() {
             return copy;
           }
           return [parsed.task, ...prev];
-        });
-      } else if (parsed.type === "moderator.status") {
-        if (parsed.status.conversationId !== activeIdRef.current) return;
-        setModeratorStatus(parsed.status);
-      } else if (parsed.type === "orchestration.upsert") {
-        if (parsed.orchestration.conversationId !== activeIdRef.current) return;
-        setOrchestrations((prev) => {
-          const idx = prev.findIndex((o) => o.id === parsed.orchestration.id);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = parsed.orchestration;
-            return copy;
-          }
-          return [...prev, parsed.orchestration];
         });
       } else if (parsed.type === "race.upsert") {
         if (parsed.race.conversationId !== activeIdRef.current) return;
@@ -359,60 +420,36 @@ export function useHub() {
         if (parsed.worktree.conversationId === activeIdRef.current) {
           setWorktreeTick((n) => n + 1);
         }
-      } else if (parsed.type === "bot.suggestion.upsert") {
-        setBotSuggestions((prev) => {
-          const idx = prev.findIndex((s) => s.id === parsed.suggestion.id);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = parsed.suggestion;
-            return copy;
-          }
-          return [parsed.suggestion, ...prev];
-        });
-      } else if (parsed.type === "bot.suggestion.delete") {
-        setBotSuggestions((prev) => prev.filter((s) => s.id !== parsed.id));
       } else if (parsed.type === "bridge.changed") {
         setBridgeInfo((prev) => (prev ? { ...prev, ...parsed.status } : null));
-      } else if (parsed.type === "ledger.upsert") {
-        setLedgerTasks((prev) => {
-          const idx = prev.findIndex((t) => t.id === parsed.item.id);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = parsed.item;
-            return copy;
-          }
-          return [parsed.item, ...prev];
-        });
-      } else if (parsed.type === "ledger.delete") {
-        setLedgerTasks((prev) => prev.filter((t) => t.id !== parsed.id));
-      } else if (parsed.type === "briefing.updated") {
-        setBriefing(parsed.briefing);
-      } else if (parsed.type === "notify") {
-        if (document.hidden) {
-          document.title = `(●) ${parsed.title}`;
-          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-            try {
-              const n = new Notification(parsed.title, { body: parsed.body });
-              n.onclick = () => {
-                window.focus();
-                if (parsed.conversationId && parsed.conversationId !== activeIdRef.current) {
-                  activeIdRef.current = parsed.conversationId;
-                  setActiveId(parsed.conversationId);
-                  void loadConversation(parsed.conversationId);
-                }
-                n.close();
+      } else if (parsed.type === "terminal.output") {
+        setTerminalByConv((prev) => {
+          const existing = prev[parsed.conversationId];
+          const next: TerminalSnapshot = existing
+            ? { ...existing, output: appendTerminalRing(existing.output, parsed.chunk) }
+            : {
+                conversationId: parsed.conversationId,
+                status: "running",
+                command: null,
+                cwd: null,
+                output: appendTerminalRing("", parsed.chunk),
+                detectedUrls: [],
+                exitCode: null,
+                durationMs: null,
+                startedAt: null,
               };
-            } catch {
-              /* ignore */
-            }
-          }
-        } else {
-          showToast(`${parsed.title}：${parsed.body.slice(0, 80)}`, { sticky: true });
-        }
+          return { ...prev, [parsed.conversationId]: next };
+        });
+      } else if (parsed.type === "terminal.state") {
+        setTerminalByConv((prev) => {
+          const merged = mergeTerminalSnapshot(prev[parsed.snapshot.conversationId], parsed.snapshot);
+          if (merged === prev[parsed.snapshot.conversationId]) return prev;
+          return { ...prev, [parsed.snapshot.conversationId]: merged };
+        });
       }
     };
     return () => es.close();
-  }, [authenticated, loadConversation, showToast]);
+  }, [authenticated, loadConversation]);
 
   const selectConversation = useCallback(
     async (id: string) => {
@@ -422,6 +459,14 @@ export function useHub() {
     },
     [loadConversation]
   );
+
+  const upsertConversationLocal = useCallback((conv: Conversation) => {
+    setConversations((prev) => {
+      const exists = prev.some((c) => c.id === conv.id);
+      const next = exists ? prev.map((c) => (c.id === conv.id ? conv : c)) : [...prev, conv];
+      return sortConversations(next);
+    });
+  }, []);
 
   const loadModelsForAgent = useCallback(
     async (id: AgentId, refresh = false) => {
@@ -449,13 +494,8 @@ export function useHub() {
     }
   }, []);
 
-  const refreshBriefing = useCallback(async (useAiSummary = false) => {
-    const [b, l] = await Promise.all([api.refreshBriefing(useAiSummary), api.listLedger("all")]);
-    setBriefing(b.briefing);
-    setLedgerTasks(l.items);
-  }, []);
-
   const activeConversation = conversations.find((c) => c.id === activeId) ?? conversations[0] ?? null;
+  const activeTerminal = activeConversation ? terminalByConv[activeConversation.id] ?? null : null;
 
   return {
     authChecked,
@@ -481,21 +521,19 @@ export function useHub() {
     activeId,
     activeConversation,
     selectConversation,
+    upsertConversationLocal,
     messages,
     artifacts,
     setArtifacts,
-    memories,
     tasks,
-    ledgerTasks,
-    briefing,
+    races,
     autostart,
     setAutostart,
-    refreshBriefing,
-    orchestrations,
-    races,
-    botSuggestions,
     worktreeTick,
-    moderatorStatus,
+    projectMemoryTick,
+    activeTerminal,
+    syncTerminalSnapshot,
+    clearTerminalOutput,
     toast,
     showToast,
     dismissToast,

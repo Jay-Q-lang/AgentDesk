@@ -1,7 +1,7 @@
 {
-  "name": "AI 协作室",
-  "short_name": "AI 协作室",
-  "description": "纯本地可控多 AI 群聊与 Agent 协作工作台",
+  "name": "AgentDesk",
+  "short_name": "AgentDesk",
+  "description": "零付费极简本地 AI 干活工作台",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#F7F8FA",

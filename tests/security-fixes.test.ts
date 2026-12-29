@@ -64,7 +64,8 @@ test("Review #1 & #2: DEFAULT_WORK_DIR excludes data/hub and conversation workDi
     });
     assert.equal(bad1.status, 403);
 
-    const bad2 = await httpReq(port, "/api/conversations/hall", {
+    const conv = hub.db.createConversation({ title: "安全测试", workDir });
+    const bad2 = await httpReq(port, `/api/conversations/${conv.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ workDir: dataDir }),
@@ -111,13 +112,14 @@ test("Review #3: Powering off a running work_chat agent aborts it immediately", 
     adapterResolver: (id) => (id === "workbuddy" ? mockWb : null),
   });
   hub.powerGate.setPower("workbuddy", "on");
+  const conv = hub.db.createConversation({ title: "断电测试", workDir, primaryWorker: "workbuddy" });
   try {
-    const res = await hub.chatEngine.sendUserMessage("hall", { text: "@WorkBuddy 干活" });
+    const res = await hub.chatEngine.sendUserMessage(conv.id, { text: "干活" });
     await wbStarted;
     hub.powerGate.setPower("workbuddy", "off", () => hub.chatEngine.abortAgent("workbuddy"));
     await res.done;
     assert.equal(wbAborted, true);
-    const msgs = hub.db.listMessages("hall");
+    const msgs = hub.db.listMessages(conv.id);
     assert.equal(msgs.some((m) => m.agentId === "workbuddy" && m.status === "stopped"), true);
   } finally {
     await hub.close();
@@ -139,9 +141,10 @@ test("Review #4 & #5: HTML/SVG artifacts include sandbox CSP + nosniff; cross-or
   });
   await new Promise<void>((r) => hub.server.listen(0, "127.0.0.1", () => r()));
   const port = (hub.server.address() as AddressInfo).port;
+  const conv = hub.db.createConversation({ title: "CSP测试", workDir });
   try {
     const art = hub.db.insertArtifact({
-      conversationId: "hall",
+      conversationId: conv.id,
       path: htmlFile,
       name: "xss.html",
       mime: "text/html; charset=utf-8",
@@ -188,9 +191,10 @@ test("Review #7 & #8: preview-file rejects directories; updatePin rotates sessio
   });
   await new Promise<void>((r) => hub.server.listen(0, "127.0.0.1", () => r()));
   const port = (hub.server.address() as AddressInfo).port;
+  const conv = hub.db.createConversation({ title: "预览测试", workDir });
   try {
     // Directory preview must fail with 400 instead of crashing on EISDIR
-    const dirRes = await httpReq(port, "/api/conversations/hall/preview-file", {
+    const dirRes = await httpReq(port, `/api/conversations/${conv.id}/preview-file`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: workDir }),
@@ -248,7 +252,7 @@ test("Review #11: DoubaoAdapter does not retry after tool_use step was already e
   assert.equal(attempts, 1);
 });
 
-test("Review #16: Latest user message is not duplicated in concurrent agent prompts", async () => {
+test("Review #16: Latest user message is not duplicated in agent prompt", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-sec16-"));
   const workDir = path.join(dir, "workspace");
   fs.mkdirSync(workDir, { recursive: true });
@@ -271,13 +275,12 @@ test("Review #16: Latest user message is not duplicated in concurrent agent prom
   });
   hub.powerGate.setPower("doubao", "on");
   hub.powerGate.setPower("workbuddy", "on");
+  const conv = hub.db.createConversation({ title: "去重测试", workDir, primaryWorker: "doubao" });
   try {
-    const res = await hub.chatEngine.sendUserMessage("hall", { text: "@全体在线 唯一测试句XYZ" });
+    const res = await hub.chatEngine.sendUserMessage(conv.id, { text: "唯一测试句XYZ" });
     await res.done;
     const countInDoubao = (prompts.doubao.match(/唯一测试句XYZ/g) ?? []).length;
-    const countInWb = (prompts.workbuddy.match(/唯一测试句XYZ/g) ?? []).length;
     assert.equal(countInDoubao, 1);
-    assert.equal(countInWb, 1);
   } finally {
     await hub.close();
     fs.rmSync(dir, { recursive: true, force: true });

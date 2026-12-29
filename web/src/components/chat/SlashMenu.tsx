@@ -1,15 +1,4 @@
-import {
-  BookmarkPlus,
-  CheckSquare,
-  Cpu,
-  FolderKanban,
-  GitBranch,
-  Globe,
-  Mic,
-  Scissors,
-  Sparkles,
-  Wrench,
-} from "lucide-react";
+import { BookOpen, FolderOpen, GitBranch, Globe, Terminal, Wrench, Zap } from "lucide-react";
 import type { LocalSkill } from "../../api/client";
 
 export interface SlashItem {
@@ -22,15 +11,12 @@ export interface SlashItem {
 }
 
 export const BUILTIN_SLASH_COMMANDS: SlashItem[] = [
-  { id: "cmd:moderator", command: "/主理人", label: "/主理人", description: "开启多轮自主讨论模式（支持随时插话）", kind: "command" },
-  { id: "cmd:peer", command: "/互评", label: "/互评", description: "让另一位在线 AI 点评最新一条回复", kind: "command" },
-  { id: "cmd:topic", command: "/话题", label: "/话题", description: "将大厅当前阶段抽离为独立话题", kind: "command" },
-  { id: "cmd:branch", command: "/新枝", label: "/新枝", description: "基于当前记忆与前情开一个新枝话题", kind: "command" },
-  { id: "cmd:artifacts", command: "/产物", label: "/产物", description: "展开右侧对话资料与产物预览栏", kind: "command" },
-  { id: "cmd:model", command: "/模型", label: "/模型", description: "打开电源总闸切换 AI 模式与模型", kind: "command" },
-  { id: "cmd:memory", command: "/记忆 ", label: "/记忆 <内容>", description: "快速写入一条本话题长期记忆", kind: "command" },
-  { id: "cmd:todo", command: "/待办 ", label: "/待办 <任务>", description: "快速记进任务账本（停滞时早报与右下角自动提醒）", kind: "command" },
-  { id: "cmd:ip", command: "/ip", label: "/ip", description: "手动查询当前电脑出口 IP 与地区", kind: "command" },
+  { id: "cmd:rule", command: "/规则 ", label: "/规则 <内容>", description: "快速追加一条规则到本项目 PROJECT_MEMORY.md", kind: "command" },
+  { id: "cmd:files", command: "/文件", label: "/文件", description: "展开右侧项目文件与文档预览栏", kind: "command" },
+  { id: "cmd:review", command: "/改动", label: "/改动", description: "展开右侧 Git 改动、Diff 与自动验证门禁", kind: "command" },
+  { id: "cmd:terminal", command: "/终端", label: "/终端", description: "展开右侧实时流式项目终端", kind: "command" },
+  { id: "cmd:power", command: "/电源", label: "/电源", description: "打开电源总闸切换国内干将与国外外脑", kind: "command" },
+  { id: "cmd:ip", command: "/ip", label: "/ip", description: "检测当前电脑出口 IP 与纯净度", kind: "command" },
 ];
 
 export function filterSlashItems(query: string, skills: LocalSkill[]): SlashItem[] {
@@ -54,14 +40,11 @@ export function filterSlashItems(query: string, skills: LocalSkill[]): SlashItem
 }
 
 function CommandIcon({ id }: { id: string }) {
-  if (id === "cmd:moderator") return <Mic size={14} style={{ color: "var(--hub-accent)" }} />;
-  if (id === "cmd:peer") return <Sparkles size={14} style={{ color: "var(--hub-emerald)" }} />;
-  if (id === "cmd:topic") return <Scissors size={14} style={{ color: "var(--hub-accent)" }} />;
-  if (id === "cmd:branch") return <GitBranch size={14} style={{ color: "var(--hub-accent)" }} />;
-  if (id === "cmd:artifacts") return <FolderKanban size={14} style={{ color: "var(--hub-emerald)" }} />;
-  if (id === "cmd:model") return <Cpu size={14} style={{ color: "var(--hub-warn)" }} />;
-  if (id === "cmd:memory") return <BookmarkPlus size={14} style={{ color: "var(--hub-accent)" }} />;
-  if (id === "cmd:todo") return <CheckSquare size={14} style={{ color: "#D97706" }} />;
+  if (id === "cmd:rule") return <BookOpen size={14} style={{ color: "var(--hub-accent)" }} />;
+  if (id === "cmd:files") return <FolderOpen size={14} style={{ color: "var(--hub-accent)" }} />;
+  if (id === "cmd:review") return <GitBranch size={14} style={{ color: "var(--hub-emerald)" }} />;
+  if (id === "cmd:terminal") return <Terminal size={14} style={{ color: "var(--hub-accent)" }} />;
+  if (id === "cmd:power") return <Zap size={14} style={{ color: "var(--hub-emerald)" }} />;
   if (id === "cmd:ip") return <Globe size={14} style={{ color: "var(--hub-emerald)" }} />;
   return <Wrench size={14} style={{ color: "var(--hub-text-secondary)" }} />;
 }
@@ -79,11 +62,15 @@ export function SlashMenu({
 
   return (
     <div
-      className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-72 overflow-y-auto rounded-2xl p-1.5"
-      style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+      className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-72 overflow-y-auto rounded-2xl border p-1.5"
+      style={{
+        borderColor: "var(--hub-border)",
+        background: "var(--hub-surface)",
+        boxShadow: "var(--hub-shadow-popover)",
+      }}
     >
       <div className="px-2.5 py-1 text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
-        快捷命令与本机技能（↑↓ 选择 · Enter 确认）
+        工作台命令与本机技能（↑↓ 选择 · Enter 确认）
       </div>
       {items.map((item, idx) => {
         const active = idx === selectedIndex;

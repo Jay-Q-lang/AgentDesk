@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import hljs from "highlight.js/lib/common";
-import { Check, Code2, Copy, Download, ExternalLink, Eye } from "lucide-react";
-import type { Artifact } from "../../../../server/types";
+import { AlertTriangle, Check, Code2, Copy, Download, ExternalLink, Eye, FileText, Image as ImageIcon, Loader2 } from "lucide-react";
+import type { Artifact, OfficePreviewResult } from "../../../../server/types";
 import { api, copyText } from "../../api/client";
 import { MarkdownView } from "../chat/MarkdownView";
 
@@ -30,8 +30,11 @@ function isPdf(name: string): boolean {
 function isCsv(name: string): boolean {
   return ["csv", "tsv"].includes(getExt(name));
 }
-function isOffice(name: string): boolean {
-  return ["pptx", "ppt", "docx", "doc", "xlsx", "xls"].includes(getExt(name));
+function isModernOffice(name: string): boolean {
+  return ["docx", "pptx", "xlsx"].includes(getExt(name));
+}
+function isLegacyOffice(name: string): boolean {
+  return ["doc", "ppt", "xls"].includes(getExt(name));
 }
 
 function parseCsvRows(text: string, sep: string): string[][] {
@@ -42,7 +45,7 @@ function parseCsvRows(text: string, sep: string): string[][] {
     .map((line) => line.split(sep));
 }
 
-const MAX_INLINE_TEXT_BYTES = 512 * 1024; // 512KB cap so huge logs never freeze browser
+const MAX_INLINE_TEXT_BYTES = 512 * 1024;
 
 export function ArtifactCanvas({
   artifact,
@@ -54,6 +57,7 @@ export function ArtifactCanvas({
   onToast: (msg: string) => void;
 }) {
   const [textContent, setTextContent] = useState<string | null>(null);
+  const [officePreview, setOfficePreview] = useState<OfficePreviewResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sourceMode, setSourceMode] = useState(false);
@@ -61,21 +65,45 @@ export function ArtifactCanvas({
 
   const url = `/api/artifacts/${encodeURIComponent(artifact.id)}/content`;
   const downloadUrl = `${url}?download=1`;
+  const modernOffice = isModernOffice(artifact.name);
+  const legacyOffice = isLegacyOffice(artifact.name);
   const binaryPreview =
     isImage(artifact.name) ||
     isAudio(artifact.name) ||
     isVideo(artifact.name) ||
     isPdf(artifact.name) ||
-    isOffice(artifact.name);
+    modernOffice ||
+    legacyOffice;
   const tooLargeForInline = !binaryPreview && artifact.size > MAX_INLINE_TEXT_BYTES;
 
   useEffect(() => {
     setSourceMode(false);
     setTextContent(null);
+    setOfficePreview(null);
     setError(null);
-    if (binaryPreview || tooLargeForInline) return;
 
     let cancelled = false;
+
+    if (modernOffice) {
+      setLoading(true);
+      api
+        .getArtifactPreview(artifact.id)
+        .then((res) => {
+          if (!cancelled) setOfficePreview(res);
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : "解析 Office 预览失败");
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (binaryPreview || tooLargeForInline) return;
+
     setLoading(true);
     fetch(url, { credentials: "same-origin" })
       .then(async (res) => {
@@ -94,11 +122,13 @@ export function ArtifactCanvas({
     return () => {
       cancelled = true;
     };
-  }, [artifact.id, binaryPreview, url]);
+  }, [artifact.id, binaryPreview, modernOffice, tooLargeForInline, url]);
+
+  const copyPayload = officePreview ? officePreview.markdown : textContent;
 
   const handleCopy = async () => {
-    if (!textContent) return;
-    if (await copyText(textContent)) {
+    if (!copyPayload) return;
+    if (await copyText(copyPayload)) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     }
@@ -128,7 +158,11 @@ export function ArtifactCanvas({
         className="flex items-center justify-between gap-2 border-b px-3 py-2 text-xs"
         style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}
       >
-        <span className="min-w-0 truncate font-mono text-[11px]" style={{ color: "var(--hub-text-secondary)" }} title={artifact.path}>
+        <span
+          className="min-w-0 truncate font-mono text-[11px]"
+          style={{ color: "var(--hub-text-secondary)" }}
+          title={artifact.path}
+        >
           {artifact.name}
         </span>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -143,7 +177,7 @@ export function ArtifactCanvas({
               {sourceMode ? "预览" : "源码"}
             </button>
           )}
-          {textContent !== null && (
+          {copyPayload !== null && (
             <button
               type="button"
               onClick={() => void handleCopy()}
@@ -180,11 +214,13 @@ export function ArtifactCanvas({
       {/* Preview body */}
       <div className="min-h-0 flex-1 overflow-auto p-4">
         {loading && (
-          <div className="py-10 text-center text-xs" style={{ color: "var(--hub-text-muted)" }}>
-            加载文件内容中…
+          <div className="flex items-center justify-center gap-2 py-12 text-xs" style={{ color: "var(--hub-text-muted)" }}>
+            <Loader2 size={14} className="animate-spin" />
+            {modernOffice ? "正在解析文档内容与内嵌图片…" : "加载文件内容中…"}
           </div>
         )}
-        {error && (
+
+        {error && !modernOffice && (
           <div className="rounded-xl p-3 text-xs" style={{ background: "var(--hub-danger-soft)", color: "var(--hub-danger)" }}>
             {error}
           </div>
@@ -216,14 +252,83 @@ export function ArtifactCanvas({
         )}
 
         {isPdf(artifact.name) && (
-          <iframe src={url} title={artifact.name} className="h-full min-h-[480px] w-full rounded-xl border" style={{ borderColor: "var(--hub-border)" }} />
+          <iframe
+            src={url}
+            title={artifact.name}
+            className="h-full min-h-[480px] w-full rounded-xl border"
+            style={{ borderColor: "var(--hub-border)" }}
+          />
         )}
 
-        {isOffice(artifact.name) && (
-          <div className="my-10 flex flex-col items-center rounded-2xl border p-6 text-center" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+        {/* Modern Office (.docx / .pptx / .xlsx) Online Structured Preview */}
+        {modernOffice && !loading && officePreview && (
+          <div className="space-y-3">
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px]"
+              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+                  style={{ background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }}
+                >
+                  <FileText size={11} />
+                  {officePreview.kind}
+                </span>
+                <span style={{ color: "var(--hub-text-secondary)" }}>本地零额度结构化预览</span>
+                {officePreview.mediaCount > 0 && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                    style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
+                  >
+                    <ImageIcon size={10} />
+                    含 {officePreview.mediaCount} 张内嵌图片（点图可放大）
+                  </span>
+                )}
+              </div>
+              {officePreview.truncated && (
+                <span className="text-[10.5px]" style={{ color: "var(--hub-warn)" }}>
+                  内容较长已按 120k 字截断
+                </span>
+              )}
+            </div>
+
+            {officePreview.warning && (
+              <div
+                className="flex items-center gap-2 rounded-xl border px-3 py-2 text-[11px]"
+                style={{ borderColor: "var(--hub-warn-soft)", background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
+              >
+                <AlertTriangle size={13} className="shrink-0" />
+                <span>{officePreview.warning}</span>
+              </div>
+            )}
+
+            {officePreview.markdown.trim() ? (
+              <div
+                className="rounded-2xl border p-4"
+                style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface)" }}
+              >
+                <MarkdownView content={officePreview.markdown} />
+              </div>
+            ) : (
+              <div className="py-10 text-center text-xs" style={{ color: "var(--hub-text-muted)" }}>
+                未提取到可显示的文档正文，请下载或在本机打开查看。
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Fallback for legacy binary Office (.doc/.ppt/.xls) or failed modern preview */}
+        {(legacyOffice || (modernOffice && !loading && error)) && (
+          <div
+            className="my-10 flex flex-col items-center rounded-2xl border p-6 text-center"
+            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+          >
             <div className="text-sm font-semibold">{artifact.name}</div>
             <p className="mt-1.5 text-xs" style={{ color: "var(--hub-text-muted)" }}>
-              Office 演示/文档文件支持下载查看，或在电脑本机一键调用系统软件打开。
+              {error
+                ? `在线预览解析失败（${error}），可下载或在本机默认软件打开。`
+                : "旧版二进制 Office 格式（.doc/.ppt/.xls）暂不支持在线渲染，支持下载或在本机一键打开。"}
             </p>
             <div className="mt-4 flex items-center gap-2">
               {directLoopback && (
@@ -262,40 +367,46 @@ export function ArtifactCanvas({
           />
         )}
 
-        {textContent !== null && isCsv(artifact.name) && !sourceMode && (() => {
-          const rows = parseCsvRows(textContent, getExt(artifact.name) === "tsv" ? "\t" : ",");
-          const [head, ...body] = rows;
-          if (!head) return null;
-          return (
-            <div className="overflow-auto rounded-xl border" style={{ borderColor: "var(--hub-border)" }}>
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr style={{ background: "var(--hub-surface-soft)" }}>
-                    {head.map((c, i) => (
-                      <th key={i} className="border-b px-2.5 py-2 font-semibold" style={{ borderColor: "var(--hub-border)" }}>
-                        {c}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {body.map((r, ri) => (
-                    <tr key={ri} className="border-b last:border-b-0" style={{ borderColor: "var(--hub-border-subtle)" }}>
-                      {head.map((_, ci) => (
-                        <td key={ci} className="px-2.5 py-1.5">
-                          {r[ci] ?? ""}
-                        </td>
+        {textContent !== null &&
+          isCsv(artifact.name) &&
+          !sourceMode &&
+          (() => {
+            const rows = parseCsvRows(textContent, getExt(artifact.name) === "tsv" ? "\t" : ",");
+            const [head, ...body] = rows;
+            if (!head) return null;
+            return (
+              <div className="overflow-auto rounded-xl border" style={{ borderColor: "var(--hub-border)" }}>
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr style={{ background: "var(--hub-surface-soft)" }}>
+                      {head.map((c, i) => (
+                        <th key={i} className="border-b px-2.5 py-2 font-semibold" style={{ borderColor: "var(--hub-border)" }}>
+                          {c}
+                        </th>
                       ))}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-        })()}
+                  </thead>
+                  <tbody>
+                    {body.map((r, ri) => (
+                      <tr key={ri} className="border-b last:border-b-0" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                        {head.map((_, ci) => (
+                          <td key={ci} className="px-2.5 py-1.5">
+                            {r[ci] ?? ""}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
 
         {tooLargeForInline && (
-          <div className="my-10 flex flex-col items-center rounded-2xl border p-6 text-center" style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}>
+          <div
+            className="my-10 flex flex-col items-center rounded-2xl border p-6 text-center"
+            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+          >
             <div className="text-sm font-semibold">{artifact.name}</div>
             <p className="mt-1.5 text-xs" style={{ color: "var(--hub-text-muted)" }}>
               文件超过 512 KB，为防止浏览器卡顿已关闭内联预览，请直接下载或在本机打开。

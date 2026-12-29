@@ -15,8 +15,6 @@ import {
   verifyDeliverable,
 } from "../server/deliverableTools.ts";
 import { EventBus } from "../server/events.ts";
-import { ModeratorEngine } from "../server/moderator.ts";
-import { LeadOrchestrator } from "../server/orchestrator.ts";
 import { PowerGate } from "../server/powerGate.ts";
 import { createZipBuffer, ZipReader } from "../server/zipUtil.ts";
 import type { CliAdapter } from "../server/adapters/types.ts";
@@ -67,17 +65,16 @@ function createRealExperimentPptx(extraPaddingText = ""): Buffer {
   ]);
 }
 
-test("Invisible built-in folder parser feeds PPTX to foreign Gemini at 0 attachment quota, and auto-condenses large PPTX via Doubao 1-shot brief", async () => {
+test("Zero-quota local PPTX parser feeds foreign Gemini directly without silent domestic pre-condensation", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-invisible-pack-"));
   const expDir = path.join(dir, "exp-folder");
   fs.mkdirSync(expDir, { recursive: true });
 
-  // 1. Normal-sized PPTX: directly extracted locally (0 AI calls, 0 attachment uploads)
   fs.writeFileSync(path.join(expDir, "实验指导书.pptx"), createRealExperimentPptx());
   fs.writeFileSync(path.join(expDir, "benchmark.mjs"), "console.log('QPS=158400');\n", "utf8");
 
-  let geminiPrompts: string[] = [];
-  let doubaoSilentCalls = 0;
+  const geminiPrompts: string[] = [];
+  let doubaoCalls = 0;
 
   const adapters: Partial<Record<AgentId, CliAdapter>> = {
     gemini: {
@@ -91,16 +88,8 @@ test("Invisible built-in folder parser feeds PPTX to foreign Gemini at 0 attachm
     doubao: {
       id: "doubao",
       listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ prompt, onEvent }) => {
-        if (prompt.includes("1 发简报")) {
-          doubaoSilentCalls += 1;
-          onEvent({
-            type: "done",
-            finalText:
-              "## 超浓缩实验简报\n- 核心任务：运行 benchmark.mjs 测分段锁哈希表（目标 QPS >= 120000）\n- 交付要求：必须插真实终端截图与图表进 .docx，缺图扣 40 分。",
-          });
-          return;
-        }
+      run: async ({ onEvent }) => {
+        doubaoCalls += 1;
         onEvent({ type: "done", finalText: "豆包收到" });
       },
     },
@@ -129,33 +118,16 @@ test("Invisible built-in folder parser feeds PPTX to foreign Gemini at 0 attachm
   try {
     const conv = db.createConversation({ title: "哈希表实验", workDir: expDir });
 
-    // Direct 0-quota PPTX extraction fed invisibly to Gemini
-    const r1 = await chat.sendUserMessage(conv.id, { text: "@gemini 帮我看下文件夹PPT要求做什么" });
+    const r1 = await chat.sendUserMessage(conv.id, {
+      text: "帮我看下文件夹PPT要求做什么",
+      targetAgentId: "gemini",
+    });
     await r1.done;
-    assert.equal(doubaoSilentCalls, 0);
+    assert.equal(doubaoCalls, 0, "Foreign brain consultation must NEVER silently invoke domestic CLI");
     assert.equal(geminiPrompts.length, 1);
     assert.match(geminiPrompts[0], /实验三：高并发哈希表吞吐量实测实验/);
     assert.match(geminiPrompts[0], /分段锁哈希表/);
     assert.match(geminiPrompts[0], /评分细则：缺少真实截图扣 40 分/);
-
-    // 2. Large PPTX (>5500 chars): automatically condensed ONCE via Doubao 1-shot brief and cached by mtime!
-    const largePadding = "附录扩展实验数据说明与详细步骤要求。".repeat(360);
-    const largePptPath = path.join(expDir, "实验指导书.pptx");
-    fs.writeFileSync(largePptPath, createRealExperimentPptx(largePadding));
-    // Bump mtime explicitly so signature updates deterministically
-    const future = new Date(Date.now() + 5000);
-    fs.utimesSync(largePptPath, future, future);
-
-    const r2 = await chat.sendUserMessage(conv.id, { text: "@gemini 现在给出实验报告提纲" });
-    await r2.done;
-    assert.equal(doubaoSilentCalls, 1, "Doubao should condense large PPTX once");
-    assert.match(geminiPrompts[1], /预浓缩高密度简报/);
-    assert.match(geminiPrompts[1], /超浓缩实验简报/);
-
-    // Second query to Gemini on unchanged files hits cache (0 extra Doubao calls!)
-    const r3 = await chat.sendUserMessage(conv.id, { text: "@gemini 还有什么注意事项？" });
-    await r3.done;
-    assert.equal(doubaoSilentCalls, 1, "Cached brief reused without calling Doubao again");
   } finally {
     bus.close();
     db.close();
@@ -163,13 +135,11 @@ test("Invisible built-in folder parser feeds PPTX to foreign Gemini at 0 attachm
   }
 });
 
-test("Captain single-worker pipeline auto-rejects placeholder report at 0 quota, reworks with real screenshots into .docx, and passes verification", async () => {
+test("Built-in practical evidence toolkit captures real screenshots, compiles .docx, and passes deliverable verification", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-e2e-exp-report-"));
   const expDir = path.join(dir, "lab-project");
   fs.mkdirSync(expDir, { recursive: true });
 
-  // Seed real experiment folder: PPTX + runnable JS benchmark + HTML chart
-  fs.writeFileSync(path.join(expDir, "实验指导.pptx"), createRealExperimentPptx());
   fs.writeFileSync(
     path.join(expDir, "benchmark.mjs"),
     `console.log("SegmentedHashMap Benchmark: 8 threads -> QPS = 164,280 (PASS >= 120,000)");\n`,
@@ -187,193 +157,73 @@ test("Captain single-worker pipeline auto-rejects placeholder report at 0 quota,
     "utf8"
   );
 
-  let wbTurn = 0;
-  let captainSawPpt = false;
   const browser = findHeadlessBrowser();
   assert.ok(browser, "Microsoft Edge headless binary must exist on this Windows machine");
 
-  const adapters: Partial<Record<AgentId, CliAdapter>> = {
-    gemini: {
-      id: "gemini",
-      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ prompt, onEvent }) => {
-        if (prompt.includes("plan-json")) {
-          if (prompt.includes("实验三：高并发哈希表吞吐量实测实验")) {
-            captainSawPpt = true;
-          }
-          // Captain Gemini reads the locally parsed PPTX and dispatches ONLY 1 worker (workbuddy)!
-          onEvent({
-            type: "done",
-            finalText:
-              "已读取文件夹内的 PPT 指导书，派 WorkBuddy 单兵跑实测、截真图并生成 Word 实验报告。\n```plan-json\n" +
-              JSON.stringify({
-                intent: "work",
-                reason: "单兵完成实验运行、真实截图与 Word 报告装配最省额度",
-                subtasks: [
-                  {
-                    agentId: "workbuddy",
-                    role: "executor",
-                    capability: "work_chat",
-                    title: "运行实验并生成带真实截图的实验报告.docx",
-                    instructions: "运行 benchmark.mjs，截取终端与 chart.html 真实图片，编译 实验报告.docx",
-                    ownedPaths: ["实验报告.md", "实验报告.docx"],
-                  },
-                ],
-              }) +
-              "\n```",
-          });
-          return;
-        }
-        if (prompt.includes("verdict-json")) {
-          // Even if Captain tries to approve on round 1, the 0-quota hard deliverable gate must force rework!
-          onEvent({
-            type: "done",
-            finalText:
-              "已完成核对。\n```verdict-json\n" +
-              JSON.stringify({
-                summary: "实验报告已对照 PPT 评分细则核验完成",
-                lockedItems: ["实验报告.docx"],
-                reworkItems: [],
-              }) +
-              "\n```",
-          });
-        }
-      },
-    },
-    workbuddy: {
-      id: "workbuddy",
-      listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ cwd, prompt, onEvent }) => {
-        wbTurn += 1;
-        // Verify worker prompt invisibly includes the built-in AgentDesk toolkit CLI hint!
-        assert.match(prompt, /agentdesk-tools\.mjs/);
-
-        const mdPath = path.join(cwd, "实验报告.md");
-        const docxPath = path.join(cwd, "实验报告.docx");
-
-        if (wbTurn === 1) {
-          // Round 1: Simulate lazy AI writing a fake placeholder instead of real screenshots!
-          fs.writeFileSync(
-            mdPath,
-            "# 实验三：高并发哈希表实验报告\n\n实验结果 QPS=164,280。\n\n[此处请自行插入实验截图]\n",
-            "utf8"
-          );
-          onEvent({ type: "done", finalText: "初版报告已写好。" });
-          return;
-        }
-
-        // Round 2 (auto-reworked by 0-quota hard gate!): capture REAL screenshots & compile REAL .docx!
-        assert.match(prompt, /反占位符硬检/);
-        const cmdPng = path.join(cwd, "run-output.png");
-        const chartPng = path.join(cwd, "chart-view.png");
-
-        const c1 = await captureCommandScreenshot({
-          cwd,
-          command: "node benchmark.mjs",
-          outPath: cmdPng,
-          title: "benchmark.mjs 实测输出",
-        });
-        assert.equal(c1.ok, true);
-
-        const c2 = await captureWebScreenshot({
-          target: path.join(cwd, "chart.html"),
-          outPath: chartPng,
-          width: 1000,
-          height: 600,
-          waitMs: 300,
-        });
-        assert.equal(c2.ok, true);
-
-        fs.writeFileSync(
-          mdPath,
-          [
-            "# 实验三：高并发哈希表吞吐量实验报告",
-            "",
-            "## 一、实验目的与环境",
-            "依据 PPT 指导书要求，验证分段锁哈希表在 8 线程并发下的吞吐量表现（目标 QPS >= 120,000）。",
-            "",
-            "## 二、实测数据对比",
-            "| 方案 | 实测 QPS | 是否达标 |",
-            "| --- | --- | --- |",
-            "| 全局互斥锁 | 58,000 | 否 |",
-            "| **分段锁哈希表** | **164,280** | **达标** |",
-            "",
-            "## 三、真实实验运行截图",
-            "![benchmark.mjs 终端真实运行输出](run-output.png)",
-            "",
-            "![吞吐量对比柱状图](chart-view.png)",
-            "",
-          ].join("\n"),
-          "utf8"
-        );
-
-        const built = buildDocxFromMarkdown({
-          markdownPath: mdPath,
-          outPath: docxPath,
-          title: "实验三：高并发哈希表吞吐量实验报告",
-          subtitle: "自动实测取证与成稿",
-        });
-        assert.equal(built.ok, true);
-        onEvent({ type: "done", finalText: "已补齐真实终端与图表截图并编译 实验报告.docx。" });
-      },
-    },
-  };
-
-  const cfgPath = path.join(dir, "config.json");
-  const cfg = loadConfig(cfgPath);
-  cfg.browserBridgeEnabled = true;
-  cfg.agents.gemini.locked = false;
-  const gate = new PowerGate(cfgPath, cfg);
-  gate.setPower("gemini", "on");
-  gate.setPower("workbuddy", "on");
-  const db = new HubDb(path.join(dir, "hub.sqlite3"), expDir);
-  const bus = new EventBus();
-  const contextPacks = new ContextPackManager({ storePath: path.join(dir, "packs.json") });
-  const chat = new ChatEngine({
-    db,
-    powerGate: gate,
-    events: bus,
-    uploadsRoot: path.join(dir, "uploads"),
-    runsDir: path.join(dir, "runs"),
-    adapterResolver: (id) => adapters[id] ?? null,
-    contextPacks,
-  });
-  const moderator = new ModeratorEngine({ db, powerGate: gate, events: bus, chatEngine: chat });
-  const orch = new LeadOrchestrator({ db, powerGate: gate, events: bus, chatEngine: chat, moderator });
-
   try {
-    const conv = db.createConversation({ title: "实验三报告任务", workDir: expDir });
-    const run = await orch.start(conv.id, {
-      facilitatorId: "gemini",
-      goal: "读文件夹的PPT了解要求，跑实验并在实验报告里插入真实的实验截图输出 Word",
-      requireApproval: false,
+    const cmdPng = path.join(expDir, "run-output.png");
+    const chartPng = path.join(expDir, "chart-view.png");
+
+    const c1 = await captureCommandScreenshot({
+      cwd: expDir,
+      command: "node benchmark.mjs",
+      outPath: cmdPng,
+      title: "benchmark.mjs 实测输出",
     });
+    assert.equal(c1.ok, true);
 
-    assert.equal(captainSawPpt, true, "Foreign Captain Gemini must see locally parsed PPTX content");
-    assert.equal(wbTurn, 2, "0-quota hard gate must catch round-1 placeholder and auto-rework to round 2");
-    assert.equal(run.phase, "concluded");
-    assert.equal(run.round, 2);
+    const c2 = await captureWebScreenshot({
+      target: path.join(expDir, "chart.html"),
+      outPath: chartPng,
+      width: 1000,
+      height: 600,
+      waitMs: 300,
+    });
+    assert.equal(c2.ok, true);
 
-    // Verify final Word .docx exists in folder with 2 real embedded PNG screenshots!
-    const finalDocx = path.join(expDir, "实验报告.docx");
-    const finalMd = path.join(expDir, "实验报告.md");
-    assert.equal(fs.existsSync(finalDocx), true);
-    const check = verifyDeliverable({ markdownPath: finalMd, docxPath: finalDocx });
+    const mdPath = path.join(expDir, "实验报告.md");
+    const docxPath = path.join(expDir, "实验报告.docx");
+    fs.writeFileSync(
+      mdPath,
+      [
+        "# 实验三：高并发哈希表吞吐量实验报告",
+        "",
+        "## 一、实测数据对比",
+        "| 方案 | 实测 QPS | 是否达标 |",
+        "| --- | --- | --- |",
+        "| 全局互斥锁 | 58,000 | 否 |",
+        "| **分段锁哈希表** | **164,280** | **达标** |",
+        "",
+        "## 二、真实实验运行截图",
+        "![benchmark.mjs 终端真实运行输出](run-output.png)",
+        "",
+        "![吞吐量对比柱状图](chart-view.png)",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const built = buildDocxFromMarkdown({
+      markdownPath: mdPath,
+      outPath: docxPath,
+      title: "实验三：高并发哈希表吞吐量实验报告",
+      subtitle: "自动实测取证与成稿",
+    });
+    assert.equal(built.ok, true);
+
+    const check = verifyDeliverable({ markdownPath: mdPath, docxPath });
     assert.equal(check.ok, true);
     assert.equal(check.verifiedImageCount, 2);
     assert.equal(check.docxValid, true);
 
-    const zip = new ZipReader(fs.readFileSync(finalDocx));
+    const zip = new ZipReader(fs.readFileSync(docxPath));
     assert.equal(zip.has("word/media/image1.png"), true);
     assert.equal(zip.has("word/media/image2.png"), true);
   } finally {
-    bus.close();
-    db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("Project verifyCommand gate persists verifyGate on subtask and forces auto-rework on FAIL until PASS", async () => {
+test("Single-worker ChatEngine runs project verifyCommand automatically after edits (FAIL -> user fix -> PASS)", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-e2e-verify-gate-"));
   const projDir = path.join(dir, "calc-proj");
   fs.mkdirSync(projDir, { recursive: true });
@@ -384,55 +234,17 @@ test("Project verifyCommand gate persists verifyGate on subtask and forces auto-
     "utf8"
   );
 
-  let workerCalls = 0;
-  let workerSawVerifyHint = false;
+  let turn = 0;
   const adapters: Partial<Record<AgentId, CliAdapter>> = {
     doubao: {
       id: "doubao",
       listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
-      run: async ({ cwd, prompt, onEvent }) => {
-        if (prompt.includes("plan-json")) {
-          onEvent({
-            type: "done",
-            finalText:
-              "派豆包修 calc.js。\n```plan-json\n" +
-              JSON.stringify({
-                intent: "work",
-                reason: "修复计算逻辑",
-                subtasks: [
-                  {
-                    agentId: "doubao",
-                    role: "executor",
-                    capability: "work_chat",
-                    title: "修复 calc.js",
-                    instructions: "把 8% 抽成算进去",
-                    ownedPaths: ["calc.js"],
-                  },
-                ],
-              }) +
-              "\n```",
-          });
-          return;
-        }
-        if (prompt.includes("verdict-json")) {
-          // Even if Captain approves round 1, failing verifyCommand must force round 2!
-          onEvent({
-            type: "done",
-            finalText:
-              "已复核。\n```verdict-json\n" +
-              JSON.stringify({ summary: "验收完成", lockedItems: ["修复 calc.js"], reworkItems: [] }) +
-              "\n```",
-          });
-          return;
-        }
-        workerCalls += 1;
-        if (prompt.includes("node test_calc.js")) workerSawVerifyHint = true;
-        if (workerCalls === 1) {
-          // Round 1 leaves bug unfixed
+      run: async ({ cwd, onEvent }) => {
+        turn += 1;
+        if (turn === 1) {
           fs.writeFileSync(path.join(cwd, "calc.js"), "module.exports = (x) => x - 1;\n", "utf8");
           onEvent({ type: "done", finalText: "第一版改好了" });
         } else {
-          // Round 2 fixes bug properly after automatic verify gate rejection
           fs.writeFileSync(path.join(cwd, "calc.js"), "module.exports = (x) => Math.round(x * 0.92);\n", "utf8");
           onEvent({ type: "done", finalText: "已按 8% 抽成修好并自测通过" });
         }
@@ -454,25 +266,25 @@ test("Project verifyCommand gate persists verifyGate on subtask and forces auto-
     runsDir: path.join(dir, "runs"),
     adapterResolver: (id) => adapters[id] ?? null,
   });
-  const moderator = new ModeratorEngine({ db, powerGate: gate, events: bus, chatEngine: chat });
-  const orch = new LeadOrchestrator({ db, powerGate: gate, events: bus, chatEngine: chat, moderator });
 
   try {
     const proj = db.createProject({ name: "核算项目", workDir: projDir, verifyCommand: "node test_calc.js" });
-    const conv = db.createConversation({ title: "核算修复", workDir: projDir, projectId: proj.id });
-    const run = await orch.start(conv.id, {
-      facilitatorId: "doubao",
-      goal: "修好 calc.js",
-      requireApproval: false,
-    });
+    const conv = db.createConversation({ title: "核算修复", workDir: projDir, projectId: proj.id, primaryWorker: "doubao" });
 
-    assert.equal(workerSawVerifyHint, true, "Worker prompt should include project verifyCommand hint");
-    assert.equal(workerCalls, 2, "Failing project verifyCommand must force round 2 rework even if Captain approves");
-    assert.equal(run.phase, "concluded");
-    assert.equal(run.round, 2);
-    assert.equal(run.subtasks[0]?.verifyGate?.command, "node test_calc.js");
-    assert.equal(run.subtasks[0]?.verifyGate?.ok, true);
-    assert.equal(run.subtasks[0]?.verifyGate?.exitCode, 0);
+    const r1 = await chat.sendUserMessage(conv.id, { text: "修好 calc.js" });
+    const [m1] = await r1.done;
+    assert.ok(m1.verifyGate);
+    assert.equal(m1.verifyGate.command, "node test_calc.js");
+    assert.equal(m1.verifyGate.passed, false);
+    assert.equal(m1.verifyGate.exitCode, 1);
+    assert.match(m1.verifyGate.output, /expected 92/);
+
+    const r2 = await chat.sendUserMessage(conv.id, { text: "按门禁报错修好它" });
+    const [m2] = await r2.done;
+    assert.ok(m2.verifyGate);
+    assert.equal(m2.verifyGate.passed, true);
+    assert.equal(m2.verifyGate.exitCode, 0);
+    assert.match(m2.verifyGate.output, /PASS 92/);
   } finally {
     bus.close();
     db.close();

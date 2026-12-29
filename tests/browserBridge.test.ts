@@ -69,9 +69,10 @@ test("BrowserBridgeHub accepts loopback WebSocket with valid token, streams chun
     });
 
     // 4. Send a real chat turn to Grok via ChatEngine through BrowserBridgeAdapter!
-    const { done } = await hub.chatEngine.sendUserMessage("hall", {
-      text: "@Grok 测一下桥接",
-      targetAgents: ["grok"],
+    const conv = hub.db.createConversation({ title: "桥接测试", workDir });
+    const { done } = await hub.chatEngine.sendUserMessage(conv.id, {
+      text: "测一下桥接",
+      targetAgentId: "grok",
     });
     const replies = await done;
     assert.equal(replies.length, 1);
@@ -206,9 +207,10 @@ test("BrowserBridgeHub allows multiple coexisting bridge clients (e.g. 2 browser
       }
     });
 
-    const { done } = await hub.chatEngine.sendUserMessage("hall", {
-      text: "@Gemini 测多客户端路由",
-      targetAgents: ["gemini"],
+    const conv = hub.db.createConversation({ title: "多客户端桥接测试", workDir });
+    const { done } = await hub.chatEngine.sendUserMessage(conv.id, {
+      text: "测多客户端路由",
+      targetAgentId: "gemini",
     });
     const replies = await done;
     assert.equal(replies[0].status, "done");
@@ -252,6 +254,152 @@ test("WebSocket normal Close frame (0x8) fires onClose, marks bridge offline, an
     assert.equal(inspectResult.error, "disconnected");
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(hub.browserBridge.getStatus().connected, false, "Bridge must immediately report disconnected after clean WS close");
+  } finally {
+    await hub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BrowserBridgeHub recovers an in-flight bridge:run reply flushed after transient WS disconnect/reconnect", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bridge-recover-"));
+  const workDir = path.join(dir, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+  const hub = createHubServer({ dataDir: path.join(dir, "data"), defaultWorkDir: workDir, port: 0 });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", resolve));
+  const addr = hub.server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    await fetch(`${baseUrl}/api/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ browserBridgeEnabled: true }),
+    });
+    hub.powerGate.setPower("gemini", "on");
+    const statusRes = (await (await fetch(`${baseUrl}/api/bridge/status`)).json()) as { bridgeToken: string };
+    const wsUrl = `ws://127.0.0.1:${addr.port}/api/bridge/ws?token=${encodeURIComponent(statusRes.bridgeToken)}&clientId=c-recover`;
+
+    const ws1 = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws1.addEventListener("open", () => resolve(), { once: true });
+      ws1.addEventListener("error", () => reject(new Error("ws1 failed")), { once: true });
+    });
+    ws1.send(JSON.stringify({ type: "bridge:hello", version: "1.2.0", openProviders: ["gemini"] }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    let capturedReqId = "";
+    ws1.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { type?: string; id?: string };
+      if (msg.type === "bridge:run" && msg.id) {
+        capturedReqId = msg.id;
+        // Simulate transient WS drop before the response completes
+        ws1.close(1000, "MV3 worker sleep");
+      }
+    });
+
+    const conv = hub.db.createConversation({ title: "断连捞回测试", workDir });
+    const { done } = await hub.chatEngine.sendUserMessage(conv.id, {
+      text: "给我一段方案建议",
+      targetAgentId: "gemini",
+    });
+
+    // Wait for ws1 to receive bridge:run and drop
+    for (let i = 0; i < 30 && !capturedReqId; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(capturedReqId, "ws1 must receive bridge:run id");
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Reconnect extension WS and flush cached completed response
+    const ws2 = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws2.addEventListener("open", () => resolve(), { once: true });
+      ws2.addEventListener("error", () => reject(new Error("ws2 failed")), { once: true });
+    });
+    ws2.send(JSON.stringify({ type: "bridge:hello", version: "1.2.0", openProviders: ["gemini"] }));
+    ws2.send(JSON.stringify({ type: "bridge:complete", id: capturedReqId, text: "断连后成功捞回的 Gemini 完整回复！" }));
+
+    const replies = await done;
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].status, "done");
+    assert.equal(replies[0].content, "断连后成功捞回的 Gemini 完整回复！");
+    ws2.close();
+  } finally {
+    await hub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BrowserBridgeHub + ChatEngine recover missing suffix on mid-stream WS disconnect without duplicating prefix", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bridge-midstream-"));
+  const workDir = path.join(dir, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+  const hub = createHubServer({ dataDir: path.join(dir, "data"), defaultWorkDir: workDir, port: 0 });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", resolve));
+  const addr = hub.server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    await fetch(`${baseUrl}/api/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ browserBridgeEnabled: true }),
+    });
+    hub.powerGate.setPower("gemini", "on");
+    const statusRes = (await (await fetch(`${baseUrl}/api/bridge/status`)).json()) as { bridgeToken: string };
+    const wsUrl = `ws://127.0.0.1:${addr.port}/api/bridge/ws?token=${encodeURIComponent(statusRes.bridgeToken)}&clientId=c-midstream`;
+
+    const streamedDeltas: string[] = [];
+    hub.events.onEvent((ev) => {
+      if (ev.type === "message.delta") streamedDeltas.push(ev.delta);
+    });
+
+    const ws1 = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws1.addEventListener("open", () => resolve(), { once: true });
+      ws1.addEventListener("error", () => reject(new Error("ws1 failed")), { once: true });
+    });
+    ws1.send(JSON.stringify({ type: "bridge:hello", version: "1.2.0", openProviders: ["gemini"] }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    let capturedReqId = "";
+    ws1.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { type?: string; id?: string };
+      if (msg.type === "bridge:run" && msg.id) {
+        capturedReqId = msg.id;
+        // Deliver chunk 1 while connected, then drop WS mid-stream!
+        ws1.send(JSON.stringify({ type: "bridge:chunk", id: msg.id, text: "前半段输出：" }));
+        setTimeout(() => ws1.close(1000, "mid-stream drop"), 25);
+      }
+    });
+
+    const conv = hub.db.createConversation({ title: "流中段断连恢复", workDir });
+    const { done } = await hub.chatEngine.sendUserMessage(conv.id, {
+      text: "输出完整两段内容",
+      targetAgentId: "gemini",
+    });
+
+    for (let i = 0; i < 30 && !capturedReqId; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(capturedReqId);
+    await new Promise((r) => setTimeout(r, 90));
+
+    // Reconnect and flush bridge:complete containing prefix + recovered suffix
+    const ws2 = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws2.addEventListener("open", () => resolve(), { once: true });
+      ws2.addEventListener("error", () => reject(new Error("ws2 failed")), { once: true });
+    });
+    ws2.send(JSON.stringify({ type: "bridge:hello", version: "1.2.0", openProviders: ["gemini"] }));
+    ws2.send(JSON.stringify({ type: "bridge:complete", id: capturedReqId, text: "前半段输出：后半段恢复内容！" }));
+
+    const replies = await done;
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].status, "done");
+    assert.equal(replies[0].content, "前半段输出：后半段恢复内容！");
+    assert.deepEqual(streamedDeltas, ["前半段输出：", "后半段恢复内容！"]);
+    ws2.close();
   } finally {
     await hub.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -1,24 +1,26 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  BookPlus,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
-  GitBranch,
   MessageSquareQuote,
-  Pin,
+  MoreHorizontal,
   RotateCcw,
-  Scissors,
-  Sparkles,
   Square,
-  Star,
+  Wrench,
+  XCircle,
   Zap,
 } from "lucide-react";
-import type { AgentConfig, Artifact, Message } from "../../../../server/types";
+import type { AgentConfig, Artifact, DomesticAgentId, Message } from "../../../../server/types";
 import { copyText } from "../../api/client";
-import { AgentBrandIcon, CaptainAvatar } from "../PowerPopover";
+import { AgentBrandIcon } from "../PowerPopover";
 import { AttachmentChip, CompactFileIcon } from "./AttachmentChip";
 import { MarkdownView } from "./MarkdownView";
+
+const FOREIGN_BRAIN_IDS = new Set(["claude", "chatgpt", "gemini", "grok"]);
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -41,42 +43,50 @@ export function MessageBubble({
   quotedMessage,
   artifacts,
   agents,
-  isHall,
+  primaryWorkerId,
+  bridgeDisconnected,
   onQuote,
-  onPeerReview,
   onRetry,
   onHandoff,
   onRememberRule,
-  onSaveTodo,
-  onSplitFromHere,
-  onBranchFromHere,
+  onFixVerifyGate,
   onStop,
   onPreviewArtifact,
-  onHandToCaptain,
 }: {
   message: Message;
   quotedMessage?: Message;
   artifacts: Artifact[];
   agents: AgentConfig[];
-  isHall: boolean;
+  primaryWorkerId: DomesticAgentId;
+  bridgeDisconnected?: boolean;
   onQuote: (msg: Message) => void;
-  onPeerReview: (msg: Message) => void;
   onRetry: (msg: Message) => void;
-  onHandoff: (msg: Message, targetAgentId: "doubao" | "workbuddy") => void;
+  onHandoff: (msg: Message, targetAgentId: DomesticAgentId) => void;
   onRememberRule: (msg: Message) => void;
-  onSaveTodo: (msg: Message) => void;
-  onSplitFromHere: (msg: Message) => void;
-  onBranchFromHere: (msg: Message) => void;
+  onFixVerifyGate: (msg: Message) => void;
   onStop: (msgId: string) => void;
   onPreviewArtifact: (art: Artifact) => void;
-  onHandToCaptain?: (prompt: string) => void;
 }) {
   const [thinkingOpen, setThinkingOpen] = useState(false);
+  const [gateLogOpen, setGateLogOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [moreOpen]);
 
   const agentName = (id?: string | null) => agents.find((a) => a.id === id)?.name ?? id ?? "AI";
+  const primaryWorkerName = agentName(primaryWorkerId);
 
-  // System divider (e.g. hall archive line)
   if (message.role === "system") {
     return (
       <div className="my-2 flex items-center justify-center gap-3 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
@@ -98,7 +108,7 @@ export function MessageBubble({
             className="mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
             style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
           >
-            ⚡ 实时插话
+            ⚡ 插话微调
           </span>
         )}
         <div
@@ -127,44 +137,16 @@ export function MessageBubble({
           )}
           {message.content && <div className="whitespace-pre-wrap break-words">{message.content}</div>}
         </div>
-        <div className="mt-1 flex items-center gap-3 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100">
-          {message.content && (
-            <button
-              type="button"
-              onClick={() => onSaveTodo(message)}
-              className="inline-flex items-center gap-1 text-[11px] hover:underline"
-              style={{ color: "var(--hub-text-muted)" }}
-              title="把这句话一键记进任务账本，停滞时自动提醒"
-            >
-              <Pin size={11} />
-              记待办
-            </button>
-          )}
-          {isHall && (
-            <button
-              type="button"
-              onClick={() => onSplitFromHere(message)}
-              className="inline-flex items-center gap-1 text-[11px] hover:underline"
-              style={{ color: "var(--hub-text-muted)" }}
-            >
-              <Scissors size={11} />
-              从这里拆为独立话题
-            </button>
-          )}
-        </div>
       </div>
     );
   }
 
-  // Left-aligned AI bubble (avatar OUTSIDE the bubble!)
+  // Left-aligned AI bubble
   const isRunning = message.status === "running" || message.status === "queued";
-  const isConclude = message.moderatorMeta?.part === "conclude";
-  const isCaptainTurn =
-    message.moderatorMeta?.part === "open" ||
-    message.moderatorMeta?.part === "facilitate" ||
-    message.moderatorMeta?.part === "conclude";
+  const isForeignBrain = Boolean(message.agentId && FOREIGN_BRAIN_IDS.has(message.agentId));
   const dur = formatDuration(message.durationMs);
   const name = agentName(message.agentId);
+  const gate = message.verifyGate ?? null;
 
   const handleCopy = async () => {
     if (await copyText(message.content)) {
@@ -176,20 +158,23 @@ export function MessageBubble({
   return (
     <div className="group flex w-full items-start gap-2.5 md:gap-3">
       <div className="mt-0.5 shrink-0">
-        {isCaptainTurn ? (
-          <CaptainAvatar size={34} backingAgentId={message.agentId ?? undefined} />
-        ) : message.agentId ? (
-          <AgentBrandIcon id={message.agentId} size={32} />
-        ) : null}
+        {message.agentId ? <AgentBrandIcon id={message.agentId} size={32} /> : null}
       </div>
 
-      <div className="min-w-0 max-w-[86%] flex-1 md:max-w-[78%]">
-        {/* Header row above bubble */}
+      <div className="min-w-0 max-w-[88%] flex-1 md:max-w-[80%]">
+        {/* Header row */}
         <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="text-[13px] font-semibold" style={{ color: "var(--hub-text)" }}>
-            {isCaptainTurn ? `主理人 · ${name}` : name}
+            {name}
           </span>
-          {message.capability && (
+          {isForeignBrain ? (
+            <span
+              className="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+              style={{ background: "var(--hub-emerald-soft)", color: "var(--hub-emerald)" }}
+            >
+              外脑 · 只读顾问
+            </span>
+          ) : message.capability ? (
             <span
               className="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
               style={
@@ -200,33 +185,7 @@ export function MessageBubble({
             >
               {message.capability === "work_chat" ? "Work+Chat" : "纯 Chat"}
             </span>
-          )}
-          {message.isProactive && (
-            <span
-              className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
-              style={{ background: "rgba(245, 158, 11, 0.16)", color: "#B45309" }}
-            >
-              ✨ 主动思考提醒
-            </span>
-          )}
-          {message.moderatorMeta && (
-            <span
-              className="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
-              style={
-                isConclude
-                  ? { background: "var(--hub-accent)", color: "#fff" }
-                  : { background: "var(--hub-surface-hover)", color: "var(--hub-text-secondary)" }
-              }
-            >
-              {isConclude
-                ? "👑 会后总结"
-                : message.moderatorMeta.part === "open"
-                  ? "👑 主理人开场"
-                  : message.moderatorMeta.part === "facilitate"
-                    ? `👑 主理人牵引 · 第${message.moderatorMeta.round}轮`
-                    : `第${message.moderatorMeta.round}轮发言`}
-            </span>
-          )}
+          ) : null}
           {message.model && <span style={{ color: "var(--hub-text-muted)" }}>{message.model}</span>}
           {dur && <span style={{ color: "var(--hub-text-muted)" }}>· {dur}</span>}
           {message.status === "queued" && (
@@ -235,7 +194,9 @@ export function MessageBubble({
           {message.status === "running" && (
             <span className="inline-flex items-center gap-1" style={{ color: "var(--hub-accent)" }}>
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
-              思考与回复中…
+              {isForeignBrain && bridgeDisconnected
+                ? "扩展桥重连中，正尝试同步网页回复…"
+                : "执行与回复中…"}
             </span>
           )}
           {message.status === "stopped" && <span style={{ color: "var(--hub-warn)" }}>· 已中断</span>}
@@ -246,14 +207,12 @@ export function MessageBubble({
           )}
         </div>
 
-        {/* Adaptive card bubble (dark-mode safe for proactive reminders!) */}
+        {/* Main Card Bubble */}
         <div
           className="w-fit max-w-full rounded-[18px] rounded-tl-[6px] px-4 py-3"
           style={{
-            background: message.isProactive ? "var(--hub-warn-soft)" : "var(--hub-surface)",
+            background: "var(--hub-surface)",
             boxShadow: "var(--hub-shadow-card)",
-            ...(isConclude ? { borderLeft: "3px solid var(--hub-accent)" } : {}),
-            ...(message.isProactive ? { borderLeft: "3px solid var(--hub-warn)" } : {}),
           }}
         >
           {/* Quoted snippet */}
@@ -300,7 +259,7 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Main Markdown body (sanitize any legacy leaked `<tool_calls:...>` XML from older messages) */}
+          {/* Main Markdown body (with WorkBuddy `<tool_calls:...>` display sanitizer) */}
           {message.content ? (
             <MarkdownView
               content={
@@ -309,7 +268,7 @@ export function MessageBubble({
                   .replace(/<tool_calls:[^>]*>[\s\S]*$/gi, "")
                   .replace(/<tool_call:[^>]*>[\s\S]*?<\/tool_call:[^>]*>/gi, "")
                   .replace(/<\/?(?:tool_calls|tool_call|arg_key|arg_value):[^>]*>/gi, "")
-                  .trim() || "（已完成只读审阅）"
+                  .trim() || "（已完成处理）"
               }
             />
           ) : isRunning ? (
@@ -319,11 +278,15 @@ export function MessageBubble({
                 <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-current [animation-delay:120ms]" />
                 <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-current [animation-delay:240ms]" />
               </span>
-              {message.steps.length > 0 ? message.steps[message.steps.length - 1].text : "等待首字输出…"}
+              {isForeignBrain && bridgeDisconnected
+                ? "扩展桥重连中，正尝试同步网页回复…"
+                : message.steps.length > 0
+                  ? message.steps[message.steps.length - 1].text
+                  : "等待首字输出…"}
             </div>
           ) : null}
 
-          {/* Tool steps summary */}
+          {/* Collapsible execution steps */}
           {message.steps.length > 0 && !isRunning && (
             <details className="mt-2 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
               <summary className="cursor-pointer select-none hover:underline">
@@ -337,7 +300,7 @@ export function MessageBubble({
             </details>
           )}
 
-          {/* Error message */}
+          {/* Error text */}
           {message.errorText && message.status === "error" && (
             <div
               className="mt-2 rounded-lg px-2.5 py-1.5 text-xs"
@@ -371,10 +334,73 @@ export function MessageBubble({
               ))}
             </div>
           )}
+
+          {/* Compact Auto Verify Gate Badge */}
+          {gate && (
+            <div
+              className="mt-3 rounded-xl border px-3 py-2 text-xs"
+              style={
+                gate.passed
+                  ? {
+                      borderColor: "rgba(16, 185, 129, 0.35)",
+                      background: "var(--hub-emerald-soft)",
+                    }
+                  : {
+                      borderColor: "rgba(217, 45, 32, 0.35)",
+                      background: "var(--hub-danger-soft)",
+                    }
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setGateLogOpen((v) => !v)}
+                  className="inline-flex min-w-0 items-center gap-1.5 text-left font-medium"
+                  style={{ color: gate.passed ? "var(--hub-emerald)" : "var(--hub-danger)" }}
+                >
+                  {gate.passed ? (
+                    <CheckCircle2 size={14} className="shrink-0" />
+                  ) : (
+                    <XCircle size={14} className="shrink-0" />
+                  )}
+                  <span>{gate.passed ? "门禁通过" : `门禁失败 (exit ${gate.exitCode ?? "?"})`}</span>
+                  <span className="truncate font-mono text-[11px] opacity-85">
+                    · {gate.command} ({formatDuration(gate.durationMs) ?? `${gate.durationMs}ms`})
+                  </span>
+                  {gateLogOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                </button>
+
+                {!gate.passed && (
+                  <button
+                    type="button"
+                    onClick={() => onFixVerifyGate(message)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90"
+                    style={{ background: "var(--hub-danger)" }}
+                  >
+                    <Wrench size={11} />
+                    让它修好
+                  </button>
+                )}
+              </div>
+
+              {gateLogOpen && (
+                <pre
+                  className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg border p-2 font-mono text-[10.5px] leading-relaxed"
+                  style={{
+                    borderColor: "var(--hub-border)",
+                    background: "var(--hub-code-bg)",
+                    color: "var(--hub-text-secondary)",
+                  }}
+                >
+                  {gate.output.trim() || "（无输出）"}
+                </pre>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Subtle action row below bubble */}
-        <div className="mt-1 flex flex-wrap items-center gap-3 px-1 text-[11px] opacity-80 transition-opacity group-hover:opacity-100">
+        {/* Minimalist Action Row: 2-3 visible buttons + `···` menu */}
+        <div className="mt-1.5 flex flex-wrap items-center gap-2.5 px-1 text-[11px]">
           {isRunning ? (
             <button
               type="button"
@@ -387,119 +413,94 @@ export function MessageBubble({
             </button>
           ) : (
             <>
-              <button
-                type="button"
-                onClick={() => onRetry(message)}
-                className="inline-flex items-center gap-1 hover:text-[var(--hub-accent)]"
-                style={{ color: message.status === "error" || message.status === "stopped" ? "var(--hub-accent)" : "var(--hub-text-muted)" }}
-                title="仅重试这一位 AI 的本轮回复（不打扰其他人）"
-              >
-                <RotateCcw size={11} />
-                重试
-              </button>
-              <button
-                type="button"
-                onClick={() => onQuote(message)}
-                className="inline-flex items-center gap-1 hover:text-[var(--hub-text)]"
-                style={{ color: "var(--hub-text-muted)" }}
-              >
-                <MessageSquareQuote size={11} />
-                引用
-              </button>
+              {isForeignBrain && message.content && (
+                <button
+                  type="button"
+                  onClick={() => onHandoff(message, primaryWorkerId)}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold text-white shadow-xs transition-opacity hover:opacity-90"
+                  style={{ background: "var(--hub-accent)" }}
+                  title={`把 ${name} 的方案直接交给 ${primaryWorkerName} 落地执行`}
+                >
+                  <Zap size={11} />
+                  交给 {primaryWorkerName} 落地
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => void handleCopy()}
-                className="inline-flex items-center gap-1 hover:text-[var(--hub-text)]"
+                className="inline-flex items-center gap-1 opacity-75 transition-opacity hover:opacity-100"
                 style={{ color: "var(--hub-text-muted)" }}
               >
                 {copied ? <Check size={11} style={{ color: "var(--hub-emerald)" }} /> : <Copy size={11} />}
                 {copied ? "已复制" : "复制"}
               </button>
-              {message.content && (
-                <button
-                  type="button"
-                  onClick={() => onHandoff(message, message.agentId === "doubao" ? "workbuddy" : "doubao")}
-                  className="inline-flex items-center gap-1 hover:text-[var(--hub-accent)]"
-                  style={{ color: "var(--hub-text-muted)" }}
-                  title="采纳这条方案并直接交给豆包/WorkBuddy 落地执行"
-                >
-                  <Zap size={11} />
-                  交给干将
-                </button>
-              )}
-              {message.isProactive && message.content && onHandToCaptain && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onHandToCaptain(
-                      `请主理人根据巡检汇报的问题，拉起独立 Git 沙箱自动修复并验收：\n\n${message.content.slice(0, 1000)}`
-                    )
-                  }
-                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors hover:brightness-95"
-                  style={{
-                    borderColor: "var(--hub-accent)",
-                    background: "var(--hub-accent-soft)",
-                    color: "var(--hub-accent)",
-                  }}
-                  title="一键把这条巡检/提醒交给主理人拉沙箱自动修复"
-                >
-                  <Sparkles size={11} />
-                  交给主理人自动修复
-                </button>
-              )}
-              {message.content && (
-                <button
-                  type="button"
-                  onClick={() => onSaveTodo(message)}
-                  className="inline-flex items-center gap-1 hover:text-amber-600"
-                  style={{ color: "var(--hub-text-muted)" }}
-                  title="把这条内容一键记进任务账本，后续自动跟进提醒"
-                >
-                  <Pin size={11} />
-                  记待办
-                </button>
-              )}
-              {message.content && (
-                <button
-                  type="button"
-                  onClick={() => onRememberRule(message)}
-                  className="inline-flex items-center gap-1 hover:text-amber-600"
-                  style={{ color: "var(--hub-text-muted)" }}
-                  title="记为全局偏好/规矩（以后所有话题自动记住）"
-                >
-                  <Star size={11} />
-                  记为规矩
-                </button>
-              )}
+
               <button
                 type="button"
-                onClick={() => onPeerReview(message)}
-                className="inline-flex items-center gap-1 hover:text-[var(--hub-text)]"
-                style={{ color: "var(--hub-text-muted)" }}
+                onClick={() => onRetry(message)}
+                className="inline-flex items-center gap-1 opacity-75 transition-opacity hover:opacity-100"
+                style={{
+                  color:
+                    message.status === "error" || message.status === "stopped"
+                      ? "var(--hub-accent)"
+                      : "var(--hub-text-muted)",
+                }}
               >
-                <Sparkles size={11} />
-                互评
+                <RotateCcw size={11} />
+                重试
               </button>
-              <button
-                type="button"
-                onClick={() => onBranchFromHere(message)}
-                className="inline-flex items-center gap-1 hover:text-[var(--hub-text)]"
-                style={{ color: "var(--hub-text-muted)" }}
-              >
-                <GitBranch size={11} />
-                开新枝
-              </button>
-              {isHall && (
+
+              {/* Compact `···` Overflow Menu (引用 / 记为项目规则) */}
+              <div ref={moreRef} className="relative">
                 <button
                   type="button"
-                  onClick={() => onSplitFromHere(message)}
-                  className="inline-flex items-center gap-1 hover:text-[var(--hub-text)]"
+                  onClick={() => setMoreOpen((v) => !v)}
+                  aria-label="更多操作"
+                  className="inline-flex items-center rounded-md p-1 opacity-70 transition-opacity hover:bg-[var(--hub-surface-hover)] hover:opacity-100"
                   style={{ color: "var(--hub-text-muted)" }}
                 >
-                  <Scissors size={11} />
-                  转为独立话题
+                  <MoreHorizontal size={13} />
                 </button>
-              )}
+
+                {moreOpen && (
+                  <div
+                    className="absolute left-0 bottom-full z-30 mb-1 w-36 rounded-xl border p-1 text-xs"
+                    style={{
+                      borderColor: "var(--hub-border)",
+                      background: "var(--hub-surface)",
+                      boxShadow: "var(--hub-shadow-popover)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onQuote(message);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--hub-surface-hover)]"
+                      style={{ color: "var(--hub-text)" }}
+                    >
+                      <MessageSquareQuote size={12} />
+                      引用回复
+                    </button>
+                    {message.content && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          onRememberRule(message);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--hub-surface-hover)]"
+                        style={{ color: "var(--hub-text)" }}
+                      >
+                        <BookPlus size={12} />
+                        记为项目规则
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
           )}
         </div>

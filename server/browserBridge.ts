@@ -49,9 +49,12 @@ interface PendingJob {
   onAbort: () => void;
   firstByteTimer: ReturnType<typeof setTimeout> | null;
   hardTimer: ReturnType<typeof setTimeout> | null;
+  disconnectGraceTimer: ReturnType<typeof setTimeout> | null;
+  emittedText: string;
 }
 
 const MAX_BRIDGE_CLIENTS = 12;
+const DISCONNECT_RECOVERY_GRACE_MS = 25_000;
 
 function isBridgeAgent(v: unknown): v is AgentId {
   return typeof v === "string" && (BROWSER_BRIDGE_AGENTS as readonly string[]).includes(v);
@@ -80,21 +83,6 @@ export class BrowserBridgeHub {
   private readonly pendingWake = new Map<
     string,
     { client: BridgeClient; resolve: (res: { ok: boolean; action?: string; error?: string; openProviders?: AgentId[] }) => void }
-  >();
-  private readonly pendingCheckin = new Map<
-    string,
-    {
-      client: BridgeClient;
-      target: "doubao" | "trae";
-      resolve: (res: {
-        ok: boolean;
-        target: "doubao" | "trae";
-        claimedNow: boolean;
-        alreadyClaimed: boolean;
-        needsLogin?: boolean;
-        message: string;
-      }) => void;
-    }
   >();
   private readonly events: EventBus;
   private readonly getToken: () => string;
@@ -167,12 +155,12 @@ export class BrowserBridgeHub {
     const clientKey = (url.searchParams.get("clientId") ?? "").trim() || null;
 
     // Replace ONLY an older socket belonging to the exact same extension instance (clientKey);
-    // distinct Edge/Chrome profiles or coexisting extension instances stay connected without a reconnect war!
+    // keep in-flight run jobs alive across transient reconnects so completedResponses can flush back.
     if (clientKey) {
       for (const existing of [...this.clients]) {
         if (existing.clientKey === clientKey) {
           this.clients.delete(existing);
-          this.failPendingForClient(existing, "浏览器扩展桥已重连，正在中断旧连接上的未完成请求。");
+          this.handleClientDisconnect(existing, "浏览器扩展桥已重连，正在尝试同步网页回复…", true);
           existing.socket.close(1000, "Replaced by newer connection from same client");
         }
       }
@@ -182,14 +170,14 @@ export class BrowserBridgeHub {
     for (const existing of [...this.clients]) {
       if (!existing.socket.isOpen) {
         this.clients.delete(existing);
-        this.failPendingForClient(existing, "浏览器扩展桥连接已失效。");
+        this.handleClientDisconnect(existing, "浏览器扩展桥连接已失效。", false);
       }
     }
     while (this.clients.size >= MAX_BRIDGE_CLIENTS) {
       const oldest = [...this.clients].sort((a, b) => a.connectedAt - b.connectedAt)[0];
       if (!oldest) break;
       this.clients.delete(oldest);
-      this.failPendingForClient(oldest, "浏览器扩展桥连接数超限，旧连接已释放。");
+      this.handleClientDisconnect(oldest, "浏览器扩展桥连接数超限，旧连接已释放。", false);
       oldest.socket.close(1000, "Bridge client pool limit reached");
     }
 
@@ -201,9 +189,10 @@ export class BrowserBridgeHub {
       onClose: () => {
         if (clientRef && this.clients.has(clientRef)) {
           this.clients.delete(clientRef);
-          this.failPendingForClient(
+          this.handleClientDisconnect(
             clientRef,
-            "浏览器扩展桥连接已断开，请确认 Edge/Chrome 中的 AI 协作室扩展已开启。"
+            "浏览器扩展桥连接已断开，请确认 Edge/Chrome 中的 AgentDesk 扩展已开启。",
+            true
           );
           this.emitStatus();
         }
@@ -250,7 +239,7 @@ export class BrowserBridgeHub {
         for (const other of [...this.clients]) {
           if (other !== client && other.clientKey === key) {
             this.clients.delete(other);
-            this.failPendingForClient(other, "浏览器扩展桥已重连，旧连接已替换。");
+            this.handleClientDisconnect(other, "浏览器扩展桥已重连，正在同步网页回复…", true);
             other.socket.close(1000, "Replaced by newer connection from same client");
           }
         }
@@ -333,41 +322,34 @@ export class BrowserBridgeHub {
       return;
     }
 
-    if (type === "bridge:checkin-result" && typeof msg.id === "string") {
-      const entry = this.pendingCheckin.get(msg.id);
-      if (entry) {
-        this.pendingCheckin.delete(msg.id);
-        const target = msg.target === "trae" ? "trae" : "doubao";
-        entry.resolve({
-          ok: Boolean(msg.ok),
-          target,
-          claimedNow: Boolean(msg.claimedNow),
-          alreadyClaimed: Boolean(msg.alreadyClaimed),
-          needsLogin: Boolean(msg.needsLogin),
-          message:
-            typeof msg.message === "string" && msg.message.trim()
-              ? msg.message.trim()
-              : msg.ok
-                ? "签到已完成"
-                : "网页签到失败",
-        });
-      }
-      return;
-    }
-
     const jobId = typeof msg.id === "string" ? msg.id : "";
     const job = jobId ? this.pending.get(jobId) : undefined;
     if (!job) return;
+
+    // Rebind active job to reconnected client and cancel disconnect grace timer
+    if (job.client !== client) {
+      job.client = client;
+    }
+    if (job.disconnectGraceTimer) {
+      clearTimeout(job.disconnectGraceTimer);
+      job.disconnectGraceTimer = null;
+    }
 
     if (type === "bridge:chunk" && typeof msg.text === "string" && msg.text) {
       if (job.firstByteTimer) {
         clearTimeout(job.firstByteTimer);
         job.firstByteTimer = null;
       }
+      job.emittedText += msg.text;
       job.onEvent({ type: "delta", text: msg.text });
     } else if (type === "bridge:complete") {
       this.finishJob(job);
       const finalText = typeof msg.text === "string" && msg.text.trim() ? msg.text : null;
+      if (finalText && job.emittedText && finalText.startsWith(job.emittedText) && finalText.length > job.emittedText.length) {
+        const suffix = finalText.slice(job.emittedText.length);
+        job.emittedText = finalText;
+        job.onEvent({ type: "delta", text: suffix });
+      }
       job.onEvent({ type: "done", finalText });
       job.resolve();
     } else if (type === "bridge:error" || type === "bridge:busy") {
@@ -388,15 +370,32 @@ export class BrowserBridgeHub {
       clearTimeout(job.hardTimer);
       job.hardTimer = null;
     }
+    if (job.disconnectGraceTimer) {
+      clearTimeout(job.disconnectGraceTimer);
+      job.disconnectGraceTimer = null;
+    }
     job.signal.removeEventListener("abort", job.onAbort);
   }
 
-  private failPendingForClient(client: BridgeClient, reason: string): void {
+  private handleClientDisconnect(client: BridgeClient, reason: string, allowReconnectGrace: boolean): void {
     for (const job of [...this.pending.values()]) {
       if (job.client !== client) continue;
-      this.finishJob(job);
-      job.onEvent({ type: "error", message: reason });
-      job.resolve();
+      if (allowReconnectGrace) {
+        if (!job.disconnectGraceTimer) {
+          job.onEvent({ type: "step", text: "扩展桥重连中，正尝试同步网页回复…" });
+          job.disconnectGraceTimer = setTimeout(() => {
+            if (!this.pending.has(job.id)) return;
+            this.finishJob(job);
+            job.onEvent({ type: "error", message: reason });
+            job.resolve();
+          }, DISCONNECT_RECOVERY_GRACE_MS);
+          job.disconnectGraceTimer.unref?.();
+        }
+      } else {
+        this.finishJob(job);
+        job.onEvent({ type: "error", message: reason });
+        job.resolve();
+      }
     }
     for (const [id, entry] of [...this.pendingModels.entries()]) {
       if (entry.client !== client) continue;
@@ -412,11 +411,6 @@ export class BrowserBridgeHub {
       if (entry.client !== client) continue;
       this.pendingWake.delete(id);
       entry.resolve({ ok: false, error: reason, openProviders: this.aggregatedOpenProviders() });
-    }
-    for (const [id, entry] of [...this.pendingCheckin.entries()]) {
-      if (entry.client !== client) continue;
-      this.pendingCheckin.delete(id);
-      entry.resolve({ ok: false, target: entry.target, claimedNow: false, alreadyClaimed: false, message: reason });
     }
   }
 
@@ -438,10 +432,6 @@ export class BrowserBridgeHub {
       this.pendingWake.delete(id);
       entry.resolve({ ok: false, error: reason, openProviders: [] });
     }
-    for (const [id, entry] of [...this.pendingCheckin.entries()]) {
-      this.pendingCheckin.delete(id);
-      entry.resolve({ ok: false, target: entry.target, claimedNow: false, alreadyClaimed: false, message: reason });
-    }
   }
 
   runProvider(provider: AgentId, options: AdapterRunOptions): Promise<void> {
@@ -461,7 +451,10 @@ export class BrowserBridgeHub {
         const cur = this.pending.get(id);
         if (cur) {
           this.finishJob(cur);
-          cur.client.socket.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+          const cancelClient = cur.client.socket.isOpen ? cur.client : this.pickClient(provider);
+          if (cancelClient?.socket.isOpen) {
+            cancelClient.socket.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+          }
           resolve();
         }
       };
@@ -475,12 +468,16 @@ export class BrowserBridgeHub {
         onAbort,
         firstByteTimer: null,
         hardTimer: null,
+        disconnectGraceTimer: null,
+        emittedText: "",
       };
       // Server-side watchdog so a sleeping/throttled background tab can never hang the UI forever
       job.firstByteTimer = setTimeout(() => {
         if (!this.pending.has(id)) return;
         this.finishJob(job);
-        job.client.socket.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+        if (job.client.socket.isOpen) {
+          job.client.socket.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+        }
         options.onEvent({
           type: "error",
           message: `${provider} 超过 65 秒无首字响应（常见原因：Edge 后台标签页休眠/未刷新扩展，或网页未自动发出消息）。请切到浏览器该标签页看一眼，或在 edge://extensions 点一下「重新加载」后重试。`,
@@ -491,7 +488,9 @@ export class BrowserBridgeHub {
       job.hardTimer = setTimeout(() => {
         if (!this.pending.has(id)) return;
         this.finishJob(job);
-        job.client.socket.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+        if (job.client.socket.isOpen) {
+          job.client.socket.sendText(JSON.stringify({ type: "bridge:cancel", id, provider }));
+        }
         options.onEvent({
           type: "error",
           message: `${provider} 网页生成超过 240 秒未结束，已自动超时中止。`,
@@ -590,7 +589,7 @@ export class BrowserBridgeHub {
       return {
         ok: false,
         provider,
-        error: "浏览器扩展桥未连接，请先在电脑 Edge 确认 Hub Bridge 扩展处于开启状态。",
+        error: "浏览器扩展桥未连接，请先在电脑 Edge 确认 AgentDesk Bridge 扩展处于开启状态。",
         openProviders: this.aggregatedOpenProviders(),
       };
     }
@@ -623,50 +622,6 @@ export class BrowserBridgeHub {
     });
   }
 
-  async runWebCheckin(target: "doubao" | "trae"): Promise<{
-    ok: boolean;
-    target: "doubao" | "trae";
-    claimedNow: boolean;
-    alreadyClaimed: boolean;
-    needsLogin?: boolean;
-    message: string;
-  }> {
-    const label = target === "doubao" ? "豆包" : "TRAE CN";
-    const client = this.pickClient();
-    if (!client) {
-      return {
-        ok: false,
-        target,
-        claimedNow: false,
-        alreadyClaimed: false,
-        message: `${label} 需通过 Edge 扩展桥免密领取，当前扩展桥未连接。`,
-      };
-    }
-    return new Promise((resolve) => {
-      const reqId = crypto.randomUUID();
-      const timer = setTimeout(() => {
-        this.pendingCheckin.delete(reqId);
-        resolve({
-          ok: false,
-          target,
-          claimedNow: false,
-          alreadyClaimed: false,
-          message: `${label} 签到超时（请先在 edge://extensions 点「重新加载」升级扩展，并确认 Edge 已登录 ${target === "doubao" ? "www.doubao.com" : "www.trae.cn"}）`,
-        });
-      }, 25_000);
-      timer.unref?.();
-      this.pendingCheckin.set(reqId, {
-        client,
-        target,
-        resolve: (res) => {
-          clearTimeout(timer);
-          resolve(res);
-        },
-      });
-      client.socket.sendText(JSON.stringify({ type: "bridge:checkin", id: reqId, target }));
-    });
-  }
-
   createAdapter(id: AgentId): CliAdapter {
     return {
       id,
@@ -676,7 +631,7 @@ export class BrowserBridgeHub {
   }
 
   close(): void {
-    this.failAllPending("本地 AI 协作室服务已关闭。");
+    this.failAllPending("AgentDesk 本地服务已关闭。");
     for (const c of [...this.clients]) {
       this.clients.delete(c);
       c.socket.close(1001, "Server shutting down");

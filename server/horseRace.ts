@@ -24,7 +24,7 @@ import {
   runShellCommand,
 } from "./worktree.ts";
 
-const DOMESTIC_AGENTS: readonly DomesticAgentId[] = ["doubao", "workbuddy", "trae"];
+const DOMESTIC_AGENTS: readonly DomesticAgentId[] = ["doubao", "workbuddy"];
 const DEFAULT_RACERS: readonly DomesticAgentId[] = ["doubao", "workbuddy"];
 const DOMESTIC_SET: ReadonlySet<string> = new Set(DOMESTIC_AGENTS);
 const MAX_STORED_RACES = 50;
@@ -38,7 +38,6 @@ const GENERIC_JSON_FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/gi;
 const AGENT_DISPLAY_FALLBACK: Record<DomesticAgentId, string> = {
   doubao: "豆包",
   workbuddy: "WorkBuddy",
-  trae: "Trae",
 };
 
 function nowIso(): string {
@@ -272,9 +271,10 @@ export function computeDeterministicVerdict(racers: HorseRaceRacer[]): HorseRace
   const winner = candidates[0] ?? null;
   if (!winner) {
     return {
+      judgeAgentId: null,
       winnerAgentId: null,
-      summary: "本次赛马暂无正常交卷的可用方案，建议检查错误后重试或全部丢弃",
-      reason: "所有参赛干将均未正常完成任务，系统未自动推荐合并版本。",
+      summary: "门禁与实测客观判定：暂无正常交卷的可用方案，建议检查错误后重试或全部丢弃",
+      reason: "未启用裁判大模型，按客观规则（门禁通过 > 完整交卷 > 有效改动 > 交付速度）判定：所有参赛干将均未正常完成任务。",
       scores,
     };
   }
@@ -283,7 +283,7 @@ export function computeDeterministicVerdict(racers: HorseRaceRacer[]): HorseRace
   const winnerScore = scores[winner.agentId]?.score ?? 0;
   const runnerUp = candidates[1] ?? racers.find((r) => r.agentId !== winner.agentId) ?? null;
 
-  let reason = `${winnerName} 综合得分 ${winnerScore} 分`;
+  let reason = `客观规则判定（门禁通过 > 完整交卷 > 有效改动 > 速度）：${winnerName} 综合得分 ${winnerScore} 分`;
   if (winner.verifyResult?.ok) {
     reason += "，自动实测验证门禁通过";
     if (runnerUp?.verifyResult && !runnerUp.verifyResult.ok) {
@@ -299,8 +299,9 @@ export function computeDeterministicVerdict(racers: HorseRaceRacer[]): HorseRace
   }
 
   return {
+    judgeAgentId: null,
     winnerAgentId: winner.agentId,
-    summary: `推荐采用 ${winnerName} 方案（${winnerScore} 分）`,
+    summary: `门禁与实测客观判定：推荐采用 ${winnerName} 方案（${winnerScore} 分）`,
     reason: `${reason}。`,
     scores,
   };
@@ -454,18 +455,10 @@ export class HorseRaceEngine {
       return ready;
     }
 
-    // Default preference: ["doubao", "workbuddy"], fallback to any other powered-on domestic worker ("trae")
+    // Default preference: ["doubao", "workbuddy"]
     const ready: DomesticAgentId[] = [];
     for (const id of DEFAULT_RACERS) {
       if (this.isAgentReady(id)) ready.push(id);
-    }
-    if (ready.length < 2) {
-      for (const id of DOMESTIC_AGENTS) {
-        if (!ready.includes(id) && this.isAgentReady(id)) {
-          ready.push(id);
-          if (ready.length >= 2) break;
-        }
-      }
     }
     if (ready.length < 2) {
       const offlineDefaults = DEFAULT_RACERS.filter((id) => !this.isAgentReady(id)).map((id) =>
@@ -478,9 +471,10 @@ export class HorseRaceEngine {
   }
 
   private resolveJudge(
-    racers: DomesticAgentId[],
+    _racers: DomesticAgentId[],
     input: StartHorseRaceInput
-  ): { judgeAgentId: AgentId; judgeModel?: string; judgeEffort?: string } {
+  ): { judgeAgentId: AgentId | null; judgeModel?: string; judgeEffort?: string } {
+    // (a) Explicit online judgeAgentId if passed
     if (input.judgeAgentId && this.isAgentReady(input.judgeAgentId)) {
       return {
         judgeAgentId: input.judgeAgentId,
@@ -489,23 +483,20 @@ export class HorseRaceEngine {
       };
     }
 
-    const orchCfg = this.powerGate.getConfig().orchestration;
-    if (orchCfg.defaultFacilitator && this.isAgentReady(orchCfg.defaultFacilitator)) {
-      const sameAsRequested = !input.judgeAgentId || input.judgeAgentId === orchCfg.defaultFacilitator;
+    // (b) First ALREADY-ONLINE foreign brain (strictly power === "on", never wake OFF brains)
+    const preferredBrains: AgentId[] = ["gemini", "claude", "chatgpt", "grok"];
+    const onlineBrain = preferredBrains.find((id) => this.isAgentReady(id));
+    if (onlineBrain) {
       return {
-        judgeAgentId: orchCfg.defaultFacilitator,
-        judgeModel: sameAsRequested
-          ? input.judgeModel?.trim() || orchCfg.facilitatorModel?.trim() || undefined
-          : orchCfg.facilitatorModel?.trim() || undefined,
-        judgeEffort: sameAsRequested
-          ? input.judgeEffort?.trim() || orchCfg.facilitatorEffort?.trim() || undefined
-          : orchCfg.facilitatorEffort?.trim() || undefined,
+        judgeAgentId: onlineBrain,
+        judgeModel: undefined,
+        judgeEffort: undefined,
       };
     }
 
-    // Fallback safely to first ON domestic racer without passing an incompatible foreign model
+    // (c) Deterministic rubric (Verify Gate > non-empty diff > faster duration). NEVER self-judge!
     return {
-      judgeAgentId: racers[0],
+      judgeAgentId: null,
       judgeModel: undefined,
       judgeEffort: undefined,
     };
@@ -592,7 +583,7 @@ export class HorseRaceEngine {
       baseBranch,
       verifyCommand,
       judgeAgentId,
-      judgeModel: judgeModel ?? this.powerGate.getAgent(judgeAgentId).model ?? null,
+      judgeModel: judgeAgentId ? (judgeModel ?? this.powerGate.getAgent(judgeAgentId).model ?? null) : null,
       phase: "preparing",
       racers: racerIds.map((agentId) => ({
         agentId,
@@ -846,16 +837,16 @@ export class HorseRaceEngine {
       return structuredClone(run);
     }
 
-    // 8. Brain / Captain Judge (phase: "judging")
+    // 8. Brain Judge or Deterministic Rubric (phase: "judging")
     run.phase = "judging";
     run.updatedAt = nowIso();
     this.persist();
     this.emit(run);
 
-    const judgePrompt = this.buildJudgePrompt(run, rawDiffByAgent);
     let verdict: HorseRaceVerdict | null = null;
 
-    if (this.isAgentReady(judgeAgentId)) {
+    if (judgeAgentId && this.isAgentReady(judgeAgentId)) {
+      const judgePrompt = this.buildJudgePrompt(run, rawDiffByAgent);
       try {
         const res = await this.chatEngine.runSilentPrompt({
           conversationId,
@@ -866,7 +857,10 @@ export class HorseRaceEngine {
         });
         if (res.model) run.judgeModel = res.model;
         if (res.status === "done" && res.content.trim()) {
-          verdict = parseRaceVerdictJson(res.content, racerIds);
+          const parsed = parseRaceVerdictJson(res.content, racerIds);
+          if (parsed) {
+            verdict = { ...parsed, judgeAgentId };
+          }
         }
       } catch {
         verdict = null;
@@ -888,6 +882,10 @@ export class HorseRaceEngine {
     const fallbackVerdict = computeDeterministicVerdict(run.racers);
     if (!verdict) {
       verdict = fallbackVerdict;
+      if (!judgeAgentId) {
+        run.judgeAgentId = null;
+        run.judgeModel = null;
+      }
     } else {
       // Ensure every racer has a score entry (fill missing from deterministic rubric)
       for (const r of run.racers) {
