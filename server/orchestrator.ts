@@ -486,7 +486,7 @@ export class LeadOrchestrator {
     const otherOwnedBySubtask = (selfId: string): string[] =>
       run!.subtasks.filter((s) => s.id !== selfId).flatMap((s) => s.ownedPaths);
 
-    // Phase 2: Execute all assigned subtasks TRULY CONCURRENTLY!
+    // Phase 2: Execute primary/executor subtasks concurrently FIRST, then any critic subtasks so Critics see real deliveries!
     const updateSubtask = (subtaskId: string, patch: Partial<OrchestrationSubtask>) => {
       const latest = this.db.getOrchestration(orchId);
       if (!latest) return;
@@ -495,8 +495,7 @@ export class LeadOrchestrator {
       this.emit(next);
     };
 
-    await Promise.all(
-      toRun.map(async (st) => {
+    const runSubtask = async (st: OrchestrationSubtask) => {
         if (this.stoppedIds.has(orchId)) return;
 
         let workDirOverride: string | undefined;
@@ -551,6 +550,9 @@ export class LeadOrchestrator {
           st.capability === "work_chat" && preVerifyCmd
             ? `【项目自动验证门禁】完成后系统将在你的工作目录自动执行 \`${preVerifyCmd}\` 实测验收，请确保你的代码能直接通过该验证。`
             : "",
+          st.capability === "chat_only"
+            ? "【纯 Chat 只读提示】你当前处于纯 Chat 模式（本地文件读写与终端工具均已关闭，切勿输出工具调用或伪造命令），请直接根据群聊上下文与已解析文档给出简练中文专业建议或复核意见。"
+            : "",
           st.ownedPaths.length > 0 ? `【允许你负责修改的文件范围】${st.ownedPaths.join(", ")}` : "",
           forbiddenOthers.length > 0 ? `【禁止修改以下由其他成员负责的文件】${forbiddenOthers.join(", ")}` : "",
         ]
@@ -600,8 +602,9 @@ export class LeadOrchestrator {
             summary: err instanceof Error ? err.message : String(err),
           });
         }
-      })
-    );
+      };
+
+    await Promise.all(toRun.map(runSubtask));
 
     if (this.stoppedIds.has(orchId)) return this.db.getOrchestration(orchId)!;
 

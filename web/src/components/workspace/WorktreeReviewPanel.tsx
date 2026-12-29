@@ -80,6 +80,8 @@ export function WorktreeReviewPanel({
   project,
   directLoopback,
   agents,
+  refreshTick,
+  autoSelectSeq,
   onRefreshProjects,
   onToast,
   onActiveCountChange,
@@ -89,6 +91,8 @@ export function WorktreeReviewPanel({
   project?: Project | null;
   directLoopback?: boolean;
   agents: AgentConfig[];
+  refreshTick?: number;
+  autoSelectSeq?: number;
   onRefreshProjects?: () => void;
   onToast: (msg: string) => void;
   onActiveCountChange?: (count: number) => void;
@@ -127,27 +131,6 @@ export function WorktreeReviewPanel({
 
   const onlineWorkers = agents.filter((a) => a.group === "worker" && !a.locked && a.power === "on");
 
-  const loadList = useCallback(async () => {
-    if (!conversationId) return;
-    setLoading(true);
-    try {
-      const res = await api.listWorktrees(conversationId);
-      setGit(res.git);
-      setWorktrees(res.worktrees);
-      onActiveCountChange?.(res.worktrees.filter((w) => w.status === "active").length);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "加载 Git 沙箱失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [conversationId, workDir, onToast, onActiveCountChange]);
-
-  useEffect(() => {
-    setSelectedId(null);
-    setDiff(null);
-    void loadList();
-  }, [loadList]);
-
   const loadDiff = useCallback(
     async (wtId: string) => {
       setSelectedId(wtId);
@@ -166,6 +149,45 @@ export function WorktreeReviewPanel({
     },
     [onToast]
   );
+
+  const loadList = useCallback(
+    async (opts?: { autoSelectFirstActive?: boolean }) => {
+      if (!conversationId) return;
+      setLoading(true);
+      try {
+        const res = await api.listWorktrees(conversationId);
+        setGit(res.git);
+        setWorktrees(res.worktrees);
+        const actives = res.worktrees.filter((w) => w.status === "active");
+        onActiveCountChange?.(actives.length);
+        if (opts?.autoSelectFirstActive && actives.length > 0) {
+          void loadDiff(actives[0].id);
+        }
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "加载 Git 沙箱失败");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [conversationId, workDir, onToast, onActiveCountChange, loadDiff]
+  );
+
+  useEffect(() => {
+    setSelectedId(null);
+    setDiff(null);
+    void loadList({ autoSelectFirstActive: Boolean(autoSelectSeq && autoSelectSeq > 0) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId, workDir]);
+
+  useEffect(() => {
+    if (!refreshTick) return;
+    void loadList();
+  }, [refreshTick, loadList]);
+
+  useEffect(() => {
+    if (!autoSelectSeq) return;
+    void loadList({ autoSelectFirstActive: true });
+  }, [autoSelectSeq, loadList]);
 
   const handleInitGit = async () => {
     setInitBusy(true);
@@ -338,7 +360,7 @@ export function WorktreeReviewPanel({
   };
 
   return (
-    <div className="space-y-3">
+    <div className="min-w-0 max-w-full space-y-3 overflow-x-hidden">
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: "var(--hub-text-muted)" }}>
           <GitBranch size={12} style={{ color: "var(--hub-accent)" }} />
@@ -584,7 +606,7 @@ export function WorktreeReviewPanel({
       {/* Selected Worktree Red/Green Diff & Merge / Rework Console */}
       {selectedWt && selectedWt.status === "active" && (
         <div
-          className="space-y-2.5 rounded-xl border p-2.5"
+          className="min-w-0 max-w-full space-y-2.5 overflow-hidden rounded-xl border p-2.5"
           style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
         >
           <div className="flex items-center justify-between gap-2">
@@ -664,9 +686,10 @@ export function WorktreeReviewPanel({
                 )}
               </div>
               <div
-                className="max-h-72 overflow-auto rounded-lg border py-1"
+                className="max-h-72 w-full max-w-full overflow-x-auto overflow-y-auto rounded-lg border py-1"
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-code-bg)" }}
               >
+                <div className="min-w-full w-max">
                 {parsedDiffLines.map((line) => {
                   let bg = "transparent";
                   let color = "var(--hub-text-secondary)";
@@ -716,7 +739,7 @@ export function WorktreeReviewPanel({
                       {lineComments.map((c) => (
                         <div
                           key={c.id}
-                          className="mx-2 my-1 flex items-start justify-between gap-2 rounded-lg border px-2 py-1 text-[10.5px]"
+                          className="sticky left-2 mx-2 my-1 flex max-w-[235px] items-start justify-between gap-2 whitespace-normal break-words rounded-lg border px-2 py-1 text-[10.5px]"
                           style={{
                             borderColor: "var(--hub-accent)",
                             background: "var(--hub-accent-soft)",
@@ -742,7 +765,7 @@ export function WorktreeReviewPanel({
 
                       {isDrafting && (
                         <div
-                          className="mx-2 my-1 flex gap-1.5 rounded-lg border p-1.5"
+                          className="sticky left-2 mx-2 my-1 flex max-w-[235px] gap-1.5 rounded-lg border p-1.5"
                           style={{ borderColor: "var(--hub-accent)", background: "var(--hub-surface)" }}
                         >
                           <input
@@ -779,6 +802,7 @@ export function WorktreeReviewPanel({
                     </div>
                   );
                 })}
+                </div>
               </div>
 
               {/* Verify Gate Bar (Run real test/build inside this sandbox!) */}

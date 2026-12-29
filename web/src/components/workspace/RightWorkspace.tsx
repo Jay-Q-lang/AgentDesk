@@ -69,6 +69,7 @@ export function RightWorkspace({
   openTabs,
   activeTabId,
   requestedSubTab,
+  worktreeTick,
   directLoopback,
   onOpenArtifact,
   onCloseTab,
@@ -111,6 +112,7 @@ export function RightWorkspace({
   openTabs: Artifact[];
   activeTabId: string; // "summary" or artifact.id
   requestedSubTab?: { tab: "room" | "files" | "review" | "tasks" | "skills"; seq: number } | null;
+  worktreeTick?: number;
   directLoopback: boolean;
   onOpenArtifact: (art: Artifact) => void;
   onCloseTab: (artId: string) => void;
@@ -217,7 +219,7 @@ export function RightWorkspace({
 
   return (
     <aside
-      className={`${widthClass} flex h-full flex-col border-l transition-all duration-200`}
+      className={`${widthClass} flex h-full flex-col overflow-x-hidden border-l transition-all duration-200`}
       style={{ background: "var(--hub-surface)", borderColor: "var(--hub-border-subtle)" }}
     >
       {/* Top tab strip (WorkBuddy multi-tab + Doubao summary tab + fullscreen + collapse) */}
@@ -360,7 +362,7 @@ export function RightWorkspace({
             })}
           </div>
 
-          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 text-xs">
+          <div className="min-h-0 min-w-0 flex-1 space-y-5 overflow-y-auto overflow-x-hidden px-4 py-4 text-xs">
           {/* TAB 1: Room (Group Notice + Task Ledger + Live Members) */}
           {subTab === "room" && (
             <>
@@ -868,6 +870,8 @@ export function RightWorkspace({
               project={project}
               directLoopback={directLoopback}
               agents={agents}
+              refreshTick={worktreeTick}
+              autoSelectSeq={requestedSubTab?.tab === "review" ? requestedSubTab.seq : 0}
               onRefreshProjects={onRefreshProjects}
               onToast={onToast}
               onActiveCountChange={setActiveWorktreeCount}

@@ -898,6 +898,7 @@ export function App() {
             openTabs={openTabs}
             activeTabId={activeTabId}
             requestedSubTab={requestedSubTab}
+            worktreeTick={hub.worktreeTick}
             directLoopback={hub.directLoopback}
             onOpenArtifact={handleOpenArtifact}
             onCloseTab={handleCloseTab}
@@ -1025,7 +1026,7 @@ export function App() {
             color: "var(--hub-text)",
           }}
         >
-          <span className="min-w-0 flex-1 leading-relaxed">{hub.toast}</span>
+          <span className="min-w-0 flex-1 leading-relaxed">{hub.toast.text}</span>
           <button
             type="button"
             onClick={hub.dismissToast}

@@ -64,6 +64,7 @@ export function useHub() {
   const [orchestrations, setOrchestrations] = useState<OrchestrationRun[]>([]);
   const [races, setRaces] = useState<HorseRaceRun[]>([]);
   const [botSuggestions, setBotSuggestions] = useState<BotSuggestion[]>([]);
+  const [worktreeTick, setWorktreeTick] = useState(0);
   const [moderatorStatus, setModeratorStatus] = useState<ModeratorStatus>({
     conversationId: "hall",
     running: false,
@@ -71,12 +72,36 @@ export function useHub() {
     maxRounds: 5,
   });
 
-  const [toast, setToast] = useState<string | null>(null);
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const [toast, setToast] = useState<{ text: string; sticky?: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useCallback((msg: string, opts?: { sticky?: boolean }) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    const sticky = Boolean(opts?.sticky);
+    setToast({ text: msg, sticky });
+    if (!sticky) {
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
+        setToast((cur) => (cur?.text === msg ? null : cur));
+      }, 3600);
+    }
   }, []);
   const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
     setToast(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   const loadConversation = useCallback(async (id: string) => {
@@ -317,6 +342,10 @@ export function useHub() {
           }
           return [...prev, parsed.race];
         });
+      } else if (parsed.type === "worktree.upsert") {
+        if (parsed.worktree.conversationId === activeIdRef.current) {
+          setWorktreeTick((n) => n + 1);
+        }
       } else if (parsed.type === "bot.suggestion.upsert") {
         setBotSuggestions((prev) => {
           const idx = prev.findIndex((s) => s.id === parsed.suggestion.id);
@@ -365,7 +394,7 @@ export function useHub() {
             }
           }
         } else {
-          showToast(`${parsed.title}：${parsed.body.slice(0, 60)}`);
+          showToast(`${parsed.title}：${parsed.body.slice(0, 80)}`, { sticky: true });
         }
       }
     };
@@ -452,6 +481,7 @@ export function useHub() {
     orchestrations,
     races,
     botSuggestions,
+    worktreeTick,
     moderatorStatus,
     toast,
     showToast,

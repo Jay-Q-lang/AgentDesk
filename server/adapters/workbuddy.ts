@@ -16,9 +16,81 @@ const asObj = (v: unknown): Obj | null => (v && typeof v === "object" && !Array.
 const asStr = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const asNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
-/** Strip leaked raw `<tool_calls:...>` XML blocks emitted occasionally when tools are disabled. */
+/** Strip leaked raw `<tool_calls:...>` / `<tool_call:...>` XML blocks emitted occasionally when tools are disabled. */
 export function stripLeakedToolCalls(text: string): string {
-  return text.replace(/<tool_calls:[^>]*>[\s\S]*?<\/tool_calls:[^>]*>/g, "").trim();
+  return text
+    .replace(/<tool_calls:[^>]*>[\s\S]*?<\/tool_calls:[^>]*>/gi, "")
+    .replace(/<tool_calls:[^>]*>[\s\S]*$/gi, "")
+    .replace(/<tool_call:[^>]*>[\s\S]*?<\/tool_call:[^>]*>/gi, "")
+    .replace(/<tool_call:[^>]*>[\s\S]*$/gi, "")
+    .replace(/<\/?(?:tool_calls|tool_call|arg_key|arg_value):[^>]*>/gi, "")
+    .trim();
+}
+
+/** Stateful streaming filter that suppresses raw `<tool_calls:...>` blocks as chunks arrive. */
+export function createToolCallStreamFilter() {
+  let pending = "";
+  let inBlockedTag = false;
+  let closeTagRe: RegExp | null = null;
+
+  return {
+    push(chunk: string): string {
+      if (!chunk) return "";
+      let buf = pending + chunk;
+      pending = "";
+      let out = "";
+
+      while (buf.length > 0) {
+        if (inBlockedTag) {
+          const endMatch = closeTagRe?.exec(buf);
+          if (endMatch) {
+            buf = buf.slice(endMatch.index + endMatch[0].length);
+            inBlockedTag = false;
+            closeTagRe = null;
+          } else {
+            pending = buf.slice(-40);
+            buf = "";
+          }
+          continue;
+        }
+
+        const startMatch = /<tool_calls?:[^>]*>/i.exec(buf);
+        if (startMatch) {
+          out += buf.slice(0, startMatch.index);
+          const tagName = startMatch[0].toLowerCase().startsWith("<tool_calls:") ? "tool_calls" : "tool_call";
+          inBlockedTag = true;
+          closeTagRe = new RegExp(`</${tagName}:[^>]*>`, "i");
+          buf = buf.slice(startMatch.index + startMatch[0].length);
+          continue;
+        }
+
+        const lastLt = buf.lastIndexOf("<");
+        if (lastLt >= 0) {
+          const tail = buf.slice(lastLt);
+          if (
+            tail.length < 28 &&
+            (/^<tool_calls?(:[^>]*)?$/i.test(tail) || "<tool_calls:".startsWith(tail.toLowerCase()))
+          ) {
+            out += buf.slice(0, lastLt);
+            pending = tail;
+            buf = "";
+            continue;
+          }
+        }
+
+        out += buf;
+        buf = "";
+      }
+      return out;
+    },
+    flush(): string {
+      const rem = inBlockedTag ? "" : stripLeakedToolCalls(pending);
+      pending = "";
+      inBlockedTag = false;
+      closeTagRe = null;
+      return rem;
+    },
+  };
 }
 
 export function parseWorkbuddyLine(line: string, opts: { hasStreamedDelta?: boolean; hasStreamedThinking?: boolean } = {}): AdapterEvent[] {
@@ -79,7 +151,8 @@ export function parseWorkbuddyLine(line: string, opts: { hasStreamedDelta?: bool
       if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking && !opts.hasStreamedThinking) {
         out.push({ type: "thinking", text: b.thinking });
       } else if (b.type === "text" && typeof b.text === "string" && b.text && !opts.hasStreamedDelta) {
-        out.push({ type: "delta", text: b.text });
+        const cleanText = stripLeakedToolCalls(b.text);
+        if (cleanText) out.push({ type: "delta", text: cleanText });
       } else if (b.type === "tool_use") {
         const name = asStr(b.name) || "工具";
         out.push({ type: "step", text: `调用工具：${name}` });
@@ -117,7 +190,8 @@ export function parseWorkbuddyLine(line: string, opts: { hasStreamedDelta?: bool
     if (isError) {
       out.push({ type: "error", message: resultText?.trim() || errors.join("\n") || "WorkBuddy 执行失败" });
     } else {
-      out.push({ type: "done", finalText: resultText?.trim() ? resultText : null });
+      const cleaned = resultText ? stripLeakedToolCalls(resultText) : "";
+      out.push({ type: "done", finalText: cleaned || null });
     }
     return out;
   }
@@ -184,6 +258,7 @@ interface WarmTurn {
   hasStreamedDelta: boolean;
   hasStreamedThinking: boolean;
   accRaw: string;
+  streamFilter: ReturnType<typeof createToolCallStreamFilter>;
   resolve: () => void;
   onAbort: () => void;
 }
@@ -362,16 +437,24 @@ export class WorkbuddyAdapter implements CliAdapter {
         if (ev.type === "delta") {
           turn.hasStreamedDelta = true;
           turn.accRaw += ev.text;
+          const safeDelta = turn.streamFilter.push(ev.text);
+          if (safeDelta) turn.options.onEvent({ type: "delta", text: safeDelta });
+          continue;
         }
         if (ev.type === "thinking") turn.hasStreamedThinking = true;
         if (ev.type === "done") {
+          const rem = turn.streamFilter.flush();
+          if (rem) turn.options.onEvent({ type: "delta", text: rem });
           const finalClean =
             typeof ev.finalText === "string" ? stripLeakedToolCalls(ev.finalText) : stripLeakedToolCalls(turn.accRaw);
           wp.currentTurn = null;
           wp.busy = false;
           turn.options.signal.removeEventListener("abort", turn.onAbort);
           wp.idleTimer = setTimeout(() => wp.close(), WARM_IDLE_TTL_MS);
-          turn.options.onEvent({ type: "done", finalText: finalClean || null });
+          turn.options.onEvent({
+            type: "done",
+            finalText: finalClean || (/<tool_calls?:/i.test(turn.accRaw) ? "（已完成只读审阅，当前无需修改文件。）" : null),
+          });
           turn.resolve();
           return;
         }
@@ -447,6 +530,7 @@ export class WorkbuddyAdapter implements CliAdapter {
         hasStreamedDelta: false,
         hasStreamedThinking: false,
         accRaw: "",
+        streamFilter: createToolCallStreamFilter(),
         resolve,
         onAbort,
       };
@@ -482,6 +566,8 @@ export class WorkbuddyAdapter implements CliAdapter {
     return new Promise((resolve) => {
       let hasStreamedDelta = false;
       let hasStreamedThinking = false;
+      let accRaw = "";
+      const streamFilter = createToolCallStreamFilter();
       let sentDone = false;
       let sentError = false;
       let stderrTail = "";
@@ -508,9 +594,26 @@ export class WorkbuddyAdapter implements CliAdapter {
         logStream?.write(line + "\n");
         const events = parseWorkbuddyLine(line, { hasStreamedDelta, hasStreamedThinking });
         for (const ev of events) {
-          if (ev.type === "delta") hasStreamedDelta = true;
+          if (ev.type === "delta") {
+            hasStreamedDelta = true;
+            accRaw += ev.text;
+            const safeDelta = streamFilter.push(ev.text);
+            if (safeDelta) options.onEvent({ type: "delta", text: safeDelta });
+            continue;
+          }
           if (ev.type === "thinking") hasStreamedThinking = true;
-          if (ev.type === "done") sentDone = true;
+          if (ev.type === "done") {
+            sentDone = true;
+            const rem = streamFilter.flush();
+            if (rem) options.onEvent({ type: "delta", text: rem });
+            const finalClean =
+              typeof ev.finalText === "string" ? stripLeakedToolCalls(ev.finalText) : stripLeakedToolCalls(accRaw);
+            options.onEvent({
+              type: "done",
+              finalText: finalClean || (/<tool_calls?:/i.test(accRaw) ? "（已完成只读审阅，当前无需修改文件。）" : null),
+            });
+            continue;
+          }
           if (ev.type === "error") sentError = true;
           options.onEvent(ev);
         }

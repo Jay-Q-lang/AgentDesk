@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildWorkbuddyArgs, parseWorkbuddyLine, stripLeakedToolCalls } from "../server/adapters/workbuddy.ts";
+import { buildWorkbuddyArgs, createToolCallStreamFilter, parseWorkbuddyLine, stripLeakedToolCalls } from "../server/adapters/workbuddy.ts";
 import { buildDoubaoArgs, parseDoubaoLine } from "../server/adapters/doubao.ts";
 import type { CliAdapter } from "../server/adapters/types.ts";
 import { loadConfig } from "../server/config.ts";
@@ -70,6 +70,22 @@ test("WorkBuddy warm stream-json args & session_id parsing + leaked tool XML str
 
   const cleaned = stripLeakedToolCalls('好的<tool_calls:abc><tool_call:abc>Write</tool_call:abc></tool_calls:abc>明白！');
   assert.equal(cleaned, "好的明白！");
+  assert.equal(
+    stripLeakedToolCalls('先看看<tool_calls:6124c78e><tool_call:6124c78e>Bash<arg_key:6124c78e>command'),
+    "先看看"
+  );
+
+  const f = createToolCallStreamFilter();
+  let streamed = "";
+  for (const chunk of [
+    "I'll check files.<tool",
+    "_calls:6124c78e><tool_call:6124c78e>Bash<arg_key:6124c78e>cmd</arg_key:6124c78e></tool_call:6124c78e></tool",
+    "_calls:6124c78e> Done!",
+  ]) {
+    streamed += f.push(chunk);
+  }
+  streamed += f.flush();
+  assert.equal(streamed, "I'll check files. Done!");
 });
 
 test("Doubao args pass --resume when resuming room session and parse session_id", () => {
