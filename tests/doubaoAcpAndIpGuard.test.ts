@@ -170,6 +170,180 @@ test("DoubaoAdapter prewarms ACP session with zero prompts and reuses warm proce
   }
 });
 
+test("DoubaoAdapter graceful ACP session/cancel keeps warm process alive for immediate steered follow-up", async () => {
+  let spawnCount = 0;
+  let cancelCount = 0;
+  let activePromptReqId: number | null = null;
+  let killCount = 0;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-db-steer-"));
+
+  const adapter = new DoubaoAdapter({
+    binPath: "fake-doubao",
+    sandboxDir: dir,
+    acpCancelGraceMs: 400,
+    spawnFn: (() => {
+      spawnCount += 1;
+      const child = new EventEmitter() as ChildProcess & {
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        killed: boolean;
+      };
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.killed = false;
+      (child as unknown as { kill: () => boolean }).kill = () => {
+        killCount += 1;
+        child.killed = true;
+        child.emit("close", 0);
+        return true;
+      };
+      const writeObj = (o: unknown) => child.stdout.write(`${JSON.stringify(o)}\n`);
+      let inBuf = "";
+      child.stdin.on("data", (chunk: Buffer) => {
+        inBuf += chunk.toString("utf8");
+        const lines = inBuf.split(/\r?\n/);
+        inBuf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const req = JSON.parse(line) as { id?: number; method: string; params?: Record<string, unknown> };
+          if (req.method === "initialize") {
+            writeObj({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+          } else if (req.method === "session/new") {
+            writeObj({ jsonrpc: "2.0", id: req.id, result: { sessionId: "c0ee0259-6dbb-4f2d-879a-30303ae32ea6" } });
+          } else if (req.method === "session/prompt") {
+            const blocks = (req.params?.prompt as Array<{ text?: string }>) ?? [];
+            const text = blocks.map((b) => b.text ?? "").join("\n");
+            if (text.includes("LONG_TASK")) {
+              activePromptReqId = req.id!;
+              writeObj({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "前半段" } } },
+              });
+            } else {
+              writeObj({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `纠偏回复:${text}` } } },
+              });
+              writeObj({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+            }
+          } else if (req.method === "session/cancel") {
+            cancelCount += 1;
+            if (activePromptReqId !== null) {
+              const idToCancel = activePromptReqId;
+              activePromptReqId = null;
+              setTimeout(() => {
+                writeObj({ jsonrpc: "2.0", id: idToCancel, result: { stopReason: "cancelled" } });
+              }, 15);
+            }
+          }
+        }
+      });
+      return child;
+    }) as unknown as typeof import("node:child_process").spawn,
+  });
+
+  try {
+    const ac1 = new AbortController();
+    const out1: string[] = [];
+    const turn1 = adapter.run({
+      prompt: "LONG_TASK",
+      cwd: dir,
+      capability: "work_chat",
+      sessionKey: "conv-steer",
+      signal: ac1.signal,
+      onEvent: (ev) => {
+        if (ev.type === "delta") {
+          out1.push(ev.text);
+          ac1.abort();
+        }
+      },
+    });
+    await turn1;
+
+    // Warm process must NOT have been killed; session/cancel handled it gracefully
+    assert.equal(cancelCount, 1);
+    assert.equal(killCount, 0);
+    assert.equal(adapter.hasWarmSession("conv-steer"), true);
+
+    // Immediate steered follow-up reuses the exact same warm ACP process!
+    const out2: string[] = [];
+    await adapter.run({
+      prompt: "改需求只写3句",
+      cwd: dir,
+      capability: "work_chat",
+      sessionKey: "conv-steer",
+      signal: new AbortController().signal,
+      onEvent: (ev) => {
+        if (ev.type === "delta") out2.push(ev.text);
+      },
+    });
+    assert.equal(spawnCount, 1);
+    assert.equal(out1.join(""), "前半段");
+    assert.equal(out2.join(""), "纠偏回复:改需求只写3句");
+  } finally {
+    adapter.closeAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DoubaoAdapter retries ACP once on transient auth_unavailable disconnect before fallback", async () => {
+  let spawnCount = 0;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-db-retry-"));
+  const adapter = new DoubaoAdapter({
+    binPath: "fake-doubao",
+    sandboxDir: dir,
+    retryDelaysMs: [10, 20],
+    sleepFn: async () => {},
+    spawnFn: (() => {
+      spawnCount += 1;
+      if (spawnCount === 1) {
+        const bad = new EventEmitter() as ChildProcess & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; killed: boolean };
+        bad.stdin = new PassThrough();
+        bad.stdout = new PassThrough();
+        bad.stderr = new PassThrough();
+        bad.killed = false;
+        (bad as unknown as { kill: () => boolean }).kill = () => { bad.killed = true; return true; };
+        setTimeout(() => {
+          bad.stderr.write("auth_unavailable: 运行时与共享服务断开连接，任务已停止。请重试\n");
+          bad.emit("close", 1);
+        }, 10);
+        return bad;
+      }
+      return createFakeAcpChild((text, writeObj) => {
+        writeObj({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `重连成功:${text}` } } },
+        });
+      });
+    }) as unknown as typeof import("node:child_process").spawn,
+  });
+
+  try {
+    const out: string[] = [];
+    await adapter.run({
+      prompt: "测试重连",
+      cwd: dir,
+      capability: "work_chat",
+      sessionKey: "conv-retry",
+      resumeSessionId: "c0ee0259-6dbb-4f2d-879a-30303ae32ea6",
+      signal: new AbortController().signal,
+      onEvent: (ev) => {
+        if (ev.type === "delta") out.push(ev.text);
+      },
+    });
+    assert.equal(spawnCount, 2);
+    assert.equal(out.join(""), "重连成功:测试重连");
+  } finally {
+    adapter.closeAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("PowerGate IP purity check parses ipapi.is risk levels, detects country jumps, and enforces foreign AI IP guardrail", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-ipguard-"));
   const cfgPath = path.join(dir, "config.json");

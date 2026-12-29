@@ -40,7 +40,7 @@ const MAX_GIT_DIFF_PROMPT_CHARS = 6_000;
 const AUTO_VERIFY_TIMEOUT_MS = 90_000;
 const AUTO_VERIFY_OUTPUT_CAP = 6_000;
 const STEER_PARTIAL_CAP = 600;
-const STEER_ABORT_WAIT_MS = 2_500;
+const STEER_ABORT_WAIT_MS = 3_000;
 
 export function parseLeadingMention(
   text: string,
