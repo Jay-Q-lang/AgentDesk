@@ -1299,7 +1299,7 @@ export function SettingsModal({
                           await api.patchSettings({ theme });
                           await onRefreshSettings();
                         }}
-                        className="flex items-start gap-3 rounded-xl border p-3.5 text-left transition-all"
+                        className="flex items-start gap-3 rounded-xl border p-3.5 text-left"
                         style={
                           settings.theme === theme
                             ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-text)" }

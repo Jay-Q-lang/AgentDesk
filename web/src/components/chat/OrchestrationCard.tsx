@@ -400,10 +400,15 @@ export function OrchestrationCard({
                     </div>
                   )}
 
-                  {/* Result summary */}
+                  {/* Result summary (sanitize any legacy leaked `<tool_calls:...>` XML) */}
                   {st.summary && (
                     <p className="leading-relaxed" style={{ color: "var(--hub-text-secondary)" }}>
-                      {st.summary}
+                      {st.summary
+                        .replace(/<tool_calls:[^>]*>[\s\S]*?<\/tool_calls:[^>]*>/gi, "")
+                        .replace(/<tool_calls:[^>]*>[\s\S]*$/gi, "")
+                        .replace(/<tool_call:[^>]*>[\s\S]*?<\/tool_call:[^>]*>/gi, "")
+                        .replace(/<\/?(?:tool_calls|tool_call|arg_key|arg_value):[^>]*>/gi, "")
+                        .trim() || "（已完成只读审阅）"}
                     </p>
                   )}
                 </div>
