@@ -213,7 +213,7 @@ export function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-2 backdrop-blur-[3px] md:p-5"
+      className="fixed inset-0 z-[62] flex items-center justify-center bg-black/45 p-2 backdrop-blur-[3px] md:p-5"
       onClick={onClose}
     >
       <div

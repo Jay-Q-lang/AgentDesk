@@ -833,7 +833,7 @@ export function Composer({
         )}
 
         {expandedEditor ? (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px] md:p-8">
+          <div className="fixed inset-0 z-[62] flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px] md:p-8">
             <div className="relative h-[78vh] w-full max-w-3xl">{composerCard}</div>
           </div>
         ) : (

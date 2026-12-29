@@ -85,7 +85,7 @@ export function ProjectRulesModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[3px] md:p-6"
+      className="fixed inset-0 z-[62] flex items-center justify-center bg-black/45 p-3 backdrop-blur-[3px] md:p-6"
       onClick={onClose}
     >
       <div

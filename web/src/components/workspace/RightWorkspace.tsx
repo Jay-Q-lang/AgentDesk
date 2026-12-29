@@ -154,8 +154,8 @@ export function RightWorkspace({
   };
 
   const widthClass = activeArtifact
-    ? "fixed inset-0 z-[55] w-full md:static md:w-[46%] md:min-w-[380px] md:max-w-[700px] md:shrink-0"
-    : "fixed inset-0 z-[55] w-full md:static md:w-[340px] md:shrink-0";
+    ? "fixed inset-0 max-md:z-[55] w-full md:static md:z-auto md:w-[46%] md:min-w-[380px] md:max-w-[700px] md:shrink-0"
+    : "fixed inset-0 max-md:z-[55] w-full md:static md:z-auto md:w-[340px] md:shrink-0";
 
   const panelEl = (
     <aside
