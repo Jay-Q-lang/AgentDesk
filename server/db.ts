@@ -122,6 +122,41 @@ export class HubDb {
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
+    this.recoverStaleRunningRecords();
+  }
+
+  private recoverStaleRunningRecords(): void {
+    const recoveredAt = nowIso();
+    const msgCols = this.tableColumns("messages");
+    if (msgCols.includes("status")) {
+      if (msgCols.includes("error_text")) {
+        this.db
+          .prepare(
+            `UPDATE messages
+             SET status = 'stopped',
+                 error_text = COALESCE(error_text, '服务已重启，上次生成已中断')
+             WHERE status = 'running'`
+          )
+          .run();
+      } else {
+        this.db.prepare(`UPDATE messages SET status = 'stopped' WHERE status = 'running'`).run();
+      }
+    }
+    const taskCols = this.tableColumns("tasks");
+    if (taskCols.includes("status")) {
+      if (taskCols.includes("finished_at")) {
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'stopped',
+                 finished_at = COALESCE(finished_at, ?)
+             WHERE status = 'running'`
+          )
+          .run(recoveredAt);
+      } else {
+        this.db.prepare(`UPDATE tasks SET status = 'stopped' WHERE status = 'running'`).run();
+      }
+    }
   }
 
   private tableExists(name: string): boolean {

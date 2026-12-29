@@ -61,12 +61,13 @@ test("Git worktree lifecycle isolates edits, computes red/green diff, merges cle
     assert.ok(diff1.totalAdditions >= 3);
     assert.match(diff1.rawDiff, /\+export const v = 2;/);
 
-    // 4. Discard wt2 -> removes directory & branch, main still untouched
+    // 4. Discard wt2 -> removes directory & branch, keeps .hub-worktrees while wt1 is active, main untouched
     await discardWorktree({ repoDir, worktreePath: wt2.worktreePath, branch: wt2.branch });
     assert.equal(fs.existsSync(wt2.worktreePath), false);
+    assert.equal(fs.existsSync(path.join(repoDir, ".hub-worktrees")), true);
     assert.equal(fs.readFileSync(path.join(repoDir, "app.ts"), "utf8"), "export const v = 1;\n");
 
-    // 5. Merge wt1 -> brings changes into main repo and cleans up worktree directory
+    // 5. Merge wt1 -> brings changes into main repo and cleans up worktree + now-empty .hub-worktrees dir
     const merged = await mergeWorktree({
       repoDir,
       worktreePath: wt1.worktreePath,
@@ -76,6 +77,7 @@ test("Git worktree lifecycle isolates edits, computes red/green diff, merges cle
     });
     assert.equal(merged.ok, true);
     assert.equal(fs.existsSync(wt1.worktreePath), false);
+    assert.equal(fs.existsSync(path.join(repoDir, ".hub-worktrees")), false);
     assert.match(fs.readFileSync(path.join(repoDir, "app.ts"), "utf8"), /export const v = 2;/);
     assert.equal(fs.existsSync(path.join(repoDir, "new-file.ts")), true);
   } finally {
@@ -135,6 +137,7 @@ test("HTTP Worktree API supports init-git, create sandbox, inspect diff, and mer
     const mergeData = (await mergeRes.json()) as { ok: boolean; worktree: { status: string } };
     assert.equal(mergeData.ok, true);
     assert.equal(mergeData.worktree.status, "merged");
+    assert.equal(fs.existsSync(path.join(workDir, ".hub-worktrees")), false);
     assert.equal(fs.readFileSync(path.join(workDir, "hello.txt"), "utf8").trim(), "from sandbox");
   } finally {
     await hub.close();

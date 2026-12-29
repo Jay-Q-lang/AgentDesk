@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentCapability,
   AgentId,
@@ -25,6 +25,12 @@ const RightWorkspace = lazy(() =>
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
+
+const MAX_UPLOAD_RAW_BYTES = 13 * 1024 * 1024; // ~17.3MB base64 JSON, cleanly under 18MB server cap
+
+function isMobileViewport(): boolean {
+  return typeof window !== "undefined" && window.innerWidth < 768;
+}
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -62,6 +68,8 @@ export function App() {
 
   const activeConvRef = useRef(hub.activeId);
   activeConvRef.current = hub.activeId;
+  const submitInFlightRef = useRef(false);
+  const busyMsgActionRef = useRef<Set<string>>(new Set());
 
   const [openTabs, setOpenTabs] = useState<Artifact[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("summary");
@@ -92,6 +100,195 @@ export function App() {
     );
   }, [hub.projects, hub.activeConversation]);
 
+  const primaryWorkerId: DomesticAgentId = hub.activeConversation?.primaryWorker ?? "doubao";
+  const activeWorkDir = hub.activeConversation?.workDir || hub.settings?.defaultWorkDir || "";
+
+  const primaryWorkerIdRef = useRef(primaryWorkerId);
+  primaryWorkerIdRef.current = primaryWorkerId;
+  const activeWorkDirRef = useRef(activeWorkDir);
+  activeWorkDirRef.current = activeWorkDir;
+  const agentsRef = useRef(hub.agents);
+  agentsRef.current = hub.agents;
+  const directLoopbackRef = useRef(hub.directLoopback);
+  directLoopbackRef.current = hub.directLoopback;
+
+  const ensureActiveConversationId = useCallback(async (): Promise<string> => {
+    if (activeConvRef.current) return activeConvRef.current;
+    const res = await api.createConversation({ title: "新任务" });
+    await hub.selectConversation(res.conversation.id);
+    return res.conversation.id;
+  }, [hub.selectConversation]);
+
+  const handleOpenArtifact = useCallback((art: Artifact) => {
+    setOpenTabs((prev) => (prev.some((t) => t.id === art.id) ? prev : [...prev, art]));
+    setActiveTabId(art.id);
+    setRightOpen(true);
+  }, []);
+
+  const openWorkspaceTab = useCallback((tab: WorkspaceSubTab, worktreeId?: string) => {
+    setRightOpen(true);
+    setActiveTabId("summary");
+    setRequestedSubTab({ tab, seq: Date.now(), worktreeId });
+  }, []);
+
+  const handleSendToPrimaryWorker = useCallback(
+    (prompt: string) => {
+      if (submitInFlightRef.current) return;
+      submitInFlightRef.current = true;
+      void (async () => {
+        try {
+          const convId = await ensureActiveConversationId();
+          await api.sendMessage(convId, {
+            text: prompt,
+            targetAgentId: primaryWorkerIdRef.current,
+            sourceChannel: isMobileViewport() ? "mobile" : "web",
+          });
+        } catch (err) {
+          hub.showToast(err instanceof Error ? err.message : "发送指令失败", { tone: "error" });
+        } finally {
+          submitInFlightRef.current = false;
+        }
+      })();
+    },
+    [ensureActiveConversationId, hub.showToast]
+  );
+
+  const handleFixVerifyGate = useCallback(
+    (msg: Message) => {
+      const gate = msg.verifyGate;
+      if (!gate) return;
+      const prompt = `自动验证门禁未通过，请直接定位并修复后确保门禁通过：\n- 命令：\`${gate.command}\`\n- 退出码：${gate.exitCode ?? "非零"}\n- 输出日志：\n\`\`\`\n${(gate.output || "（无输出）").slice(-2500)}\n\`\`\``;
+      handleSendToPrimaryWorker(prompt);
+    },
+    [handleSendToPrimaryWorker]
+  );
+
+  const handleRetryMessage = useCallback(
+    (msg: Message) => {
+      const key = `retry:${msg.id}`;
+      if (busyMsgActionRef.current.has(key)) return;
+      busyMsgActionRef.current.add(key);
+      void api
+        .retryMessage(msg.id)
+        .then(() => hub.showToast("正在重试本轮回复"))
+        .catch((e) => hub.showToast(e instanceof Error ? e.message : "重试失败", { tone: "error" }))
+        .finally(() => {
+          busyMsgActionRef.current.delete(key);
+        });
+    },
+    [hub.showToast]
+  );
+
+  const handleHandoffMessage = useCallback(
+    (msg: Message, target: DomesticAgentId) => {
+      const key = `handoff:${msg.id}:${target}`;
+      if (busyMsgActionRef.current.has(key)) return;
+      busyMsgActionRef.current.add(key);
+      void api
+        .handoffMessage(msg.id, target)
+        .then(() => hub.showToast(`⚡ 已交给 ${target === "doubao" ? "豆包" : "WorkBuddy"} 落地执行`))
+        .catch((e) => hub.showToast(e instanceof Error ? e.message : "交棒失败", { tone: "error" }))
+        .finally(() => {
+          busyMsgActionRef.current.delete(key);
+        });
+    },
+    [hub.showToast]
+  );
+
+  const handleRememberRule = useCallback(
+    (msg: Message) => {
+      const workDir = activeWorkDirRef.current;
+      if (!workDir) return;
+      const snippet = msg.content.replace(/\s+/g, " ").trim().slice(0, 220);
+      void api
+        .appendProjectMemory(workDir, snippet)
+        .then(() => hub.showToast("📝 已记为本项目规则（PROJECT_MEMORY.md）"))
+        .catch((e) => hub.showToast(e instanceof Error ? e.message : "保存项目规则失败", { tone: "error" }));
+    },
+    [hub.showToast]
+  );
+
+  const handleStopMessage = useCallback((msgId: string) => {
+    void api.stopMessage(msgId);
+  }, []);
+
+  const handleOpenPower = useCallback(() => setPowerOpen(true), []);
+
+  const handleMergeRaceWinner = useCallback(
+    async (raceId: string, agentId?: DomesticAgentId) => {
+      setRaceBusyId(raceId);
+      try {
+        const res = await api.mergeRaceWinner(raceId, agentId);
+        if (res.ok) {
+          const who = agentsRef.current.find((a) => a.id === (agentId ?? res.race.mergedAgentId))?.name ?? "赢家";
+          hub.showToast(`🏆 已将 ${who} 方案合并进主干${res.commitHash ? ` (${res.commitHash})` : ""}，败者沙箱已自动清理`);
+        } else {
+          hub.showToast(res.error || "合并失败，沙箱已完整保留", { tone: "error" });
+        }
+      } catch (err) {
+        hub.showToast(err instanceof Error ? err.message : "合并赢家失败", { tone: "error" });
+      } finally {
+        setRaceBusyId(null);
+      }
+    },
+    [hub.showToast]
+  );
+
+  const handleDiscardRace = useCallback(
+    async (raceId: string) => {
+      setRaceBusyId(raceId);
+      try {
+        await api.discardHorseRace(raceId);
+        hub.showToast("已丢弃本次赛马的全部沙箱分支，主干未受任何影响");
+      } catch (err) {
+        hub.showToast(err instanceof Error ? err.message : "丢弃赛马沙箱失败", { tone: "error" });
+      } finally {
+        setRaceBusyId(null);
+      }
+    },
+    [hub.showToast]
+  );
+
+  const handleStopRace = useCallback(
+    (raceId: string) => {
+      void api
+        .stopHorseRace(raceId)
+        .then(() => hub.showToast("已请求停止本次双人赛马"))
+        .catch((e) => hub.showToast(e instanceof Error ? e.message : "停止失败", { tone: "error" }));
+    },
+    [hub.showToast]
+  );
+
+  const handleOpenReviewTab = useCallback(
+    (worktreeId?: string) => openWorkspaceTab("review", worktreeId),
+    [openWorkspaceTab]
+  );
+
+  const handleTriggerUpload = useCallback(() => setUploadTriggerSeq((n) => n + 1), []);
+  const handleOpenFilesTab = useCallback(() => openWorkspaceTab("files"), [openWorkspaceTab]);
+
+  const handlePickWorkDir = useCallback(() => {
+    if (!directLoopbackRef.current) return;
+    void api
+      .pickFolder(activeWorkDirRef.current || undefined)
+      .then(async (r) => {
+        if (!r.path) return;
+        const convId = await ensureActiveConversationId();
+        await api.patchConversation(convId, { workDir: r.path });
+        hub.showToast(`已切换工作目录：${r.path}`);
+      })
+      .catch((e) => hub.showToast(e instanceof Error ? e.message : "选择文件夹失败", { tone: "error" }));
+  }, [ensureActiveConversationId, hub.showToast]);
+
+  const handleWelcomePickWorkDir = useCallback(() => {
+    if (directLoopbackRef.current) {
+      handlePickWorkDir();
+    } else {
+      setMobileSidebarOpen(true);
+      hub.showToast("可在左侧栏「项目」中绑定或切换项目目录");
+    }
+  }, [handlePickWorkDir, hub.showToast]);
+
   if (!hub.authChecked) {
     return (
       <div className="flex h-full w-full items-center justify-center text-xs" style={{ color: "var(--hub-text-muted)" }}>
@@ -110,17 +307,6 @@ export function App() {
       />
     );
   }
-
-  const primaryWorkerId: DomesticAgentId = hub.activeConversation?.primaryWorker ?? "doubao";
-  const activeWorkDir = hub.activeConversation?.workDir || hub.settings?.defaultWorkDir || "";
-  const isMobileViewport = () => typeof window !== "undefined" && window.innerWidth < 768;
-
-  const ensureActiveConversationId = async (): Promise<string> => {
-    if (hub.activeId) return hub.activeId;
-    const res = await api.createConversation({ title: "新任务" });
-    await hub.selectConversation(res.conversation.id);
-    return res.conversation.id;
-  };
 
   const handleTogglePower = async (id: AgentId, power: AgentPowerState) => {
     try {
@@ -194,6 +380,8 @@ export function App() {
   };
 
   const handleSend = async (text: string, opts?: { targetAgentId?: AgentId; includeDiff?: boolean }) => {
+    if (submitInFlightRef.current) throw new Error("SUBMIT_IN_FLIGHT");
+    submitInFlightRef.current = true;
     try {
       const convId = await ensureActiveConversationId();
       await api.sendMessage(convId, {
@@ -211,12 +399,16 @@ export function App() {
       setPendingUploads([]);
       setActiveSkill(null);
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "发送失败");
+      hub.showToast(err instanceof Error ? err.message : "发送失败", { tone: "error" });
       throw err;
+    } finally {
+      submitInFlightRef.current = false;
     }
   };
 
   const handleSteer = async (text: string) => {
+    if (submitInFlightRef.current) throw new Error("SUBMIT_IN_FLIGHT");
+    submitInFlightRef.current = true;
     try {
       const convId = await ensureActiveConversationId();
       await api.steerConversation(convId, {
@@ -229,8 +421,10 @@ export function App() {
       setActiveSkill(null);
       hub.showToast("⚡ 已插话微调，保留已有改动并按最新要求继续执行");
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "插话微调失败");
+      hub.showToast(err instanceof Error ? err.message : "插话微调失败", { tone: "error" });
       throw err;
+    } finally {
+      submitInFlightRef.current = false;
     }
   };
 
@@ -240,29 +434,9 @@ export function App() {
     }
   };
 
-  const handleSendToPrimaryWorker = (prompt: string) => {
-    void (async () => {
-      try {
-        const convId = await ensureActiveConversationId();
-        await api.sendMessage(convId, {
-          text: prompt,
-          targetAgentId: primaryWorkerId,
-          sourceChannel: isMobileViewport() ? "mobile" : "web",
-        });
-      } catch (err) {
-        hub.showToast(err instanceof Error ? err.message : "发送指令失败");
-      }
-    })();
-  };
-
-  const handleFixVerifyGate = (msg: Message) => {
-    const gate = msg.verifyGate;
-    if (!gate) return;
-    const prompt = `自动验证门禁未通过，请直接定位并修复后确保门禁通过：\n- 命令：\`${gate.command}\`\n- 退出码：${gate.exitCode ?? "非零"}\n- 输出日志：\n\`\`\`\n${(gate.output || "（无输出）").slice(-2500)}\n\`\`\``;
-    handleSendToPrimaryWorker(prompt);
-  };
-
   const handleStartRace = async (goal: string) => {
+    if (submitInFlightRef.current) throw new Error("SUBMIT_IN_FLIGHT");
+    submitInFlightRef.current = true;
     try {
       const convId = await ensureActiveConversationId();
       await api.startHorseRace(convId, {
@@ -273,48 +447,18 @@ export function App() {
       setQuoteMessage(null);
       hub.showToast("🏁 已发枪！豆包与 WorkBuddy 正在双沙箱并发赛马，完成后自动实测评分");
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "发起双人赛马失败");
+      hub.showToast(err instanceof Error ? err.message : "发起双人赛马失败", { tone: "error" });
       throw err;
-    }
-  };
-
-  const handleMergeRaceWinner = async (raceId: string, agentId?: DomesticAgentId) => {
-    setRaceBusyId(raceId);
-    try {
-      const res = await api.mergeRaceWinner(raceId, agentId);
-      if (res.ok) {
-        const who = hub.agents.find((a) => a.id === (agentId ?? res.race.mergedAgentId))?.name ?? "赢家";
-        hub.showToast(`🏆 已将 ${who} 方案合并进主干${res.commitHash ? ` (${res.commitHash})` : ""}，败者沙箱已自动清理`);
-      } else {
-        hub.showToast(res.error || "合并失败，沙箱已完整保留");
-      }
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "合并赢家失败");
     } finally {
-      setRaceBusyId(null);
+      submitInFlightRef.current = false;
     }
-  };
-
-  const handleDiscardRace = async (raceId: string) => {
-    setRaceBusyId(raceId);
-    try {
-      await api.discardHorseRace(raceId);
-      hub.showToast("已丢弃本次赛马的全部沙箱分支，主干未受任何影响");
-    } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "丢弃赛马沙箱失败");
-    } finally {
-      setRaceBusyId(null);
-    }
-  };
-
-  const handleStopRace = (raceId: string) => {
-    void api
-      .stopHorseRace(raceId)
-      .then(() => hub.showToast("已请求停止本次双人赛马"))
-      .catch((e) => hub.showToast(e instanceof Error ? e.message : "停止失败"));
   };
 
   const handleUploadFile = async (file: File) => {
+    if (file.size > MAX_UPLOAD_RAW_BYTES) {
+      hub.showToast(`文件「${file.name}」超过 13MB 上传上限，请压缩或拆分后重试`, { tone: "error" });
+      return;
+    }
     const targetConvId = await ensureActiveConversationId();
     const tempId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const isImage = file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg)$/i.test(file.name);
@@ -341,7 +485,7 @@ export function App() {
         hub.showToast(`已添加附件：${file.name}`);
       }
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "上传失败");
+      hub.showToast(err instanceof Error ? err.message : "上传失败", { tone: "error" });
     } finally {
       setUploadingFiles((prev) => prev.filter((u) => u.tempId !== tempId));
       if (previewUrl) {
@@ -366,19 +510,13 @@ export function App() {
             : `已唤醒并刷新 ${name} 网页标签`
         );
       } else {
-        hub.showToast(res.error || `唤醒 ${name} 失败`);
+        hub.showToast(res.error || `唤醒 ${name} 失败`, { tone: "error" });
       }
     } catch (err) {
-      hub.showToast(err instanceof Error ? err.message : "唤醒网页失败");
+      hub.showToast(err instanceof Error ? err.message : "唤醒网页失败", { tone: "error" });
     } finally {
       setWakingProvider(null);
     }
-  };
-
-  const handleOpenArtifact = (art: Artifact) => {
-    setOpenTabs((prev) => (prev.some((t) => t.id === art.id) ? prev : [...prev, art]));
-    setActiveTabId(art.id);
-    setRightOpen(true);
   };
 
   const handleCloseTab = (artId: string) => {
@@ -387,12 +525,6 @@ export function App() {
     if (activeTabId === artId) {
       setActiveTabId(next[next.length - 1]?.id ?? "summary");
     }
-  };
-
-  const openWorkspaceTab = (tab: WorkspaceSubTab, worktreeId?: string) => {
-    setRightOpen(true);
-    setActiveTabId("summary");
-    setRequestedSubTab({ tab, seq: Date.now(), worktreeId });
   };
 
   const handleExecuteCommand = async (cmdId: string, argText: string) => {
@@ -419,19 +551,6 @@ export function App() {
         hub.showToast(err instanceof Error ? err.message : "保存项目规则失败");
       }
     }
-  };
-
-  const handlePickWorkDir = () => {
-    if (!hub.directLoopback) return;
-    void api
-      .pickFolder(hub.activeConversation?.workDir)
-      .then(async (r) => {
-        if (!r.path) return;
-        const convId = await ensureActiveConversationId();
-        await api.patchConversation(convId, { workDir: r.path });
-        hub.showToast(`已切换工作目录：${r.path}`);
-      })
-      .catch((e) => hub.showToast(e instanceof Error ? e.message : "选择文件夹失败"));
   };
 
   const handleToggleAutostart = async (enabled: boolean) => {
@@ -640,44 +759,20 @@ export function App() {
                 agents={hub.agents}
                 bridgeConnected={Boolean(hub.bridgeInfo?.connected)}
                 onQuote={setQuoteMessage}
-                onRetry={(msg) => {
-                  void api
-                    .retryMessage(msg.id)
-                    .then(() => hub.showToast("正在重试本轮回复"))
-                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "重试失败"));
-                }}
-                onHandoff={(msg, target) => {
-                  void api
-                    .handoffMessage(msg.id, target)
-                    .then(() => hub.showToast(`⚡ 已交给 ${target === "doubao" ? "豆包" : "WorkBuddy"} 落地执行`))
-                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "交棒失败"));
-                }}
-                onRememberRule={(msg) => {
-                  if (!activeWorkDir) return;
-                  const snippet = msg.content.replace(/\s+/g, " ").trim().slice(0, 220);
-                  void api
-                    .appendProjectMemory(activeWorkDir, snippet)
-                    .then(() => hub.showToast("📝 已记为本项目规则（PROJECT_MEMORY.md）"))
-                    .catch((e) => hub.showToast(e instanceof Error ? e.message : "保存项目规则失败"));
-                }}
+                onRetry={handleRetryMessage}
+                onHandoff={handleHandoffMessage}
+                onRememberRule={handleRememberRule}
                 onFixVerifyGate={handleFixVerifyGate}
-                onStop={(msgId) => void api.stopMessage(msgId)}
+                onStop={handleStopMessage}
                 onPreviewArtifact={handleOpenArtifact}
-                onOpenPower={() => setPowerOpen(true)}
+                onOpenPower={handleOpenPower}
                 onMergeRaceWinner={handleMergeRaceWinner}
                 onDiscardRace={handleDiscardRace}
                 onStopRace={handleStopRace}
-                onOpenReview={(worktreeId) => openWorkspaceTab("review", worktreeId)}
-                onPickWorkDir={() => {
-                  if (hub.directLoopback) {
-                    handlePickWorkDir();
-                  } else {
-                    setMobileSidebarOpen(true);
-                    hub.showToast("可在左侧栏「项目」中绑定或切换项目目录");
-                  }
-                }}
-                onTriggerUpload={() => setUploadTriggerSeq((n) => n + 1)}
-                onOpenWorkspace={() => openWorkspaceTab("files")}
+                onOpenReview={handleOpenReviewTab}
+                onPickWorkDir={handleWelcomePickWorkDir}
+                onTriggerUpload={handleTriggerUpload}
+                onOpenWorkspace={handleOpenFilesTab}
               />
             </Suspense>
 
@@ -789,14 +884,18 @@ export function App() {
 
       {hub.toast && (
         <div
+          role={hub.toast.tone === "error" ? "alert" : "status"}
           className="hub-glass-popover fixed top-14 left-1/2 z-[65] flex max-w-[min(92vw,520px)] -translate-x-1/2 items-center gap-3 rounded-2xl px-4 py-2.5 text-xs font-medium"
           style={{
             borderLeftWidth: "3px",
-            borderLeftColor: "var(--hub-accent)",
+            borderLeftColor: hub.toast.tone === "error" ? "var(--hub-danger)" : "var(--hub-accent)",
             color: "var(--hub-text)",
           }}
         >
-          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: "var(--hub-accent)" }} />
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{ background: hub.toast.tone === "error" ? "var(--hub-danger)" : "var(--hub-accent)" }}
+          />
           <span className="min-w-0 flex-1 leading-relaxed">{hub.toast.text}</span>
           <button
             type="button"

@@ -114,6 +114,7 @@ export function Composer({
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const sendingRef = useRef(false);
   const submitRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
 
   const primaryWorkerName = agents.find((a) => a.id === primaryWorkerId)?.name ?? primaryWorkerId;
@@ -213,10 +214,10 @@ export function Composer({
   const steerActive = hasRunningMessage && !consultBrainId && !raceMode;
 
   const submit = async (overrideText?: string) => {
+    if (sendingRef.current) return;
     voice.stop();
     const trimmed = (overrideText ?? text).trim();
     if (!trimmed && pendingUploads.length === 0) return;
-    if (sending) return;
 
     if (trimmed.startsWith("/")) {
       const [cmd, ...rest] = trimmed.split(/\s+/);
@@ -238,6 +239,7 @@ export function Composer({
       }
     }
 
+    sendingRef.current = true;
     setSending(true);
     setSlashForced(false);
     setBrainMenuOpen(false);
@@ -259,6 +261,7 @@ export function Composer({
     } catch {
       // Error toast surfaced by caller; preserve user's draft
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -294,10 +297,10 @@ export function Composer({
     if (!isTouch && e.key === "Enter") {
       if (sendShortcut === "ctrl_enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        void submit();
+        if (!sendingRef.current) void submit();
       } else if (sendShortcut === "enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        void submit();
+        if (!sendingRef.current) void submit();
       }
     }
   };

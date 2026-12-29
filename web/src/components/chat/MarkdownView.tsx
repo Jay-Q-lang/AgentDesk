@@ -1,9 +1,20 @@
-import { useMemo, useRef, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
 import { Marked } from "marked";
 import { X } from "lucide-react";
 import { copyText } from "../../api/client";
+
+const MAX_AUTO_HIGHLIGHT_CHARS = 2_500;
+const MAX_EXPLICIT_HIGHLIGHT_CHARS = 40_000;
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 const markedInstance = new Marked({
   gfm: true,
@@ -11,9 +22,14 @@ const markedInstance = new Marked({
   renderer: {
     code({ text, lang }) {
       const language = lang && hljs.getLanguage(lang) ? lang : "";
-      const highlighted = language
-        ? hljs.highlight(text, { language }).value
-        : hljs.highlightAuto(text).value;
+      let highlighted: string;
+      if (language && text.length <= MAX_EXPLICIT_HIGHLIGHT_CHARS) {
+        highlighted = hljs.highlight(text, { language }).value;
+      } else if (!language && text.length <= MAX_AUTO_HIGHLIGHT_CHARS) {
+        highlighted = hljs.highlightAuto(text).value;
+      } else {
+        highlighted = escapeHtml(text);
+      }
       const safeLang = (lang || "code").replace(/[<>"'&]/g, "");
       const encoded = encodeURIComponent(text);
       return `<div class="hub-code-wrap my-2.5 overflow-hidden rounded-2xl border" style="border-color:var(--hub-border);background:var(--hub-code-bg);box-shadow:inset 0 1px 0 var(--hub-glass-highlight)">
@@ -33,7 +49,7 @@ const markedInstance = new Marked({
   },
 });
 
-export function MarkdownView({ content }: { content: string }) {
+export const MarkdownView = memo(function MarkdownView({ content }: { content: string }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
 
@@ -94,4 +110,4 @@ export function MarkdownView({ content }: { content: string }) {
       )}
     </>
   );
-}
+});

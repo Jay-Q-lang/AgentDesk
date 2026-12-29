@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookPlus,
   Check,
@@ -38,7 +38,7 @@ export function ArtifactFileIcon({ name, size = 15 }: { name: string; size?: num
   return <CompactFileIcon name={name} size={size} />;
 }
 
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message,
   quotedMessage,
   artifacts,
@@ -83,6 +83,18 @@ export function MessageBubble({
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [moreOpen]);
+
+  const sanitizedContent = useMemo(() => {
+    if (!message.content) return "";
+    return (
+      message.content
+        .replace(/<tool_calls:[^>]*>[\s\S]*?<\/tool_calls:[^>]*>/gi, "")
+        .replace(/<tool_calls:[^>]*>[\s\S]*$/gi, "")
+        .replace(/<tool_call:[^>]*>[\s\S]*?<\/tool_call:[^>]*>/gi, "")
+        .replace(/<\/?(?:tool_calls|tool_call|arg_key|arg_value):[^>]*>/gi, "")
+        .trim() || "（已完成处理）"
+    );
+  }, [message.content]);
 
   const agentName = (id?: string | null) => agents.find((a) => a.id === id)?.name ?? id ?? "AI";
   const primaryWorkerName = agentName(primaryWorkerId);
@@ -254,16 +266,7 @@ export function MessageBubble({
 
           {/* Main Markdown body (with WorkBuddy `<tool_calls:...>` display sanitizer) */}
           {message.content ? (
-            <MarkdownView
-              content={
-                message.content
-                  .replace(/<tool_calls:[^>]*>[\s\S]*?<\/tool_calls:[^>]*>/gi, "")
-                  .replace(/<tool_calls:[^>]*>[\s\S]*$/gi, "")
-                  .replace(/<tool_call:[^>]*>[\s\S]*?<\/tool_call:[^>]*>/gi, "")
-                  .replace(/<\/?(?:tool_calls|tool_call|arg_key|arg_value):[^>]*>/gi, "")
-                  .trim() || "（已完成处理）"
-              }
-            />
+            <MarkdownView content={sanitizedContent} />
           ) : isRunning ? (
             <div className="flex items-center gap-2 text-xs" style={{ color: "var(--hub-text-muted)" }}>
               <span className="inline-flex gap-1">
@@ -457,14 +460,7 @@ export function MessageBubble({
                 </button>
 
                 {moreOpen && (
-                  <div
-                    className="absolute left-0 bottom-full z-30 mb-1 w-36 rounded-xl border p-1 text-xs"
-                    style={{
-                      borderColor: "var(--hub-border)",
-                      background: "var(--hub-surface)",
-                      boxShadow: "var(--hub-shadow-popover)",
-                    }}
-                  >
+                  <div className="hub-glass-popover absolute left-0 bottom-full z-30 mb-1 w-36 rounded-xl p-1 text-xs">
                     <button
                       type="button"
                       onClick={() => {
@@ -500,4 +496,4 @@ export function MessageBubble({
       </div>
     </div>
   );
-}
+});

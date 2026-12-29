@@ -128,3 +128,82 @@ test("HubDb stores and retrieves projects, task conversations, messages with ver
     cleanup();
   }
 });
+
+test("HubDb recovers stale running messages and tasks on startup after prior crash", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-db-recover-"));
+  const dbPath = path.join(dir, "hub.sqlite3");
+
+  try {
+    const db1 = new HubDb(dbPath);
+    const conv = db1.createConversation({ title: "崩溃恢复测试", workDir: dir });
+
+    const staleMsg = db1.insertMessage({
+      conversationId: conv.id,
+      role: "assistant",
+      agentId: "workbuddy",
+      status: "running",
+      content: "生成到一半...",
+    });
+    const staleMsgWithErr = db1.insertMessage({
+      conversationId: conv.id,
+      role: "assistant",
+      agentId: "doubao",
+      status: "running",
+      content: "",
+      errorText: "已有上游报错信息",
+    });
+    const doneMsg = db1.insertMessage({
+      conversationId: conv.id,
+      role: "assistant",
+      agentId: "workbuddy",
+      status: "done",
+      content: "已完成消息",
+    });
+
+    const staleTask = db1.insertTask({
+      conversationId: conv.id,
+      messageId: staleMsg.id,
+      agentId: "workbuddy",
+      title: "半路中断任务",
+      status: "running",
+    });
+    const doneTask = db1.insertTask({
+      conversationId: conv.id,
+      messageId: doneMsg.id,
+      agentId: "workbuddy",
+      title: "已完成任务",
+      status: "done",
+    });
+    db1.updateTask(doneTask.id, { finishedAt: "2026-01-01T00:00:00.000Z" });
+    db1.close();
+
+    // Reopen HubDb simulating service restart
+    const db2 = new HubDb(dbPath);
+    try {
+      const m1 = db2.getMessage(staleMsg.id);
+      assert.equal(m1?.status, "stopped");
+      assert.equal(m1?.errorText, "服务已重启，上次生成已中断");
+      assert.equal(m1?.content, "生成到一半...");
+
+      const m2 = db2.getMessage(staleMsgWithErr.id);
+      assert.equal(m2?.status, "stopped");
+      assert.equal(m2?.errorText, "已有上游报错信息");
+
+      const m3 = db2.getMessage(doneMsg.id);
+      assert.equal(m3?.status, "done");
+      assert.equal(m3?.errorText, null);
+
+      const tasks = db2.listTasks(conv.id, 10);
+      const t1 = tasks.find((t) => t.id === staleTask.id);
+      const t2 = tasks.find((t) => t.id === doneTask.id);
+      assert.equal(t1?.status, "stopped");
+      assert.ok(t1?.finishedAt && !Number.isNaN(Date.parse(t1.finishedAt)));
+      assert.equal(t2?.status, "done");
+      assert.equal(t2?.finishedAt, "2026-01-01T00:00:00.000Z");
+    } finally {
+      db2.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

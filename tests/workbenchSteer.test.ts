@@ -576,3 +576,195 @@ test("V2 HTTP integration: upload parseMeta, Office preview/media, git-diff, str
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Smart Auto Verify Gate triggers on edit and delete, and skips read-only Q&A even in a dirty Git repo", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-v2-smart-gate-"));
+  const workDir = path.join(dir, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const countFile = path.join(dir, "gate-runs.txt");
+  fs.writeFileSync(
+    path.join(workDir, "verify.js"),
+    `const fs = require("node:fs"); fs.appendFileSync(${JSON.stringify(countFile)}, "1\\n"); console.log("SMART_GATE_OK");\n`,
+    "utf8"
+  );
+  fs.writeFileSync(path.join(workDir, "app.ts"), "export const v = 1;\n", "utf8");
+  fs.writeFileSync(path.join(workDir, "obsolete.txt"), "delete me\n", "utf8");
+  await initGitRepo(workDir);
+
+  let mode: "edit" | "qa" | "delete" = "edit";
+  const mockDoubao: CliAdapter = {
+    id: "doubao",
+    listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+    run: async ({ cwd, onEvent }) => {
+      if (mode === "edit") {
+        fs.writeFileSync(path.join(cwd, "app.ts"), "export const v = 222;\n", "utf8");
+      } else if (mode === "delete") {
+        fs.unlinkSync(path.join(cwd, "obsolete.txt"));
+      }
+      onEvent({ type: "done", finalText: `done:${mode}` });
+    },
+  };
+
+  const cfgPath = path.join(dir, "config.json");
+  const gate = new PowerGate(cfgPath, loadConfig(cfgPath));
+  gate.setPower("doubao", "on");
+  const db = new HubDb(path.join(dir, "hub.sqlite3"), workDir);
+  const events = new EventBus();
+  const engine = new ChatEngine({
+    db,
+    powerGate: gate,
+    events,
+    uploadsRoot: path.join(dir, "uploads"),
+    runsDir: path.join(dir, "runs"),
+    adapterResolver: (id) => (id === "doubao" ? mockDoubao : null),
+  });
+
+  const readGateRunCount = () =>
+    fs.existsSync(countFile) ? fs.readFileSync(countFile, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+
+  try {
+    const proj = db.createProject({ name: "SmartGateRepo", workDir, verifyCommand: "node verify.js" });
+    const conv = db.createConversation({ title: "智能门禁", workDir, projectId: proj.id, primaryWorker: "doubao" });
+
+    // (a) Turn that edits a file triggers verify gate (and leaves Git repo dirty)
+    mode = "edit";
+    const [editMsg] = await (await engine.sendUserMessage(conv.id, { text: "修改 app.ts" })).done;
+    assert.equal(editMsg.verifyGate?.passed, true);
+    assert.match(editMsg.verifyGate?.output ?? "", /SMART_GATE_OK/);
+    assert.equal(readGateRunCount(), 1);
+
+    // (b) Subsequent read-only Q&A turn in the SAME dirty Git repo must NOT re-trigger verify gate!
+    mode = "qa";
+    const [qaMsg] = await (await engine.sendUserMessage(conv.id, { text: "只读解释 app.ts 的作用" })).done;
+    assert.equal(qaMsg.verifyGate, null);
+    assert.equal(readGateRunCount(), 1);
+
+    // (c) Turn that deletes a file DOES trigger verify gate!
+    mode = "delete";
+    const [delMsg] = await (await engine.sendUserMessage(conv.id, { text: "删除 obsolete.txt" })).done;
+    assert.equal(delMsg.verifyGate?.passed, true);
+    assert.equal(readGateRunCount(), 2);
+  } finally {
+    events.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Per-conversation mutex serializes rapid concurrent double steerConversation and overlapping sendUserMessage without adapter collision", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-v2-steer-mutex-"));
+  const workDir = path.join(dir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let runSeq = 0;
+  const runLogs: Array<{ seq: number; aborted: boolean; prompt: string }> = [];
+
+  let firstStartedResolve!: () => void;
+  const firstStarted = new Promise<void>((r) => {
+    firstStartedResolve = r;
+  });
+
+  const mockWb: CliAdapter = {
+    id: "workbuddy",
+    listModels: async () => ({ models: [], fetchedAt: new Date().toISOString() }),
+    run: async ({ prompt, signal, onEvent }) => {
+      const seq = ++runSeq;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const entry = { seq, aborted: false, prompt };
+      runLogs.push(entry);
+
+      try {
+        onEvent({ type: "delta", text: `turn-${seq} running...` });
+        if (seq === 1) firstStartedResolve();
+        // Hold turns open briefly so concurrent steer/send calls collide if unserialized
+        const holdMs = seq === 1 || seq === 2 || seq === 4 ? 1500 : 40;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            if (!signal.aborted) {
+              onEvent({ type: "delta", text: " done" });
+              onEvent({ type: "done", finalText: `turn-${seq} running... done` });
+            }
+            resolve();
+          }, holdMs);
+          signal.addEventListener(
+            "abort",
+            () => {
+              entry.aborted = true;
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  };
+
+  const cfgPath = path.join(dir, "config.json");
+  const gate = new PowerGate(cfgPath, loadConfig(cfgPath));
+  gate.setPower("workbuddy", "on");
+  const db = new HubDb(path.join(dir, "hub.sqlite3"), workDir);
+  const events = new EventBus();
+  const engine = new ChatEngine({
+    db,
+    powerGate: gate,
+    events,
+    uploadsRoot: path.join(dir, "uploads"),
+    runsDir: path.join(dir, "runs"),
+    adapterResolver: (id) => (id === "workbuddy" ? mockWb : null),
+  });
+
+  try {
+    const conv = db.createConversation({ title: "并发插话互斥测试", workDir, primaryWorker: "workbuddy" });
+
+    // 1. Start slow Turn 1
+    const turn1 = await engine.sendUserMessage(conv.id, { text: "初始长任务" });
+    await firstStarted;
+
+    // 2. Fire TWO concurrent steerConversation calls rapidly without awaiting the first
+    const [steerA, steerB] = await Promise.all([
+      engine.steerConversation(conv.id, { text: "第一次快速纠偏_A" }),
+      engine.steerConversation(conv.id, { text: "第二次快速纠偏_B" }),
+    ]);
+
+    await Promise.all([turn1.done, steerA.done, steerB.done]);
+
+    assert.equal(maxInFlight, 1, "same-agent turns must NEVER overlap concurrently");
+    assert.equal(steerA.steered, true);
+    assert.equal(steerB.steered, true);
+    // steerA interrupts turn1; steerB interrupts turn2 (NEVER double-interrupting turn1!)
+    assert.equal(steerA.interruptedMessageIds.length, 1);
+    assert.equal(steerB.interruptedMessageIds.length, 1);
+    assert.notEqual(steerA.interruptedMessageIds[0], steerB.interruptedMessageIds[0]);
+    assert.equal(runLogs[0].aborted, true);
+    assert.equal(runLogs[1].aborted, true);
+    assert.equal(runLogs[2].aborted, false);
+    assert.match(runLogs[2].prompt, /第二次快速纠偏_B/);
+
+    // 3. Overlapping sendUserMessage on the same running agent aborts previous cleanly with zero overlap
+    const slowSend = await engine.sendUserMessage(conv.id, { text: "普通发送_会被覆盖" });
+    await new Promise((r) => setTimeout(r, 30));
+    const overrideSend = await engine.sendUserMessage(conv.id, { text: "普通发送_最新覆盖" });
+    await Promise.all([slowSend.done, overrideSend.done]);
+
+    assert.equal(maxInFlight, 1, "overlapping sendUserMessage must NOT run two same-agent turns concurrently");
+    assert.equal(runLogs[3].aborted, true);
+    assert.equal(runLogs[4].aborted, false);
+    const allMsgs = db.listMessages(conv.id);
+    assert.equal(allMsgs.some((m) => m.status === "running"), false, "no message should stay stuck in running");
+    assert.equal(
+      allMsgs.some((m) => m.role === "assistant" && m.status === "done" && m.content.includes("turn-5 running... done")),
+      true
+    );
+  } finally {
+    events.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

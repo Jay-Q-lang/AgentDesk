@@ -23,7 +23,8 @@ import {
 } from "../api/client";
 import { syncThemeDom } from "../utils/appearance";
 
-const TERMINAL_RING_MAX_CHARS = 65_536;
+const TERMINAL_RING_MAX_CHARS = 64_000;
+const TERMINAL_FLUSH_INTERVAL_MS = 40;
 
 function sortConversations(list: Conversation[]): Conversation[] {
   return [...list].sort((a, b) => {
@@ -32,12 +33,19 @@ function sortConversations(list: Conversation[]): Conversation[] {
   });
 }
 
-function appendTerminalRing(prev: string, chunk: string): string {
-  const combined = prev + chunk;
-  if (combined.length <= TERMINAL_RING_MAX_CHARS) return combined;
-  const sliced = combined.slice(combined.length - TERMINAL_RING_MAX_CHARS);
+function capTerminalOutput(text: string): string {
+  if (text.length <= TERMINAL_RING_MAX_CHARS) return text;
+  const sliced = text.slice(text.length - TERMINAL_RING_MAX_CHARS);
   const nl = sliced.indexOf("\n");
   return nl >= 0 && nl < 256 ? sliced.slice(nl + 1) : sliced;
+}
+
+function appendTerminalRing(prev: string, chunk: string): string {
+  if (!chunk) return prev;
+  if (chunk.length >= TERMINAL_RING_MAX_CHARS) {
+    return capTerminalOutput(chunk);
+  }
+  return capTerminalOutput(prev + chunk);
 }
 
 function isTerminalFinished(status: TerminalSnapshot["status"]): boolean {
@@ -46,8 +54,13 @@ function isTerminalFinished(status: TerminalSnapshot["status"]): boolean {
 
 function mergeTerminalSnapshot(
   prev: TerminalSnapshot | undefined,
-  snap: TerminalSnapshot
+  rawSnap: TerminalSnapshot
 ): TerminalSnapshot {
+  const snap: TerminalSnapshot =
+    rawSnap.output.length > TERMINAL_RING_MAX_CHARS
+      ? { ...rawSnap, output: capTerminalOutput(rawSnap.output) }
+      : rawSnap;
+
   if (!prev) return snap;
 
   // Do not regress an active or completed run back to an empty idle snapshot
@@ -77,10 +90,15 @@ function mergeTerminalSnapshot(
 
   // Same run (same startedAt): monotonic merge so late HTTP start response never overwrites newer SSE output/exit state
   const keepFinishedStatus = isTerminalFinished(prev.status) && snap.status === "running";
+  const justFinished = !isTerminalFinished(prev.status) && isTerminalFinished(snap.status);
   const status = keepFinishedStatus ? prev.status : snap.status;
   const exitCode = keepFinishedStatus ? prev.exitCode : (snap.exitCode ?? prev.exitCode);
   const durationMs = keepFinishedStatus ? prev.durationMs : (snap.durationMs ?? prev.durationMs);
-  const output = snap.output.length >= prev.output.length ? snap.output : prev.output;
+  // When a run just transitioned to finished, the server snapshot's ring tail is authoritative even if newline-trimming made it slightly shorter
+  const output =
+    (justFinished && snap.output.length > 0) || snap.output.length >= prev.output.length
+      ? snap.output
+      : prev.output;
   const detectedUrls = Array.from(new Set([...prev.detectedUrls, ...snap.detectedUrls]));
 
   return {
@@ -138,16 +156,18 @@ export function useHub() {
   const [worktreeTick, setWorktreeTick] = useState(0);
   const [projectMemoryTick, setProjectMemoryTick] = useState(0);
   const [terminalByConv, setTerminalByConv] = useState<Record<string, TerminalSnapshot>>({});
+  const pendingTermChunksRef = useRef<Record<string, string>>({});
+  const termFlushTimerRef = useRef<number | null>(null);
 
-  const [toast, setToast] = useState<{ text: string; sticky?: boolean } | null>(null);
+  const [toast, setToast] = useState<{ text: string; sticky?: boolean; tone?: "info" | "error" } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const showToast = useCallback((msg: string, opts?: { sticky?: boolean }) => {
+  const showToast = useCallback((msg: string, opts?: { sticky?: boolean; tone?: "info" | "error" }) => {
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
     }
     const sticky = Boolean(opts?.sticky);
-    setToast({ text: msg, sticky });
+    setToast({ text: msg, sticky, tone: opts?.tone });
     if (!sticky) {
       toastTimerRef.current = window.setTimeout(() => {
         toastTimerRef.current = null;
@@ -203,15 +223,72 @@ export function useHub() {
     }
   }, []);
 
-  const syncTerminalSnapshot = useCallback((snap: TerminalSnapshot) => {
+  const flushPendingTerminalChunks = useCallback(() => {
+    if (termFlushTimerRef.current !== null) {
+      window.clearTimeout(termFlushTimerRef.current);
+      termFlushTimerRef.current = null;
+    }
+    const queued = pendingTermChunksRef.current;
+    const ids = Object.keys(queued);
+    if (ids.length === 0) return;
+    pendingTermChunksRef.current = {};
     setTerminalByConv((prev) => {
-      const merged = mergeTerminalSnapshot(prev[snap.conversationId], snap);
+      let nextMap: Record<string, TerminalSnapshot> | null = null;
+      for (const convId of ids) {
+        const chunk = queued[convId];
+        if (!chunk) continue;
+        const base = nextMap ?? prev;
+        const existing = base[convId];
+        const updated: TerminalSnapshot = existing
+          ? { ...existing, output: appendTerminalRing(existing.output, chunk) }
+          : {
+              conversationId: convId,
+              status: "running",
+              command: null,
+              cwd: null,
+              output: appendTerminalRing("", chunk),
+              detectedUrls: [],
+              exitCode: null,
+              durationMs: null,
+              startedAt: null,
+            };
+        if (!nextMap) nextMap = { ...prev };
+        nextMap[convId] = updated;
+      }
+      return nextMap ?? prev;
+    });
+  }, []);
+
+  const syncTerminalSnapshot = useCallback((snap: TerminalSnapshot) => {
+    const pendingChunk = pendingTermChunksRef.current[snap.conversationId];
+    if (pendingChunk) {
+      delete pendingTermChunksRef.current[snap.conversationId];
+    }
+    setTerminalByConv((prev) => {
+      let current = prev[snap.conversationId];
+      if (pendingChunk) {
+        current = current
+          ? { ...current, output: appendTerminalRing(current.output, pendingChunk) }
+          : {
+              conversationId: snap.conversationId,
+              status: "running",
+              command: null,
+              cwd: null,
+              output: appendTerminalRing("", pendingChunk),
+              detectedUrls: [],
+              exitCode: null,
+              durationMs: null,
+              startedAt: null,
+            };
+      }
+      const merged = mergeTerminalSnapshot(current, snap);
       if (merged === prev[snap.conversationId]) return prev;
       return { ...prev, [snap.conversationId]: merged };
     });
   }, []);
 
   const clearTerminalOutput = useCallback((convId: string) => {
+    delete pendingTermChunksRef.current[convId];
     setTerminalByConv((prev) => {
       const cur = prev[convId];
       if (!cur) return prev;
@@ -338,6 +415,7 @@ export function useHub() {
       } else if (parsed.type === "conversation.delete") {
         const remaining = conversationsRef.current.filter((c) => c.id !== parsed.conversationId);
         setConversations(remaining);
+        delete pendingTermChunksRef.current[parsed.conversationId];
         setTerminalByConv((prev) => {
           if (!(parsed.conversationId in prev)) return prev;
           const copy = { ...prev };
@@ -424,33 +502,28 @@ export function useHub() {
       } else if (parsed.type === "bridge.changed") {
         setBridgeInfo((prev) => (prev ? { ...prev, ...parsed.status } : null));
       } else if (parsed.type === "terminal.output") {
-        setTerminalByConv((prev) => {
-          const existing = prev[parsed.conversationId];
-          const next: TerminalSnapshot = existing
-            ? { ...existing, output: appendTerminalRing(existing.output, parsed.chunk) }
-            : {
-                conversationId: parsed.conversationId,
-                status: "running",
-                command: null,
-                cwd: null,
-                output: appendTerminalRing("", parsed.chunk),
-                detectedUrls: [],
-                exitCode: null,
-                durationMs: null,
-                startedAt: null,
-              };
-          return { ...prev, [parsed.conversationId]: next };
-        });
+        const cid = parsed.conversationId;
+        pendingTermChunksRef.current[cid] = appendTerminalRing(
+          pendingTermChunksRef.current[cid] ?? "",
+          parsed.chunk
+        );
+        if (termFlushTimerRef.current === null) {
+          termFlushTimerRef.current = window.setTimeout(() => {
+            flushPendingTerminalChunks();
+          }, TERMINAL_FLUSH_INTERVAL_MS);
+        }
       } else if (parsed.type === "terminal.state") {
-        setTerminalByConv((prev) => {
-          const merged = mergeTerminalSnapshot(prev[parsed.snapshot.conversationId], parsed.snapshot);
-          if (merged === prev[parsed.snapshot.conversationId]) return prev;
-          return { ...prev, [parsed.snapshot.conversationId]: merged };
-        });
+        syncTerminalSnapshot(parsed.snapshot);
       }
     };
-    return () => es.close();
-  }, [authenticated, loadConversation]);
+    return () => {
+      es.close();
+      if (termFlushTimerRef.current !== null) {
+        window.clearTimeout(termFlushTimerRef.current);
+        termFlushTimerRef.current = null;
+      }
+    };
+  }, [authenticated, loadConversation, flushPendingTerminalChunks, syncTerminalSnapshot]);
 
   const selectConversation = useCallback(
     async (id: string) => {

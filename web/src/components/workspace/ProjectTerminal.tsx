@@ -47,9 +47,14 @@ export function ProjectTerminal({
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stickBottom, setStickBottom] = useState(true);
+  const stickBottomRef = useRef(true);
+  const startingRef = useRef(false);
+  const stoppingRef = useRef(false);
   const consoleRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
+    stickBottomRef.current = true;
+    setStickBottom(true);
     if (!directLoopback || !conversationId) return;
     let cancelled = false;
     void api
@@ -73,22 +78,27 @@ export function ProjectTerminal({
 
   useEffect(() => {
     const el = consoleRef.current;
-    if (!el || !stickBottom) return;
+    if (!el || !stickBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [output, stickBottom]);
+  }, [output]);
 
   const handleConsoleScroll = () => {
     const el = consoleRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-    setStickBottom(nearBottom);
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (stickBottomRef.current !== nearBottom) {
+      stickBottomRef.current = nearBottom;
+      setStickBottom(nearBottom);
+    }
   };
 
   const handleStart = async (overrideCmd?: string) => {
     const cmd = (overrideCmd ?? cmdInput).trim();
-    if (!cmd || starting) return;
+    if (!cmd || startingRef.current) return;
+    startingRef.current = true;
     setCmdInput(cmd);
     setStarting(true);
+    stickBottomRef.current = true;
     setStickBottom(true);
     try {
       const res = await api.startTerminal(conversationId, cmd);
@@ -96,12 +106,14 @@ export function ProjectTerminal({
     } catch (err) {
       onToast(err instanceof Error ? err.message : "启动终端命令失败");
     } finally {
+      startingRef.current = false;
       setStarting(false);
     }
   };
 
   const handleStop = async () => {
-    if (stopping) return;
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
     setStopping(true);
     try {
       const res = await api.stopTerminal(conversationId);
@@ -109,6 +121,7 @@ export function ProjectTerminal({
     } catch (err) {
       onToast(err instanceof Error ? err.message : "停止命令失败");
     } finally {
+      stoppingRef.current = false;
       setStopping(false);
     }
   };
@@ -206,7 +219,11 @@ export function ProjectTerminal({
         )}
         <button
           type="button"
-          onClick={onClearOutput}
+          onClick={() => {
+            stickBottomRef.current = true;
+            setStickBottom(true);
+            onClearOutput();
+          }}
           disabled={!output}
           title="清空屏幕输出"
           className="rounded-xl border p-1.5 transition-colors hover:bg-[var(--hub-surface-hover)] disabled:opacity-35"
@@ -325,6 +342,7 @@ export function ProjectTerminal({
           <button
             type="button"
             onClick={() => {
+              stickBottomRef.current = true;
               setStickBottom(true);
               if (consoleRef.current) {
                 consoleRef.current.scrollTop = consoleRef.current.scrollHeight;

@@ -161,15 +161,48 @@ export class ApiError extends Error {
   }
 }
 
+function friendlyHttpError(status: number): string {
+  switch (status) {
+    case 400:
+      return "请求参数无效，请检查输入格式 (400)";
+    case 401:
+      return "登录状态已失效，请重新输入访问 PIN";
+    case 403:
+      return "当前操作受本机安全策略限制 (403)";
+    case 404:
+      return "请求的资源不存在或已被删除 (404)";
+    case 413:
+      return "请求体或附件过大（上限 18MB），请压缩或拆分后重试";
+    case 429:
+      return "操作过于频繁，请稍后再试 (429)";
+    case 500:
+      return "本地服务处理出错，请稍后重试 (500)";
+    case 502:
+    case 503:
+    case 504:
+      return "本地服务暂不可用或正在重启，请稍后重试";
+    default:
+      return `请求失败 (${status})`;
+  }
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      credentials: "same-origin",
+      headers: {
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(init?.headers ?? {}),
+      },
+      ...init,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(0, "请求已取消", "ABORTED");
+    }
+    throw new ApiError(0, "无法连接本地 AgentDesk 服务，请检查网络或服务是否运行", "NETWORK_ERROR");
+  }
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -179,7 +212,8 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const obj = data && typeof data === "object" ? (data as { error?: string; code?: string }) : null;
-    throw new ApiError(res.status, obj?.error || `请求失败 (${res.status})`, obj?.code);
+    const msg = typeof obj?.error === "string" && obj.error.trim() ? obj.error.trim() : friendlyHttpError(res.status);
+    throw new ApiError(res.status, msg, obj?.code);
   }
   return data as T;
 }

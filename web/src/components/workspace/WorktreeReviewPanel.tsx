@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   FileDiff,
@@ -76,6 +76,143 @@ function parseUnifiedDiff(rawDiff: string): ParsedDiffLine[] {
 }
 
 const MAIN_TARGET_ID = "__main_working_tree__";
+const DIFF_INITIAL_LINES = 400;
+const DIFF_PAGE_STEP = 400;
+const EMPTY_LINE_COMMENTS: InlineDiffComment[] = [];
+
+const DiffLineRow = memo(function DiffLineRow({
+  line,
+  comments,
+  isDrafting,
+  draftText,
+  onToggleDraft,
+  onChangeDraft,
+  onSubmitDraft,
+  onCancelDraft,
+  onRemoveComment,
+}: {
+  line: ParsedDiffLine;
+  comments: InlineDiffComment[];
+  isDrafting: boolean;
+  draftText: string;
+  onToggleDraft: (idx: number) => void;
+  onChangeDraft: (val: string) => void;
+  onSubmitDraft: (line: ParsedDiffLine) => void;
+  onCancelDraft: () => void;
+  onRemoveComment: (id: string) => void;
+}) {
+  let bg = "transparent";
+  let color = "var(--hub-text-secondary)";
+  let fontWeight: number | undefined;
+  if (line.kind === "header") {
+    bg = "var(--hub-surface-hover)";
+    color = "var(--hub-text)";
+    fontWeight = 600;
+  } else if (line.kind === "hunk") {
+    bg = "var(--hub-accent-soft)";
+    color = "var(--hub-accent)";
+  } else if (line.kind === "add") {
+    bg = "var(--hub-emerald-soft)";
+    color = "var(--hub-emerald)";
+  } else if (line.kind === "del") {
+    bg = "var(--hub-danger-soft)";
+    color = "var(--hub-danger)";
+  } else if (line.kind === "meta") {
+    color = "var(--hub-text-muted)";
+  }
+  const canComment = line.kind === "add" || line.kind === "del" || line.kind === "ctx";
+
+  return (
+    <div>
+      <div
+        onClick={() => {
+          if (!canComment) return;
+          onToggleDraft(line.idx);
+        }}
+        className={`group flex items-start gap-1.5 whitespace-pre px-2 py-[1px] font-mono text-[10.5px] leading-[1.45] ${canComment ? "cursor-pointer hover:brightness-95" : ""}`}
+        style={{ background: bg, color, fontWeight }}
+        title={canComment ? `点击给 ${line.file}:${line.lineNum ?? "?"} 添加行内批注` : undefined}
+      >
+        <span className="w-6 shrink-0 select-none text-right opacity-50">
+          {line.lineNum ?? ""}
+        </span>
+        <span className="flex-1">{line.raw || " "}</span>
+        {canComment && (
+          <span
+            className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+            style={{ color: "var(--hub-accent)" }}
+          >
+            <MessageSquarePlus size={11} />
+          </span>
+        )}
+      </div>
+
+      {comments.map((c) => (
+        <div
+          key={c.id}
+          className="sticky left-2 mx-2 my-1 flex max-w-[260px] items-start justify-between gap-2 whitespace-normal break-words rounded-lg border px-2 py-1 text-[10.5px]"
+          style={{
+            borderColor: "var(--hub-accent)",
+            background: "var(--hub-accent-soft)",
+            color: "var(--hub-text)",
+          }}
+        >
+          <div className="min-w-0 flex-1">
+            <span className="mr-1 font-mono text-[9.5px] font-semibold" style={{ color: "var(--hub-accent)" }}>
+              {c.file}:{c.lineNum ?? "?"}
+            </span>
+            <span>{c.comment}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onRemoveComment(c.id)}
+            className="shrink-0 rounded p-0.5 hover:bg-black/10"
+            style={{ color: "var(--hub-text-muted)" }}
+          >
+            <X size={10} />
+          </button>
+        </div>
+      ))}
+
+      {isDrafting && (
+        <div
+          className="sticky left-2 mx-2 my-1 flex max-w-[260px] gap-1.5 rounded-lg border p-1.5"
+          style={{ borderColor: "var(--hub-accent)", background: "var(--hub-surface)" }}
+        >
+          <input
+            autoFocus
+            value={draftText}
+            onChange={(e) => onChangeDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && draftText.trim()) onSubmitDraft(line);
+              if (e.key === "Escape") onCancelDraft();
+            }}
+            placeholder={`给 ${line.file}:${line.lineNum ?? "?"} 写行内批注…`}
+            className="min-w-0 flex-1 rounded border px-2 py-0.5 text-[11px] outline-none"
+            style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+          />
+          <button
+            type="button"
+            disabled={!draftText.trim()}
+            onClick={() => onSubmitDraft(line)}
+            className="rounded px-2 py-0.5 text-[10.5px] font-medium text-white disabled:opacity-40"
+            style={{ background: "var(--hub-accent)" }}
+          >
+            添加
+          </button>
+          <button
+            type="button"
+            onClick={onCancelDraft}
+            className="rounded px-1.5 py-0.5 text-[10.5px]"
+            style={{ color: "var(--hub-text-muted)" }}
+          >
+            取消
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
 
 export function WorktreeReviewPanel({
   conversationId,
@@ -127,6 +264,8 @@ export function WorktreeReviewPanel({
   const [inlineComments, setInlineComments] = useState<InlineDiffComment[]>([]);
   const [draftLineIdx, setDraftLineIdx] = useState<number | null>(null);
   const [draftLineText, setDraftLineText] = useState("");
+  const [activeFileFilter, setActiveFileFilter] = useState<string | null>(null);
+  const [visibleLineLimit, setVisibleLineLimit] = useState(DIFF_INITIAL_LINES);
   const [verifyCmd, setVerifyCmd] = useState(project?.verifyCommand ?? "");
   const [savingVerify, setSavingVerify] = useState(false);
   const [verifying, setVerifying] = useState(false);
@@ -137,6 +276,26 @@ export function WorktreeReviewPanel({
   }, [project?.id, project?.verifyCommand]);
 
   const parsedDiffLines = useMemo(() => (diff?.rawDiff ? parseUnifiedDiff(diff.rawDiff) : []), [diff?.rawDiff]);
+  const filteredDiffLines = useMemo(
+    () => (activeFileFilter ? parsedDiffLines.filter((l) => l.file === activeFileFilter) : parsedDiffLines),
+    [parsedDiffLines, activeFileFilter]
+  );
+  const visibleDiffLines = useMemo(
+    () =>
+      filteredDiffLines.length > visibleLineLimit
+        ? filteredDiffLines.slice(0, visibleLineLimit)
+        : filteredDiffLines,
+    [filteredDiffLines, visibleLineLimit]
+  );
+  const commentsByLineIdx = useMemo(() => {
+    const map = new Map<number, InlineDiffComment[]>();
+    for (const c of inlineComments) {
+      const list = map.get(c.lineIdx);
+      if (list) list.push(c);
+      else map.set(c.lineIdx, [c]);
+    }
+    return map;
+  }, [inlineComments]);
   const onlineWorkers = agents.filter((a) => a.group === "worker" && !a.locked && a.power === "on");
 
   const loadMainDiff = useCallback(async () => {
@@ -144,6 +303,8 @@ export function WorktreeReviewPanel({
     setSelectedId(MAIN_TARGET_ID);
     setInlineComments([]);
     setDraftLineIdx(null);
+    setActiveFileFilter(null);
+    setVisibleLineLimit(DIFF_INITIAL_LINES);
     setVerifyResult(null);
     setLoadingDiff(true);
     try {
@@ -168,6 +329,8 @@ export function WorktreeReviewPanel({
       setSelectedId(wtId);
       setInlineComments([]);
       setDraftLineIdx(null);
+      setActiveFileFilter(null);
+      setVisibleLineLimit(DIFF_INITIAL_LINES);
       setVerifyResult(null);
       setLoadingDiff(true);
       try {
@@ -337,23 +500,39 @@ export function WorktreeReviewPanel({
     }
   };
 
-  const handleAddInlineComment = (line: ParsedDiffLine) => {
-    const text = draftLineText.trim();
-    if (!text) return;
-    setInlineComments((prev) => [
-      ...prev,
-      {
-        id: `${line.idx}-${Date.now()}`,
-        lineIdx: line.idx,
-        file: line.file || "diff",
-        lineNum: line.lineNum,
-        code: line.raw.slice(0, 120),
-        comment: text,
-      },
-    ]);
-    setDraftLineIdx(null);
+  const handleToggleDraftLine = useCallback((idx: number) => {
+    setDraftLineIdx((cur) => (cur === idx ? null : idx));
     setDraftLineText("");
-  };
+  }, []);
+
+  const handleCancelDraftLine = useCallback(() => {
+    setDraftLineIdx(null);
+  }, []);
+
+  const handleRemoveInlineComment = useCallback((id: string) => {
+    setInlineComments((prev) => prev.filter((x) => x.id !== id));
+  }, []);
+
+  const handleAddInlineComment = useCallback(
+    (line: ParsedDiffLine) => {
+      const text = draftLineText.trim();
+      if (!text) return;
+      setInlineComments((prev) => [
+        ...prev,
+        {
+          id: `${line.idx}-${Date.now()}`,
+          lineIdx: line.idx,
+          file: line.file || "diff",
+          lineNum: line.lineNum,
+          code: line.raw.slice(0, 120),
+          comment: text,
+        },
+      ]);
+      setDraftLineIdx(null);
+      setDraftLineText("");
+    },
+    [draftLineText]
+  );
 
   const buildReworkPayload = (extraPayload?: string) => {
     const sections: string[] = [];
@@ -787,30 +966,68 @@ export function WorktreeReviewPanel({
               </div>
 
               <div className="flex flex-wrap gap-1">
-                {diff.files.map((f) => (
-                  <span
-                    key={f.path}
-                    className="inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px]"
-                    style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
+                {activeFileFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveFileFilter(null);
+                      setVisibleLineLimit(DIFF_INITIAL_LINES);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+                    style={{
+                      borderColor: "var(--hub-accent)",
+                      background: "var(--hub-accent-soft)",
+                      color: "var(--hub-accent)",
+                    }}
                   >
-                    <span
+                    全部文件 ({diff.files.length})
+                  </button>
+                )}
+                {diff.files.map((f) => {
+                  const picked = activeFileFilter === f.path;
+                  return (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => {
+                        setActiveFileFilter((cur) => (cur === f.path ? null : f.path));
+                        setVisibleLineLimit(DIFF_INITIAL_LINES);
+                      }}
+                      title={picked ? "点击显示全部文件 Diff" : `只看 ${f.path} 的改动`}
+                      className="inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition-colors hover:border-[var(--hub-accent)]"
                       style={{
-                        color:
-                          f.status === "added"
-                            ? "var(--hub-emerald)"
-                            : f.status === "deleted"
-                              ? "var(--hub-danger)"
-                              : "var(--hub-accent)",
+                        borderColor: picked ? "var(--hub-accent)" : "var(--hub-border)",
+                        background: picked ? "var(--hub-accent-soft)" : "var(--hub-surface-soft)",
                       }}
                     >
-                      {f.status === "added" ? "新" : f.status === "deleted" ? "删" : "改"}
-                    </span>
-                    <span className="truncate">{f.path}</span>
-                    <span style={{ color: "var(--hub-emerald)" }}>+{f.additions}</span>
-                    {f.deletions > 0 && <span style={{ color: "var(--hub-danger)" }}>-{f.deletions}</span>}
-                  </span>
-                ))}
+                      <span
+                        style={{
+                          color:
+                            f.status === "added"
+                              ? "var(--hub-emerald)"
+                              : f.status === "deleted"
+                                ? "var(--hub-danger)"
+                                : "var(--hub-accent)",
+                        }}
+                      >
+                        {f.status === "added" ? "新" : f.status === "deleted" ? "删" : "改"}
+                      </span>
+                      <span className="truncate">{f.path}</span>
+                      <span style={{ color: "var(--hub-emerald)" }}>+{f.additions}</span>
+                      {f.deletions > 0 && <span style={{ color: "var(--hub-danger)" }}>-{f.deletions}</span>}
+                    </button>
+                  );
+                })}
               </div>
+
+              {diff.truncated && (
+                <div
+                  className="rounded-lg px-2 py-1 text-[10px]"
+                  style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
+                >
+                  改动体积较大（超过 180KB），服务端已截断部分内容，建议点击上方文件标签按文件查看。
+                </div>
+              )}
 
               <div className="flex items-center justify-between text-[10px]" style={{ color: "var(--hub-text-muted)" }}>
                 <span>💡 点击任意代码行可添加行内批注</span>
@@ -826,122 +1043,56 @@ export function WorktreeReviewPanel({
                 style={{ borderColor: "var(--hub-border)", background: "var(--hub-code-bg)" }}
               >
                 <div className="w-max min-w-full">
-                  {parsedDiffLines.map((line) => {
-                    let bg = "transparent";
-                    let color = "var(--hub-text-secondary)";
-                    let fontWeight: number | undefined;
-                    if (line.kind === "header") {
-                      bg = "var(--hub-surface-hover)";
-                      color = "var(--hub-text)";
-                      fontWeight = 600;
-                    } else if (line.kind === "hunk") {
-                      bg = "var(--hub-accent-soft)";
-                      color = "var(--hub-accent)";
-                    } else if (line.kind === "add") {
-                      bg = "var(--hub-emerald-soft)";
-                      color = "var(--hub-emerald)";
-                    } else if (line.kind === "del") {
-                      bg = "var(--hub-danger-soft)";
-                      color = "var(--hub-danger)";
-                    } else if (line.kind === "meta") {
-                      color = "var(--hub-text-muted)";
-                    }
-                    const canComment = line.kind === "add" || line.kind === "del" || line.kind === "ctx";
-                    const lineComments = inlineComments.filter((c) => c.lineIdx === line.idx);
+                  {visibleDiffLines.map((line) => {
                     const isDrafting = draftLineIdx === line.idx;
                     return (
-                      <div key={line.idx}>
-                        <div
-                          onClick={() => {
-                            if (!canComment) return;
-                            setDraftLineIdx(isDrafting ? null : line.idx);
-                            setDraftLineText("");
-                          }}
-                          className={`group flex items-start gap-1.5 whitespace-pre px-2 py-[1px] font-mono text-[10.5px] leading-[1.45] ${canComment ? "cursor-pointer hover:brightness-95" : ""}`}
-                          style={{ background: bg, color, fontWeight }}
-                          title={canComment ? `点击给 ${line.file}:${line.lineNum ?? "?"} 添加行内批注` : undefined}
-                        >
-                          <span className="w-6 shrink-0 select-none text-right opacity-50">
-                            {line.lineNum ?? ""}
-                          </span>
-                          <span className="flex-1">{line.raw || " "}</span>
-                          {canComment && (
-                            <span
-                              className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
-                              style={{ color: "var(--hub-accent)" }}
-                            >
-                              <MessageSquarePlus size={11} />
-                            </span>
-                          )}
-                        </div>
-
-                        {lineComments.map((c) => (
-                          <div
-                            key={c.id}
-                            className="sticky left-2 mx-2 my-1 flex max-w-[260px] items-start justify-between gap-2 whitespace-normal break-words rounded-lg border px-2 py-1 text-[10.5px]"
-                            style={{
-                              borderColor: "var(--hub-accent)",
-                              background: "var(--hub-accent-soft)",
-                              color: "var(--hub-text)",
-                            }}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <span className="mr-1 font-mono text-[9.5px] font-semibold" style={{ color: "var(--hub-accent)" }}>
-                                {c.file}:{c.lineNum ?? "?"}
-                              </span>
-                              <span>{c.comment}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => setInlineComments((prev) => prev.filter((x) => x.id !== c.id))}
-                              className="shrink-0 rounded p-0.5 hover:bg-black/10"
-                              style={{ color: "var(--hub-text-muted)" }}
-                            >
-                              <X size={10} />
-                            </button>
-                          </div>
-                        ))}
-
-                        {isDrafting && (
-                          <div
-                            className="sticky left-2 mx-2 my-1 flex max-w-[260px] gap-1.5 rounded-lg border p-1.5"
-                            style={{ borderColor: "var(--hub-accent)", background: "var(--hub-surface)" }}
-                          >
-                            <input
-                              autoFocus
-                              value={draftLineText}
-                              onChange={(e) => setDraftLineText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && draftLineText.trim()) handleAddInlineComment(line);
-                                if (e.key === "Escape") setDraftLineIdx(null);
-                              }}
-                              placeholder={`给 ${line.file}:${line.lineNum ?? "?"} 写行内批注…`}
-                              className="min-w-0 flex-1 rounded border px-2 py-0.5 text-[11px] outline-none"
-                              style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
-                            />
-                            <button
-                              type="button"
-                              disabled={!draftLineText.trim()}
-                              onClick={() => handleAddInlineComment(line)}
-                              className="rounded px-2 py-0.5 text-[10.5px] font-medium text-white disabled:opacity-40"
-                              style={{ background: "var(--hub-accent)" }}
-                            >
-                              添加
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDraftLineIdx(null)}
-                              className="rounded px-1.5 py-0.5 text-[10.5px]"
-                              style={{ color: "var(--hub-text-muted)" }}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        )}
-                      </div>
+                      <DiffLineRow
+                        key={line.idx}
+                        line={line}
+                        comments={commentsByLineIdx.get(line.idx) ?? EMPTY_LINE_COMMENTS}
+                        isDrafting={isDrafting}
+                        draftText={isDrafting ? draftLineText : ""}
+                        onToggleDraft={handleToggleDraftLine}
+                        onChangeDraft={setDraftLineText}
+                        onSubmitDraft={handleAddInlineComment}
+                        onCancelDraft={handleCancelDraftLine}
+                        onRemoveComment={handleRemoveInlineComment}
+                      />
                     );
                   })}
                 </div>
+                {filteredDiffLines.length > visibleLineLimit && (
+                  <div
+                    className="sticky left-0 flex flex-wrap items-center justify-between gap-2 border-t px-2.5 py-1.5 text-[10.5px]"
+                    style={{
+                      borderColor: "var(--hub-border-subtle)",
+                      background: "var(--hub-surface-soft)",
+                      color: "var(--hub-text-secondary)",
+                    }}
+                  >
+                    <span>
+                      已显示前 {visibleDiffLines.length} / {filteredDiffLines.length} 行
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setVisibleLineLimit((n) => n + DIFF_PAGE_STEP)}
+                        className="rounded-md border px-2 py-0.5 font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+                        style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)", color: "var(--hub-accent)" }}
+                      >
+                        展开更多 (+{Math.min(DIFF_PAGE_STEP, filteredDiffLines.length - visibleLineLimit)} 行)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVisibleLineLimit(filteredDiffLines.length)}
+                        className="rounded-md px-1.5 py-0.5 hover:underline"
+                        style={{ color: "var(--hub-text-muted)" }}
+                      >
+                        全部展开
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Verify Sandbox Bar (Worktree mode only) */}

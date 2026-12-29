@@ -61,14 +61,7 @@ export function SlashMenu({
   if (items.length === 0) return null;
 
   return (
-    <div
-      className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-72 overflow-y-auto rounded-2xl border p-1.5"
-      style={{
-        borderColor: "var(--hub-border)",
-        background: "var(--hub-surface)",
-        boxShadow: "var(--hub-shadow-popover)",
-      }}
-    >
+    <div className="hub-glass-popover absolute bottom-full left-0 right-0 z-30 mb-2 max-h-72 overflow-y-auto rounded-2xl p-1.5">
       <div className="px-2.5 py-1 text-[11px] font-medium" style={{ color: "var(--hub-text-muted)" }}>
         工作台命令与本机技能（↑↓ 选择 · Enter 确认）
       </div>

@@ -333,3 +333,58 @@ test("Static assets and large JSON responses support gzip/br compression, Conten
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("HTTP body parser returns 400 on malformed JSON and graceful 413 on oversized (>18MB) payload", async () => {
+  const { port, cleanup } = await startTestServer();
+  try {
+    // 1. Malformed JSON -> HTTP 400 with clean Chinese error
+    const badJson = await httpReq(port, "/api/conversations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{bad json",
+    });
+    assert.equal(badJson.status, 400);
+    assert.equal(JSON.parse(badJson.body).error, "请求 JSON 格式无效");
+
+    // 2. Oversized payload (>18MB) -> graceful HTTP 413 with Connection: close (no raw ECONNRESET)
+    const oversizedPayload = Buffer.alloc(18 * 1024 * 1024 + 256 * 1024, 0x61); // 18.25MB
+    const tooLarge = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>(
+      (resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/api/conversations",
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(oversizedPayload.length),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              })
+            );
+          }
+        );
+        req.on("error", reject);
+        req.end(oversizedPayload);
+      }
+    );
+    assert.equal(tooLarge.status, 413);
+    assert.match(JSON.parse(tooLarge.body).error, /请求体过大/);
+    assert.equal(tooLarge.headers["connection"], "close");
+
+    // 3. Server remains healthy after 413
+    const ok = await httpReq(port, "/api/agents");
+    assert.equal(ok.status, 200);
+  } finally {
+    await cleanup();
+  }
+});

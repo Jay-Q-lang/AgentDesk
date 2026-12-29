@@ -52,7 +52,20 @@ import type {
 } from "./types.ts";
 
 const MAX_BODY_BYTES = 18 * 1024 * 1024; // 18MB (covers ~12MB base64 file uploads)
+const MAX_DRAIN_BYTES = MAX_BODY_BYTES + 16 * 1024 * 1024; // cap discarded bytes past 18MB to prevent socket abuse
 const MAX_PROJECT_MEMORY_BYTES = 32 * 1024;
+
+class HttpError extends Error {
+  readonly status: number;
+  readonly closeConnection: boolean;
+
+  constructor(status: number, message: string, opts?: { closeConnection?: boolean }) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    this.closeConnection = Boolean(opts?.closeConnection);
+  }
+}
 
 export interface HubServerOptions {
   dataDir?: string;
@@ -100,24 +113,71 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let tooLarge = false;
+    let settled = false;
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const finishResolve = (buf: Buffer) => {
+      if (settled) return;
+      settled = true;
+      resolve(buf);
+    };
+
+    const declaredLen = Number(req.headers["content-length"]);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_DRAIN_BYTES) {
+      req.pause();
+      finishReject(new HttpError(413, "请求体过大（上限 18MB）", { closeConnection: true }));
+      return;
+    }
+
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        req.destroy();
-        reject(new Error("请求体过大（上限 18MB）"));
+        if (!tooLarge) {
+          tooLarge = true;
+          chunks.length = 0;
+        }
+        if (total > MAX_DRAIN_BYTES) {
+          req.pause();
+          finishReject(new HttpError(413, "请求体过大（上限 18MB）", { closeConnection: true }));
+        }
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (tooLarge) {
+        finishReject(new HttpError(413, "请求体过大（上限 18MB）", { closeConnection: true }));
+        return;
+      }
+      finishResolve(Buffer.concat(chunks));
+    });
+    req.on("aborted", () => {
+      finishReject(new HttpError(400, "请求连接已中断", { closeConnection: true }));
+    });
+    req.on("error", (err) => finishReject(err));
   });
 }
 
 async function readJson<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
   const buf = await readBody(req);
   if (buf.length === 0) return {} as T;
-  return JSON.parse(buf.toString("utf8")) as T;
+  const text = buf.toString("utf8");
+  if (!text.trim()) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new HttpError(400, "请求 JSON 格式无效");
+    }
+    throw err;
+  }
 }
 
 function isAgentId(v: string): v is AgentId {
@@ -1046,7 +1106,7 @@ export function createHubServer(options: HubServerOptions = {}) {
       const msgRetryMatch = /^\/api\/messages\/([^/]+)\/retry$/.exec(pathname);
       if (msgRetryMatch && method === "POST") {
         const msgId = decodeURIComponent(msgRetryMatch[1]);
-        const body = await readJson<{ model?: string }>(req).catch(() => ({} as { model?: string }));
+        const body = await readJson<{ model?: string }>(req);
         const run = chatEngine.retryMessage(msgId, body.model);
         void run.done.catch(() => {});
         sendJson(res, 202, { ok: true });
@@ -1057,7 +1117,7 @@ export function createHubServer(options: HubServerOptions = {}) {
       const msgHandoffMatch = /^\/api\/messages\/([^/]+)\/handoff$/.exec(pathname);
       if (msgHandoffMatch && method === "POST") {
         const msgId = decodeURIComponent(msgHandoffMatch[1]);
-        const body = await readJson<{ targetAgentId?: AgentId }>(req).catch(() => ({} as { targetAgentId?: AgentId }));
+        const body = await readJson<{ targetAgentId?: AgentId }>(req);
         const explicit = body.targetAgentId && isAgentId(body.targetAgentId) ? body.targetAgentId : undefined;
         const srcMsg = db.getMessage(msgId);
         const conv = srcMsg ? db.getConversation(srcMsg.conversationId) : null;
@@ -1138,7 +1198,7 @@ export function createHubServer(options: HubServerOptions = {}) {
       const raceMergeMatch = /^\/api\/races\/([^/]+)\/merge$/.exec(pathname);
       if (raceMergeMatch && method === "POST") {
         const raceId = decodeURIComponent(raceMergeMatch[1]);
-        const body = await readJson<{ agentId?: DomesticAgentId }>(req).catch(() => ({} as { agentId?: DomesticAgentId }));
+        const body = await readJson<{ agentId?: DomesticAgentId }>(req);
         try {
           const result = await horseRace.mergeWinner(raceId, body.agentId);
           sendJson(res, result.ok ? 200 : result.conflict ? 409 : 400, result);
@@ -1799,8 +1859,22 @@ export function createHubServer(options: HubServerOptions = {}) {
 
       sendJson(res, 404, { error: "API 路由不存在" });
     } catch (err) {
+      if (res.headersSent || res.writableEnded) {
+        res.end();
+        return;
+      }
       if (err instanceof AgentPowerOffError) {
         sendJson(res, err.status, { error: err.message, code: err.code, agentId: err.agentId });
+        return;
+      }
+      if (err instanceof HttpError) {
+        const extraHeaders: Record<string, string> = err.closeConnection ? { Connection: "close" } : {};
+        sendJson(res, err.status, { error: err.message }, extraHeaders);
+        if (err.closeConnection && !req.complete) {
+          res.once("finish", () => {
+            req.socket?.end();
+          });
+        }
         return;
       }
       const message = err instanceof Error ? err.message : String(err);

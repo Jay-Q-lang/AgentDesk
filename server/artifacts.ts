@@ -17,7 +17,7 @@ const IGNORED_DIRS = new Set([
 ]);
 const FORBIDDEN_PATH_RE = /(?:^|[\\/])\.(?:claude|codex|gemini)(?:[\\/]|$)/i;
 const MAX_SCAN_DEPTH = 6;
-const MAX_SCAN_ENTRIES = 5000;
+export const MAX_SCAN_ENTRIES = 5000;
 
 export interface FileStatEntry {
   path: string;

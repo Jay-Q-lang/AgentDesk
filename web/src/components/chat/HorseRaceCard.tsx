@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -113,7 +113,7 @@ function scoreTone(score: number): { bg: string; color: string } {
   return { bg: "var(--hub-danger-soft)", color: "var(--hub-danger)" };
 }
 
-export function HorseRaceCard({
+export const HorseRaceCard = memo(function HorseRaceCard({
   race,
   agents,
   busy = false,
@@ -648,4 +648,4 @@ export function HorseRaceCard({
       </div>
     </div>
   );
-}
+});

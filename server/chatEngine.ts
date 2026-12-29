@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CliAdapter } from "./adapters/types.ts";
-import { diffWorkDir, snapshotWorkDir } from "./artifacts.ts";
+import { diffWorkDir, MAX_SCAN_ENTRIES, snapshotWorkDir } from "./artifacts.ts";
 import { DOMESTIC_AGENTS } from "./config.ts";
 import { ContextPackManager, parseUploadedAttachments } from "./contextPack.ts";
 import { HubDb } from "./db.ts";
@@ -18,7 +18,7 @@ import type {
   MessageVerifyGate,
   SourceChannel,
 } from "./types.ts";
-import { getWorktreeDiff, inspectGitRepo, runShellCommand } from "./worktree.ts";
+import { getGitStatusPorcelain, getWorktreeDiff, inspectGitRepo, runShellCommand } from "./worktree.ts";
 
 const MENTION_ALIASES: Record<string, AgentId> = {
   豆包: "doubao",
@@ -155,6 +155,7 @@ export class ChatEngine {
   private readonly projectMemory?: ProjectMemoryStore;
   private readonly hubRootDir: string;
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly convLocks = new Map<string, Promise<void>>();
 
   constructor(deps: ChatEngineDeps) {
     this.db = deps.db;
@@ -170,6 +171,61 @@ export class ChatEngine {
 
   private agentDisplayName(id: AgentId): string {
     return this.powerGate.getAgent(id).name;
+  }
+
+  private async withConversationLock<T>(conversationId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.convLocks.get(conversationId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    this.convLocks.set(conversationId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.convLocks.get(conversationId) === tail) {
+        this.convLocks.delete(conversationId);
+      }
+    }
+  }
+
+  private async abortAndSettleRuns(
+    runs: ActiveRun[]
+  ): Promise<{ interruptedMessageIds: string[]; partialExcerpt: string }> {
+    const interruptedMessageIds = runs.map((r) => r.messageId);
+    const partialParts = runs.map((r) => r.getPartialContent().trim()).filter(Boolean);
+    const partialExcerpt = partialParts.join("\n").slice(-STEER_PARTIAL_CAP);
+
+    for (const run of runs) {
+      run.controller.abort();
+    }
+    const waitPromises = runs.map((r) => r.donePromise).filter((p): p is Promise<unknown> => Boolean(p));
+    if (waitPromises.length > 0) {
+      await Promise.race([
+        Promise.allSettled(waitPromises),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, STEER_ABORT_WAIT_MS);
+          t.unref?.();
+        }),
+      ]);
+    }
+
+    // Guarantee interrupted DB messages are persisted as "stopped" with partial excerpt
+    for (const mid of interruptedMessageIds) {
+      const m = this.db.getMessage(mid);
+      if (m && m.status === "running") {
+        const stopped = this.db.updateMessage(mid, {
+          status: "stopped",
+          content: m.content.trim() || partialExcerpt,
+        });
+        if (stopped) this.events.publish({ type: "message.upsert", message: stopped });
+      }
+    }
+
+    return { interruptedMessageIds, partialExcerpt };
   }
 
   buildContextPrompt(
@@ -477,6 +533,12 @@ export class ChatEngine {
       const effectiveWorkDir = options.workDirOverride?.trim() || conv.workDir;
       const resolvedPrompt = typeof options.prompt === "function" ? options.prompt() : options.prompt;
       const beforeSnap = capability === "work_chat" ? snapshotWorkDir(effectiveWorkDir) : null;
+      const checkGitPorcelain =
+        !options.workDirOverride &&
+        !isForeignBrain &&
+        capability === "work_chat" &&
+        Boolean(beforeSnap && beforeSnap.size >= MAX_SCAN_ENTRIES);
+      let beforeGitPorcelain: string | null = null;
       let accThinking = "";
       let steps = [...runningMsg.steps];
       const effectiveModel = options.modelOverride?.trim() || liveAgentCfg.model;
@@ -497,7 +559,11 @@ export class ChatEngine {
       let capturedSessionId: string | null = null;
 
       try {
-        await adapter.run({
+        if (checkGitPorcelain && !controller.signal.aborted) {
+          beforeGitPorcelain = await getGitStatusPorcelain(effectiveWorkDir);
+        }
+        if (!controller.signal.aborted) {
+          await adapter.run({
           prompt: resolvedPrompt,
           cwd: effectiveWorkDir,
           capability,
@@ -568,6 +634,7 @@ export class ChatEngine {
             }
           },
         });
+        }
       } catch (err) {
         if (!controller.signal.aborted) {
           errorText = err instanceof Error ? err.message : String(err);
@@ -606,11 +673,18 @@ export class ChatEngine {
       })!;
       this.events.publish({ type: "task.upsert", task: updatedTask });
 
-      // Diff workDir for work_chat runs and track modified files
+      // Diff workDir for work_chat runs and track created/modified/deleted files
       const turnFiles = options.recordedTurnFiles ?? new Set<string>();
+      let deletedAny = false;
       if (beforeSnap && capability === "work_chat") {
         const afterSnap = snapshotWorkDir(effectiveWorkDir);
         const changed = diffWorkDir(beforeSnap, afterSnap);
+        for (const k of beforeSnap.keys()) {
+          if (!afterSnap.has(k)) {
+            deletedAny = true;
+            break;
+          }
+        }
         for (const f of changed) {
           const dedupKey = `${f.path.toLowerCase()}|${f.size}`;
           if (turnFiles.has(dedupKey)) continue;
@@ -628,8 +702,9 @@ export class ChatEngine {
         }
       }
 
-      // Automatic Verify Gate: run project verifyCommand when domestic worker finished work_chat
-      // on main working tree and files changed (or Git repo is dirty)
+      // Automatic Verify Gate: run project verifyCommand ONLY when THIS turn actually
+      // created, modified, or deleted at least one file (never re-trigger on read-only Q&A
+      // just because Git already had pre-existing dirty changes before the turn started)
       if (!options.workDirOverride && !isForeignBrain && capability === "work_chat" && finalStatus === "done") {
         const freshConv = this.db.getConversation(conv.id) ?? conv;
         const linkedProj =
@@ -637,15 +712,16 @@ export class ChatEngine {
           this.db.findProjectByWorkDir(effectiveWorkDir);
         const verifyCmd = linkedProj?.verifyCommand?.trim() || "";
         if (verifyCmd) {
-          let hasChanges = turnFiles.size > 0;
-          if (!hasChanges) {
+          let gitPorcelainChanged = false;
+          if (turnFiles.size === 0 && !deletedAny && beforeGitPorcelain !== null) {
             try {
-              const gitInfo = await inspectGitRepo(effectiveWorkDir);
-              hasChanges = gitInfo.isGitRepo && gitInfo.dirty;
+              const afterGitPorcelain = await getGitStatusPorcelain(effectiveWorkDir);
+              gitPorcelainChanged = afterGitPorcelain !== null && afterGitPorcelain !== beforeGitPorcelain;
             } catch {
-              hasChanges = false;
+              gitPorcelainChanged = false;
             }
           }
+          const hasChanges = turnFiles.size > 0 || deletedAny || gitPorcelainChanged;
           if (hasChanges) {
             const gateStep = { at: new Date().toISOString(), text: `🛡️ 自动运行验证门禁：${verifyCmd}` };
             steps = [...steps, gateStep];
@@ -825,6 +901,13 @@ export class ChatEngine {
     conversationId: string,
     input: SendMessageInput
   ): Promise<{ userMessage: Message; targets: AgentId[]; done: Promise<Message[]> }> {
+    return this.withConversationLock(conversationId, () => this.sendUserMessageUnlocked(conversationId, input));
+  }
+
+  private async sendUserMessageUnlocked(
+    conversationId: string,
+    input: SendMessageInput
+  ): Promise<{ userMessage: Message; targets: AgentId[]; done: Promise<Message[]> }> {
     const conv = this.db.getConversation(conversationId);
     if (!conv) throw new Error("会话不存在");
 
@@ -835,7 +918,25 @@ export class ChatEngine {
 
     // Strictly single-agent targeting — NEVER broadcasts to all online agents!
     const targetAgentId = this.resolveSingleTarget(conv, text, input.targetAgentId);
-    const agent = this.powerGate.assertCallable(targetAgentId);
+    let agent = this.powerGate.assertCallable(targetAgentId);
+
+    // Avoid spawning two colliding turns on the same agent/warm session in this conversation
+    const collidingRuns: ActiveRun[] = [];
+    for (const run of this.activeRuns.values()) {
+      if (
+        !run.isSilent &&
+        !run.controller.signal.aborted &&
+        run.conversationId === conversationId &&
+        run.agentId === targetAgentId
+      ) {
+        collidingRuns.push(run);
+      }
+    }
+    if (collidingRuns.length > 0) {
+      await this.abortAndSettleRuns(collidingRuns);
+      agent = this.powerGate.assertCallable(targetAgentId);
+    }
+
     const isForeignBrain = FOREIGN_BRAIN_SET.has(targetAgentId);
     const effectiveCapability: AgentCapability = isForeignBrain ? "chat_only" : agent.capability;
 
@@ -925,6 +1026,19 @@ export class ChatEngine {
     interruptedMessageIds: string[];
     done: Promise<Message[]>;
   }> {
+    return this.withConversationLock(conversationId, () => this.steerConversationUnlocked(conversationId, input));
+  }
+
+  private async steerConversationUnlocked(
+    conversationId: string,
+    input: SteerConversationInput
+  ): Promise<{
+    userMessage: Message;
+    targets: AgentId[];
+    steered: boolean;
+    interruptedMessageIds: string[];
+    done: Promise<Message[]>;
+  }> {
     const conv = this.db.getConversation(conversationId);
     if (!conv) throw new Error("会话不存在");
 
@@ -935,14 +1049,14 @@ export class ChatEngine {
 
     const runningTurns: ActiveRun[] = [];
     for (const run of this.activeRuns.values()) {
-      if (!run.isSilent && run.conversationId === conversationId) {
+      if (!run.isSilent && !run.controller.signal.aborted && run.conversationId === conversationId) {
         runningTurns.push(run);
       }
     }
 
     // Fallback cleanly to normal sendUserMessage if nothing is currently running
     if (runningTurns.length === 0) {
-      const normal = await this.sendUserMessage(conversationId, {
+      const normal = await this.sendUserMessageUnlocked(conversationId, {
         text,
         attachmentIds: input.attachmentIds,
         sourceChannel: input.sourceChannel,
@@ -955,38 +1069,7 @@ export class ChatEngine {
     }
 
     const targetAgentId = runningTurns[0].agentId;
-    const interruptedMessageIds = runningTurns.map((r) => r.messageId);
-    const partialParts = runningTurns
-      .map((r) => r.getPartialContent().trim())
-      .filter(Boolean);
-    const partialExcerpt = partialParts.join("\n").slice(-STEER_PARTIAL_CAP);
-
-    // Abort all running assistant turns in this conversation and wait briefly for clean settlement
-    for (const run of runningTurns) {
-      run.controller.abort();
-    }
-    const waitPromises = runningTurns.map((r) => r.donePromise).filter((p): p is Promise<unknown> => Boolean(p));
-    if (waitPromises.length > 0) {
-      await Promise.race([
-        Promise.allSettled(waitPromises),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, STEER_ABORT_WAIT_MS);
-          t.unref?.();
-        }),
-      ]);
-    }
-
-    // Guarantee interrupted DB messages are persisted as "stopped" with partial excerpt
-    for (const mid of interruptedMessageIds) {
-      const m = this.db.getMessage(mid);
-      if (m && m.status === "running") {
-        const stopped = this.db.updateMessage(mid, {
-          status: "stopped",
-          content: m.content.trim() || partialExcerpt,
-        });
-        if (stopped) this.events.publish({ type: "message.upsert", message: stopped });
-      }
-    }
+    const { interruptedMessageIds, partialExcerpt } = await this.abortAndSettleRuns(runningTurns);
 
     const agent = this.powerGate.assertCallable(targetAgentId);
     const isForeignBrain = FOREIGN_BRAIN_SET.has(targetAgentId);

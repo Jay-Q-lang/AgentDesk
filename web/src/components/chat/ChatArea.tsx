@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef } from "react";
-import { FileUp, FolderOpen, PanelRight, Sparkles, Zap } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, FileUp, FolderOpen, PanelRight, Zap } from "lucide-react";
 import type {
   AgentConfig,
   Artifact,
@@ -13,6 +13,8 @@ import { HorseRaceCard } from "./HorseRaceCard";
 import { MessageBubble } from "./MessageBubble";
 
 const FOREIGN_BRAIN_IDS = new Set(["claude", "chatgpt", "gemini", "grok"]);
+const EMPTY_ARTIFACTS: Artifact[] = [];
+const NEAR_BOTTOM_PX = 48;
 
 export function ChatArea({
   conversation,
@@ -62,9 +64,12 @@ export function ChatArea({
   onOpenWorkspace?: () => void;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const programmaticScrollRef = useRef(false);
   const prevCountRef = useRef(0);
+  const prevConvIdRef = useRef<string | undefined>(conversation?.id);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   const primaryWorkerId: DomesticAgentId = conversation?.primaryWorker ?? "doubao";
   const primaryWorker = agents.find((a) => a.id === primaryWorkerId);
@@ -79,27 +84,110 @@ export function ChatArea({
     return agents.filter((a) => ids.has(a.id));
   }, [messages, agents]);
 
+  const isStreaming = typingAgents.length > 0;
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+
   const waitingDisconnectedForeign = useMemo(
     () => !bridgeConnected && typingAgents.some((a) => FOREIGN_BRAIN_IDS.has(a.id)),
     [bridgeConnected, typingAgents]
   );
 
-  const handleScroll = () => {
+  const scrollToBottom = useCallback((smooth: boolean) => {
     const el = scrollRef.current;
     if (!el) return;
-    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-  };
+    programmaticScrollRef.current = true;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+    window.requestAnimationFrame(() => {
+      if (scrollRef.current) lastScrollTopRef.current = scrollRef.current.scrollTop;
+      programmaticScrollRef.current = false;
+    });
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const scrolledUp = !programmaticScrollRef.current && el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+
+    if (scrolledUp && distanceFromBottom > 24) {
+      isNearBottomRef.current = false;
+    } else if (distanceFromBottom <= NEAR_BOTTOM_PX) {
+      isNearBottomRef.current = true;
+    }
+
+    const pillThreshold = isStreamingRef.current ? 56 : 160;
+    const shouldShow = !isNearBottomRef.current && distanceFromBottom > pillThreshold;
+    setShowScrollBottom((prev) => {
+      if (distanceFromBottom <= NEAR_BOTTOM_PX) return false;
+      if (shouldShow) return true;
+      return prev;
+    });
+  }, []);
+
+  const streamProgressKey = useMemo(() => {
+    let total = 0;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.status === "running" || m.status === "queued" || i === messages.length - 1) {
+        total += m.content.length + (m.thinking?.length ?? 0) + m.steps.length * 8 + (m.verifyGate ? 1 : 0);
+      }
+      if (i < messages.length - 4 && m.status !== "running" && m.status !== "queued") break;
+    }
+    return total;
+  }, [messages]);
 
   useEffect(() => {
+    const convId = conversation?.id;
+    const switchedConv = convId !== prevConvIdRef.current;
+    if (switchedConv) {
+      prevConvIdRef.current = convId;
+      isNearBottomRef.current = true;
+      setShowScrollBottom(false);
+      prevCountRef.current = messages.length + races.length;
+      scrollToBottom(false);
+      return;
+    }
+
     const totalCount = messages.length + races.length;
     const added = totalCount > prevCountRef.current;
     prevCountRef.current = totalCount;
-    if (isNearBottomRef.current || (added && messages[messages.length - 1]?.role === "user")) {
-      bottomRef.current?.scrollIntoView({ behavior: added ? "smooth" : "auto", block: "end" });
+
+    if (added && messages[messages.length - 1]?.role === "user") {
+      isNearBottomRef.current = true;
+      setShowScrollBottom(false);
+      scrollToBottom(true);
+      return;
     }
-  }, [messages.length, races.length, messages[messages.length - 1]?.content.length]);
+
+    if (isNearBottomRef.current) {
+      scrollToBottom(false);
+    } else if (isStreamingRef.current) {
+      const el = scrollRef.current;
+      if (el && el.scrollHeight - el.scrollTop - el.clientHeight > 56) {
+        setShowScrollBottom(true);
+      }
+    }
+  }, [conversation?.id, messages.length, races.length, streamProgressKey, scrollToBottom]);
 
   const msgMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
+
+  const artifactsByMessageId = useMemo(() => {
+    const map = new Map<string, Artifact[]>();
+    for (const art of artifacts) {
+      if (!art.messageId) continue;
+      const list = map.get(art.messageId);
+      if (list) list.push(art);
+      else map.set(art.messageId, [art]);
+    }
+    return map;
+  }, [artifacts]);
 
   const timeline = useMemo(() => {
     const items: Array<
@@ -113,7 +201,8 @@ export function ChatArea({
   }, [messages, races]);
 
   return (
-    <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-6">
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-6">
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
         {/* Sculpted Liquid Glass Empty-State Welcome Hero */}
         {timeline.length === 0 && (
@@ -234,7 +323,7 @@ export function ChatArea({
               key={entry.msg.id}
               message={entry.msg}
               quotedMessage={entry.msg.quoteMessageId ? msgMap.get(entry.msg.quoteMessageId) : undefined}
-              artifacts={artifacts.filter((a) => a.messageId === entry.msg.id)}
+              artifacts={artifactsByMessageId.get(entry.msg.id) ?? EMPTY_ARTIFACTS}
               agents={agents}
               primaryWorkerId={primaryWorkerId}
               bridgeDisconnected={!bridgeConnected}
@@ -278,8 +367,32 @@ export function ChatArea({
           </div>
         )}
 
-        <div ref={bottomRef} className="h-2" />
+        <div className="h-2" />
       </div>
+      </div>
+
+      {showScrollBottom && (
+        <button
+          type="button"
+          onClick={() => {
+            isNearBottomRef.current = true;
+            setShowScrollBottom(false);
+            scrollToBottom(true);
+          }}
+          className="hub-glass-popover absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-[11.5px] font-medium transition-transform hover:scale-[1.02] active:scale-[0.98]"
+          style={{ color: "var(--hub-text)" }}
+          title="回到底部查看最新输出"
+        >
+          {isStreaming && (
+            <span
+              className="h-2 w-2 animate-pulse rounded-full"
+              style={{ background: "var(--hub-accent)" }}
+            />
+          )}
+          <ArrowDown size={13} style={{ color: "var(--hub-accent)" }} />
+          <span>{isStreaming ? "正在输出 · 回到底部" : "回到底部"}</span>
+        </button>
+      )}
     </div>
   );
 }

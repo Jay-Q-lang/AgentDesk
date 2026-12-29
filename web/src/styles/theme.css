@@ -26,7 +26,7 @@
   --hub-surface-soft: rgba(238, 243, 252, 0.72);
   --hub-surface-hover: rgba(226, 234, 248, 0.72);
   --hub-header-bg: rgba(250, 252, 255, 0.76);
-  --hub-popover-bg: rgba(255, 255, 255, 0.94);
+  --hub-popover-bg: rgba(255, 255, 255, 0.97);
   --hub-modal-bg: rgba(252, 253, 255, 0.95);
   --hub-composer-bg: rgba(255, 255, 255, 0.86);
 
@@ -182,7 +182,7 @@ html[data-surface="frosted"] {
   --hub-sidebar: rgba(246, 249, 255, 0.86);
   --hub-surface: rgba(255, 255, 255, 0.9);
   --hub-header-bg: rgba(250, 252, 255, 0.86);
-  --hub-popover-bg: rgba(255, 255, 255, 0.94);
+  --hub-popover-bg: rgba(255, 255, 255, 0.97);
   --hub-modal-bg: rgba(252, 253, 255, 0.96);
   --hub-composer-bg: rgba(255, 255, 255, 0.92);
 }

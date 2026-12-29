@@ -96,6 +96,12 @@ async function ensureWorktreesExcluded(repoRoot: string): Promise<void> {
   }
 }
 
+export async function getGitStatusPorcelain(workDir: string): Promise<string | null> {
+  if (!workDir || !fs.existsSync(workDir)) return null;
+  const res = await runGit(workDir, ["status", "--porcelain"], 8_000);
+  return res.ok ? res.stdout : null;
+}
+
 export async function inspectGitRepo(workDir: string): Promise<GitRepoInfo> {
   if (!workDir || !fs.existsSync(workDir)) {
     return { isGitRepo: false, repoRoot: null, branch: null, hasCommits: false, dirty: false };
@@ -361,6 +367,16 @@ export async function discardWorktree(opts: {
     } catch {
       /* ignore */
     }
+  }
+  try {
+    const parentDir = path.dirname(path.resolve(opts.worktreePath));
+    if (path.basename(parentDir) === ".hub-worktrees" && fs.existsSync(parentDir)) {
+      if (fs.readdirSync(parentDir).length === 0) {
+        fs.rmdirSync(parentDir);
+      }
+    }
+  } catch {
+    /* ignore */
   }
   await runGit(opts.repoDir, ["worktree", "prune"]);
   await runGit(opts.repoDir, ["branch", "-D", opts.branch]);
