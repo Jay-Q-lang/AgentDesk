@@ -127,7 +127,7 @@ export function MessageBubble({
           )}
           {message.content && <div className="whitespace-pre-wrap break-words">{message.content}</div>}
         </div>
-        <div className="mt-1 flex items-center gap-3 opacity-0 transition-opacity group-hover:opacity-100">
+        <div className="mt-1 flex items-center gap-3 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100">
           {message.content && (
             <button
               type="button"
@@ -246,14 +246,14 @@ export function MessageBubble({
           )}
         </div>
 
-        {/* Adaptive white card bubble */}
+        {/* Adaptive card bubble (dark-mode safe for proactive reminders!) */}
         <div
           className="w-fit max-w-full rounded-[18px] rounded-tl-[6px] px-4 py-3"
           style={{
-            background: message.isProactive ? "rgba(255, 251, 235, 0.9)" : "var(--hub-surface)",
+            background: message.isProactive ? "var(--hub-warn-soft)" : "var(--hub-surface)",
             boxShadow: "var(--hub-shadow-card)",
             ...(isConclude ? { borderLeft: "3px solid var(--hub-accent)" } : {}),
-            ...(message.isProactive ? { borderLeft: "3px solid #D97706" } : {}),
+            ...(message.isProactive ? { borderLeft: "3px solid var(--hub-warn)" } : {}),
           }}
         >
           {/* Quoted snippet */}
@@ -300,9 +300,18 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Main Markdown body */}
+          {/* Main Markdown body (sanitize any legacy leaked `<tool_calls:...>` XML from older messages) */}
           {message.content ? (
-            <MarkdownView content={message.content} />
+            <MarkdownView
+              content={
+                message.content
+                  .replace(/<tool_calls:[^>]*>[\s\S]*?<\/tool_calls:[^>]*>/gi, "")
+                  .replace(/<tool_calls:[^>]*>[\s\S]*$/gi, "")
+                  .replace(/<tool_call:[^>]*>[\s\S]*?<\/tool_call:[^>]*>/gi, "")
+                  .replace(/<\/?(?:tool_calls|tool_call|arg_key|arg_value):[^>]*>/gi, "")
+                  .trim() || "（已完成只读审阅）"
+              }
+            />
           ) : isRunning ? (
             <div className="flex items-center gap-2 text-xs" style={{ color: "var(--hub-text-muted)" }}>
               <span className="inline-flex gap-1">

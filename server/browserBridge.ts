@@ -69,22 +69,32 @@ export class BrowserBridgeHub {
   private extensionVersion: string | null = null;
   private lastSeenAt: string | null = null;
   private readonly pending = new Map<string, PendingJob>();
-  private readonly pendingModels = new Map<string, (models: Array<{ id: string; label: string; free?: boolean }>, active?: string) => void>();
-  private readonly pendingInspect = new Map<string, (info: Record<string, unknown>) => void>();
+  private readonly pendingModels = new Map<
+    string,
+    { client: BridgeClient; resolve: (models: Array<{ id: string; label: string; free?: boolean }>, active?: string) => void }
+  >();
+  private readonly pendingInspect = new Map<
+    string,
+    { client: BridgeClient; resolve: (info: Record<string, unknown>) => void }
+  >();
   private readonly pendingWake = new Map<
     string,
-    (res: { ok: boolean; action?: string; error?: string; openProviders?: AgentId[] }) => void
+    { client: BridgeClient; resolve: (res: { ok: boolean; action?: string; error?: string; openProviders?: AgentId[] }) => void }
   >();
   private readonly pendingCheckin = new Map<
     string,
-    (res: {
-      ok: boolean;
+    {
+      client: BridgeClient;
       target: "doubao" | "trae";
-      claimedNow: boolean;
-      alreadyClaimed: boolean;
-      needsLogin?: boolean;
-      message: string;
-    }) => void
+      resolve: (res: {
+        ok: boolean;
+        target: "doubao" | "trae";
+        claimedNow: boolean;
+        alreadyClaimed: boolean;
+        needsLogin?: boolean;
+        message: string;
+      }) => void;
+    }
   >();
   private readonly events: EventBus;
   private readonly getToken: () => string;
@@ -162,6 +172,7 @@ export class BrowserBridgeHub {
       for (const existing of [...this.clients]) {
         if (existing.clientKey === clientKey) {
           this.clients.delete(existing);
+          this.failPendingForClient(existing, "浏览器扩展桥已重连，正在中断旧连接上的未完成请求。");
           existing.socket.close(1000, "Replaced by newer connection from same client");
         }
       }
@@ -169,12 +180,16 @@ export class BrowserBridgeHub {
 
     // Evict dead sockets and enforce bounded pool cap
     for (const existing of [...this.clients]) {
-      if (!existing.socket.isOpen) this.clients.delete(existing);
+      if (!existing.socket.isOpen) {
+        this.clients.delete(existing);
+        this.failPendingForClient(existing, "浏览器扩展桥连接已失效。");
+      }
     }
     while (this.clients.size >= MAX_BRIDGE_CLIENTS) {
       const oldest = [...this.clients].sort((a, b) => a.connectedAt - b.connectedAt)[0];
       if (!oldest) break;
       this.clients.delete(oldest);
+      this.failPendingForClient(oldest, "浏览器扩展桥连接数超限，旧连接已释放。");
       oldest.socket.close(1000, "Bridge client pool limit reached");
     }
 
@@ -235,6 +250,7 @@ export class BrowserBridgeHub {
         for (const other of [...this.clients]) {
           if (other !== client && other.clientKey === key) {
             this.clients.delete(other);
+            this.failPendingForClient(other, "浏览器扩展桥已重连，旧连接已替换。");
             other.socket.close(1000, "Replaced by newer connection from same client");
           }
         }
@@ -269,8 +285,8 @@ export class BrowserBridgeHub {
     }
 
     if (type === "bridge:models" && typeof msg.id === "string") {
-      const resolver = this.pendingModels.get(msg.id);
-      if (resolver) {
+      const entry = this.pendingModels.get(msg.id);
+      if (entry) {
         this.pendingModels.delete(msg.id);
         const list = Array.isArray(msg.models)
           ? (msg.models as Array<Record<string, unknown>>)
@@ -281,16 +297,16 @@ export class BrowserBridgeHub {
                 free: true,
               }))
           : [];
-        resolver(list, typeof msg.activeModel === "string" ? msg.activeModel : undefined);
+        entry.resolve(list, typeof msg.activeModel === "string" ? msg.activeModel : undefined);
       }
       return;
     }
 
     if (type === "bridge:inspect-result" && typeof msg.id === "string") {
-      const resolver = this.pendingInspect.get(msg.id);
-      if (resolver) {
+      const entry = this.pendingInspect.get(msg.id);
+      if (entry) {
         this.pendingInspect.delete(msg.id);
-        resolver((msg.info && typeof msg.info === "object" ? msg.info : {}) as Record<string, unknown>);
+        entry.resolve((msg.info && typeof msg.info === "object" ? msg.info : {}) as Record<string, unknown>);
       }
       return;
     }
@@ -304,10 +320,10 @@ export class BrowserBridgeHub {
         client.openProviders = next;
         this.emitStatus();
       }
-      const resolver = this.pendingWake.get(msg.id);
-      if (resolver) {
+      const entry = this.pendingWake.get(msg.id);
+      if (entry) {
         this.pendingWake.delete(msg.id);
-        resolver({
+        entry.resolve({
           ok: Boolean(msg.ok),
           action: typeof msg.action === "string" ? msg.action : undefined,
           error: typeof msg.error === "string" ? msg.error : undefined,
@@ -318,11 +334,11 @@ export class BrowserBridgeHub {
     }
 
     if (type === "bridge:checkin-result" && typeof msg.id === "string") {
-      const resolver = this.pendingCheckin.get(msg.id);
-      if (resolver) {
+      const entry = this.pendingCheckin.get(msg.id);
+      if (entry) {
         this.pendingCheckin.delete(msg.id);
         const target = msg.target === "trae" ? "trae" : "doubao";
-        resolver({
+        entry.resolve({
           ok: Boolean(msg.ok),
           target,
           claimedNow: Boolean(msg.claimedNow),
@@ -382,6 +398,26 @@ export class BrowserBridgeHub {
       job.onEvent({ type: "error", message: reason });
       job.resolve();
     }
+    for (const [id, entry] of [...this.pendingModels.entries()]) {
+      if (entry.client !== client) continue;
+      this.pendingModels.delete(id);
+      entry.resolve([], undefined);
+    }
+    for (const [id, entry] of [...this.pendingInspect.entries()]) {
+      if (entry.client !== client) continue;
+      this.pendingInspect.delete(id);
+      entry.resolve({ error: "disconnected", message: reason });
+    }
+    for (const [id, entry] of [...this.pendingWake.entries()]) {
+      if (entry.client !== client) continue;
+      this.pendingWake.delete(id);
+      entry.resolve({ ok: false, error: reason, openProviders: this.aggregatedOpenProviders() });
+    }
+    for (const [id, entry] of [...this.pendingCheckin.entries()]) {
+      if (entry.client !== client) continue;
+      this.pendingCheckin.delete(id);
+      entry.resolve({ ok: false, target: entry.target, claimedNow: false, alreadyClaimed: false, message: reason });
+    }
   }
 
   private failAllPending(reason: string): void {
@@ -389,6 +425,22 @@ export class BrowserBridgeHub {
       this.finishJob(job);
       job.onEvent({ type: "error", message: reason });
       job.resolve();
+    }
+    for (const [id, entry] of [...this.pendingModels.entries()]) {
+      this.pendingModels.delete(id);
+      entry.resolve([], undefined);
+    }
+    for (const [id, entry] of [...this.pendingInspect.entries()]) {
+      this.pendingInspect.delete(id);
+      entry.resolve({ error: "disconnected", message: reason });
+    }
+    for (const [id, entry] of [...this.pendingWake.entries()]) {
+      this.pendingWake.delete(id);
+      entry.resolve({ ok: false, error: reason, openProviders: [] });
+    }
+    for (const [id, entry] of [...this.pendingCheckin.entries()]) {
+      this.pendingCheckin.delete(id);
+      entry.resolve({ ok: false, target: entry.target, claimedNow: false, alreadyClaimed: false, message: reason });
     }
   }
 
@@ -435,6 +487,7 @@ export class BrowserBridgeHub {
         });
         resolve();
       }, 65_000);
+      job.firstByteTimer.unref?.();
       job.hardTimer = setTimeout(() => {
         if (!this.pending.has(id)) return;
         this.finishJob(job);
@@ -445,6 +498,7 @@ export class BrowserBridgeHub {
         });
         resolve();
       }, 240_000);
+      job.hardTimer.unref?.();
       options.signal.addEventListener("abort", onAbort, { once: true });
       this.pending.set(id, job);
       options.onEvent({ type: "model", model: options.model && options.model !== "web-session" ? options.model : "网页免费会话" });
@@ -480,9 +534,13 @@ export class BrowserBridgeHub {
         this.pendingModels.delete(reqId);
         resolve({ models: [] });
       }, 4000);
-      this.pendingModels.set(reqId, (models, active) => {
-        clearTimeout(timer);
-        resolve({ models, active });
+      timer.unref?.();
+      this.pendingModels.set(reqId, {
+        client,
+        resolve: (models, active) => {
+          clearTimeout(timer);
+          resolve({ models, active });
+        },
       });
       client.socket.sendText(JSON.stringify({ type: "bridge:list-models", id: reqId, provider }));
     });
@@ -512,9 +570,13 @@ export class BrowserBridgeHub {
         this.pendingInspect.delete(reqId);
         resolve({ error: "inspect_timeout" });
       }, 5000);
-      this.pendingInspect.set(reqId, (info) => {
-        clearTimeout(timer);
-        resolve(info);
+      timer.unref?.();
+      this.pendingInspect.set(reqId, {
+        client,
+        resolve: (info) => {
+          clearTimeout(timer);
+          resolve(info);
+        },
       });
       client.socket.sendText(JSON.stringify({ type: "bridge:inspect", id: reqId, provider }));
     });
@@ -543,15 +605,19 @@ export class BrowserBridgeHub {
           openProviders: this.aggregatedOpenProviders(),
         });
       }, 18_000);
-      this.pendingWake.set(reqId, (res) => {
-        clearTimeout(timer);
-        resolve({
-          ok: res.ok,
-          provider,
-          action: res.action,
-          error: res.error,
-          openProviders: res.openProviders ?? this.aggregatedOpenProviders(),
-        });
+      timer.unref?.();
+      this.pendingWake.set(reqId, {
+        client,
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve({
+            ok: res.ok,
+            provider,
+            action: res.action,
+            error: res.error,
+            openProviders: res.openProviders ?? this.aggregatedOpenProviders(),
+          });
+        },
       });
       client.socket.sendText(JSON.stringify({ type: "bridge:wake", id: reqId, provider }));
     });
@@ -588,9 +654,14 @@ export class BrowserBridgeHub {
           message: `${label} 签到超时（请先在 edge://extensions 点「重新加载」升级扩展，并确认 Edge 已登录 ${target === "doubao" ? "www.doubao.com" : "www.trae.cn"}）`,
         });
       }, 25_000);
-      this.pendingCheckin.set(reqId, (res) => {
-        clearTimeout(timer);
-        resolve(res);
+      timer.unref?.();
+      this.pendingCheckin.set(reqId, {
+        client,
+        target,
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
       });
       client.socket.sendText(JSON.stringify({ type: "bridge:checkin", id: reqId, target }));
     });

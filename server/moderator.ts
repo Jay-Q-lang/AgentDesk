@@ -406,10 +406,23 @@ export class ModeratorEngine {
           break;
         }
 
+        // Re-check live mutedAgents each round; if all participants were muted mid-discussion, conclude cleanly!
+        const liveMutedRound = new Set(latestConv.mutedAgents ?? []);
+        const eligibleParticipants = normalized.participants.filter((id) => !liveMutedRound.has(id));
+        if (eligibleParticipants.length === 0) {
+          const notice = this.db.insertMessage({
+            conversationId,
+            role: "system",
+            content: "本群讨论成员均已禁言，主理人已自动收口结束本轮讨论。",
+          });
+          this.events.publish({ type: "message.upsert", message: notice });
+          break;
+        }
+
         // Silent director check: Captain DOES NOT speak every round!
         const facilitatorInstruction = [
           `你现在是本群的「隐形主理人（旁听控场）」（第 ${round} 轮）。讨论目标：${normalized.goal}`,
-          `可选发言成员 ID：${normalized.participants.join(", ")}。${stanceSummary}`,
+          `可选发言成员 ID（已自动排除禁言成员）：${eligibleParticipants.join(", ")}。${stanceSummary}`,
           interjectNote,
           `【核心控场原则 — 绝对不要每轮都跳出来总结！】`,
           `1. **silent_next（默认首选）**：只要成员们目前紧扣主题、有来有回在交锋（特别是前 3 轮刚开始深入时），你应该保持静默不发言，让成员直接接着互怼/深聊！message 留空 ""，只在 focus 里写一句给下一轮的隐形聚焦提示即可。`,
@@ -495,9 +508,15 @@ export class ModeratorEngine {
         // When action === "silent_next": ZERO Captain bubble posted! Participants clash cleanly back-to-back!
 
         const requestedSpeakers = (parsed.decision?.speakers ?? []).filter((id) =>
-          normalized.participants.includes(id)
+          eligibleParticipants.includes(id)
         );
-        const speakers = requestedSpeakers.length > 0 ? requestedSpeakers : fallbackSpeakers;
+        const liveFallback = fallbackSpeakers.filter((id) => eligibleParticipants.includes(id));
+        const speakers =
+          requestedSpeakers.length > 0
+            ? requestedSpeakers
+            : liveFallback.length > 0
+              ? liveFallback
+              : eligibleParticipants;
         await runSpeakersRound(round, roundGen, speakers, parsed.decision?.focus);
       }
     } finally {

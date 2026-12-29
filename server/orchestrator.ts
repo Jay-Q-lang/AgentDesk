@@ -214,8 +214,19 @@ export class LeadOrchestrator {
     const updated = this.db.updateOrchestration(orchId, {
       phase: "stopped",
       subtasks: cur.subtasks.map((st) => (st.status === "running" || st.status === "pending" ? { ...st, status: "stopped" } : st)),
-    })!;
-    return this.emit(updated);
+    });
+    this.captainOverrides.delete(orchId);
+    return updated ? this.emit(updated) : null;
+  }
+
+  stopByConversation(conversationId: string): void {
+    for (const run of this.db.listOrchestrations(conversationId)) {
+      if (run.phase === "decomposing" || run.phase === "awaiting_approval" || run.phase === "executing" || run.phase === "reviewing") {
+        this.stop(run.id);
+      }
+      this.captainOverrides.delete(run.id);
+      this.stoppedIds.delete(run.id);
+    }
   }
 
   async start(conversationId: string, input: StartOrchestrationInput): Promise<OrchestrationRun> {
@@ -609,7 +620,9 @@ export class LeadOrchestrator {
     if (this.stoppedIds.has(orchId)) return this.db.getOrchestration(orchId)!;
 
     // Phase 3: Captain / Brain reviews concurrent results + REAL git diffs + REAL Verify Gate tests!
-    run = this.db.updateOrchestration(orchId, { phase: "reviewing" })!;
+    const reviewingRun = this.db.updateOrchestration(orchId, { phase: "reviewing" });
+    if (!reviewingRun || this.stoppedIds.has(orchId)) return run;
+    run = reviewingRun;
     this.emit(run);
 
     const linkedProj =
@@ -712,7 +725,9 @@ export class LeadOrchestrator {
       const withVerify = run.subtasks.map((s) =>
         verifyGateResults.has(s.id) ? { ...s, verifyGate: verifyGateResults.get(s.id)! } : s
       );
-      run = this.db.updateOrchestration(orchId, { subtasks: withVerify })!;
+      const updatedWithVerify = this.db.updateOrchestration(orchId, { subtasks: withVerify });
+      if (!updatedWithVerify) return run;
+      run = updatedWithVerify;
       this.emit(run);
     }
 
@@ -801,7 +816,8 @@ export class LeadOrchestrator {
         phase: "executing",
         subtasks: nextSubtasks,
         verdict: parsedVerdict,
-      })!;
+      });
+      if (!looping) return run;
       this.emit(looping);
       return this.executeAndReview(orchId, new Set(reworkReasonsBySubtask.keys()));
     }
@@ -811,11 +827,13 @@ export class LeadOrchestrator {
       locked: s.status === "done" && !reworkReasonsBySubtask.has(s.id) && s.conflictPaths.length === 0,
     }));
 
+    this.captainOverrides.delete(orchId);
+    this.stoppedIds.delete(orchId);
     const concluded = this.db.updateOrchestration(orchId, {
       phase: "concluded",
       subtasks: finalSubtasks,
       verdict: parsedVerdict,
-    })!;
-    return this.emit(concluded);
+    });
+    return concluded ? this.emit(concluded) : run;
   }
 }

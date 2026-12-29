@@ -201,6 +201,7 @@ export function App() {
       setActiveSkill(null);
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "发送失败");
+      throw err;
     }
   };
 
@@ -242,6 +243,7 @@ export function App() {
       hub.showToast("已交给主理人智能研判并调度");
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "启动主理人失败");
+      throw err;
     }
   };
 
@@ -354,6 +356,7 @@ export function App() {
       hub.showToast(mode === "force" ? "已打断当前发言并按新方向继续" : "已插话，当前 AI 说完立即切入");
     } catch (err) {
       hub.showToast(err instanceof Error ? err.message : "插话失败");
+      throw err;
     }
   };
 
@@ -417,13 +420,11 @@ export function App() {
   };
 
   const handleCloseTab = (artId: string) => {
-    setOpenTabs((prev) => {
-      const next = prev.filter((t) => t.id !== artId);
-      if (activeTabId === artId) {
-        setActiveTabId(next[next.length - 1]?.id ?? "summary");
-      }
-      return next;
-    });
+    const next = openTabs.filter((t) => t.id !== artId);
+    setOpenTabs(next);
+    if (activeTabId === artId) {
+      setActiveTabId(next[next.length - 1]?.id ?? "summary");
+    }
   };
 
   const handleExecuteCommand = async (cmdId: string, argText: string) => {
@@ -1019,7 +1020,7 @@ export function App() {
 
       {hub.toast && (
         <div
-          className="fixed top-4 left-1/2 z-50 flex max-w-[min(92vw,520px)] -translate-x-1/2 items-center gap-3 rounded-2xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur-md"
+          className="fixed top-14 left-1/2 z-[65] flex max-w-[min(92vw,520px)] -translate-x-1/2 items-center gap-3 rounded-2xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur-md"
           style={{
             background: "var(--hub-surface)",
             borderColor: "var(--hub-accent)",

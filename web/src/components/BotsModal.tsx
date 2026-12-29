@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Clock,
@@ -65,6 +65,8 @@ export function BotsModal({
   const [bots, setBots] = useState<StandingBotDetail[]>([]);
   const [templates, setTemplates] = useState<BotTemplate[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
@@ -72,6 +74,7 @@ export function BotsModal({
   const [modalView, setModalView] = useState<"bots" | "inbox">("bots");
   const [docTab, setDocTab] = useState<"soul" | "memory" | "project">("soul");
   const [projectMem, setProjectMem] = useState("");
+  const [projectMemDirty, setProjectMemDirty] = useState(false);
   const [triggerEvents, setTriggerEvents] = useState<BotTriggerEvent[]>([]);
 
   // Draft fields for selected bot
@@ -100,11 +103,26 @@ export function BotsModal({
     setEnabled(b.enabled);
     setSoul(b.soul);
     setMemory(b.memory);
-    void api
-      .getProjectMemory(b.workDir)
-      .then((r) => setProjectMem(r.content))
-      .catch(() => setProjectMem(""));
+    setProjectMemDirty(false);
   };
+
+  // Safely reload shared PROJECT_MEMORY.md whenever workDir changes (never overwrite new folder with old folder's memory!)
+  useEffect(() => {
+    if (!open || !workDir.trim()) return;
+    let cancelled = false;
+    setProjectMemDirty(false);
+    void api
+      .getProjectMemory(workDir.trim())
+      .then((r) => {
+        if (!cancelled) setProjectMem(r.content);
+      })
+      .catch(() => {
+        if (!cancelled) setProjectMem("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, workDir, selectedId]);
 
   const loadAll = async (keepId?: string | null) => {
     setLoading(true);
@@ -182,7 +200,10 @@ export function BotsModal({
         soul,
         memory,
       });
-      await api.saveProjectMemory(workDir, projectMem);
+      if (projectMemDirty) {
+        await api.saveProjectMemory(workDir, projectMem);
+        setProjectMemDirty(false);
+      }
       syncDraftFromBot(res.bot);
       await loadAll(res.bot.id);
       onToast(`已保存 Bot「${res.bot.name}」（SOUL / MEMORY / 项目共享记忆已同步）`);
@@ -215,7 +236,9 @@ export function BotsModal({
       const res = await api.tidyBotMemory(targetId);
       if (res.ok && res.appliedOps > 0) {
         setBots((prev) => prev.map((b) => (b.id === targetId ? { ...b, memory: res.memory } : b)));
-        setMemory((prev) => (selectedId === targetId ? res.memory : prev));
+        if (selectedIdRef.current === targetId) {
+          setMemory(res.memory);
+        }
         onToast(
           `🧹 MEMORY.md 已智能整理：${res.beforeCount} → ${res.afterCount} 条（执行 ${res.appliedOps} 次合并/去重，已严格保护 ${res.protectedCount} 条群主规则）`
         );
@@ -343,10 +366,10 @@ export function BotsModal({
           </div>
         ) : (
         /* Body */
-        <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           {/* Left rail: Bot list + Templates */}
           <div
-            className="flex w-[260px] shrink-0 flex-col border-r p-3"
+            className="flex max-h-[34vh] w-full shrink-0 flex-col border-b p-3 md:max-h-none md:w-[260px] md:border-r md:border-b-0"
             style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-sidebar)" }}
           >
             <div className="mb-2 flex items-center justify-between">
@@ -706,7 +729,10 @@ export function BotsModal({
                     onChange={(e) => {
                       if (docTab === "soul") setSoul(e.target.value);
                       else if (docTab === "memory") setMemory(e.target.value);
-                      else setProjectMem(e.target.value);
+                      else {
+                        setProjectMem(e.target.value);
+                        setProjectMemDirty(true);
+                      }
                     }}
                     placeholder={
                       docTab === "project"

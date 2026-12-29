@@ -132,10 +132,10 @@ export function BriefingCard({
     <div
       className="rounded-2xl border p-3.5 text-xs transition-all"
       style={{
-        borderColor: stalled.length > 0 ? "rgba(217, 119, 6, 0.42)" : "var(--hub-border)",
+        borderColor: stalled.length > 0 ? "var(--hub-warn)" : "var(--hub-border)",
         background:
           stalled.length > 0
-            ? "linear-gradient(135deg, rgba(255, 251, 235, 0.92), var(--hub-surface))"
+            ? "linear-gradient(135deg, var(--hub-warn-soft), var(--hub-surface))"
             : "var(--hub-surface)",
         boxShadow: "var(--hub-shadow-card)",
       }}
@@ -145,7 +145,7 @@ export function BriefingCard({
         <div className="flex flex-wrap items-center gap-2">
           <span
             className="inline-flex items-center gap-1.5 font-semibold text-[13px]"
-            style={{ color: "#B45309" }}
+            style={{ color: "var(--hub-warn)" }}
           >
             <Sun size={15} />
             {reasonLabel}
@@ -153,7 +153,7 @@ export function BriefingCard({
           {stalled.length > 0 && (
             <span
               className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
-              style={{ background: "rgba(245, 158, 11, 0.18)", color: "#B45309" }}
+              style={{ background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }}
             >
               {stalled.length} 项停滞待重启
             </span>

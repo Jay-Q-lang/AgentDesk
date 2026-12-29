@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Brain,
   Check,
@@ -178,6 +179,12 @@ export function RightWorkspace({
   const activeArtifact = activeTabId !== "summary" ? openTabs.find((t) => t.id === activeTabId) ?? null : null;
   const outputArtifacts = artifacts.filter((a) => a.kind === "output");
   const uploadArtifacts = artifacts.filter((a) => a.kind === "upload");
+
+  useEffect(() => {
+    if (!activeArtifact && fullscreen) {
+      setFullscreen(false);
+    }
+  }, [activeArtifact, fullscreen]);
   const runningTaskCount = tasks.filter((t) => t.status === "running").length;
   const openLedgerCount = ledgerTasks.filter((t) => t.status !== "done").length;
   const openSuggestionsCount = botSuggestions.filter((s) => s.status === "open").length;
@@ -211,15 +218,17 @@ export function RightWorkspace({
     }
   };
 
-  const widthClass = fullscreen
-    ? "fixed inset-0 z-50 w-full"
-    : activeArtifact
-      ? "fixed inset-0 z-40 w-full md:static md:w-[46%] md:min-w-[400px] md:max-w-[720px]"
-      : "fixed inset-0 z-40 w-full md:static md:w-[310px] md:shrink-0";
+  const widthClass = activeArtifact
+    ? "fixed inset-0 z-40 w-full md:static md:w-[46%] md:min-w-[380px] md:max-w-[680px] md:shrink-0"
+    : "fixed inset-0 z-40 w-full md:static md:w-[310px] md:shrink-0";
 
-  return (
+  const panelEl = (
     <aside
-      className={`${widthClass} flex h-full flex-col overflow-x-hidden border-l transition-all duration-200`}
+      className={
+        fullscreen && activeArtifact
+          ? "fixed inset-0 z-[70] flex h-screen w-screen flex-col overflow-hidden"
+          : `${widthClass} flex h-full flex-col overflow-x-hidden border-l`
+      }
       style={{ background: "var(--hub-surface)", borderColor: "var(--hub-border-subtle)" }}
     >
       {/* Top tab strip (WorkBuddy multi-tab + Doubao summary tab + fullscreen + collapse) */}
@@ -264,8 +273,11 @@ export function RightWorkspace({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onCloseTab(tab.id)}
-                  className="rounded p-0.5 hover:bg-black/10"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tab.id);
+                  }}
+                  className="shrink-0 rounded p-1 hover:bg-black/10"
                   aria-label="关闭标签"
                 >
                   <X size={11} />
@@ -322,7 +334,7 @@ export function RightWorkspace({
                   pulse: openSuggestionsCount > 0,
                 },
                 { id: "review", label: "审查", badge: activeWorktreeCount > 0 ? activeWorktreeCount : null, pulse: activeWorktreeCount > 0 },
-                { id: "files", label: "文件", badge: artifacts.length > 0 ? artifacts.length : null, pulse: false },
+                { id: "files", label: "文件", badge: outputArtifacts.length + uploadArtifacts.length > 0 ? outputArtifacts.length + uploadArtifacts.length : null, pulse: false },
                 { id: "tasks", label: "任务", badge: tasks.length > 0 ? tasks.length : null, pulse: runningTaskCount > 0 },
                 { id: "skills", label: "技能", badge: memories.length + skills.length > 0 ? memories.length + skills.length : null, pulse: false },
               ] as const
@@ -576,7 +588,7 @@ export function RightWorkspace({
                           <button
                             type="button"
                             onClick={() => void onDeleteLedgerTask(t.id)}
-                            className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                            className="shrink-0 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100"
                             style={{ color: "var(--hub-text-muted)" }}
                             title="删除任务"
                           >
@@ -812,7 +824,7 @@ export function RightWorkspace({
                     <button
                       type="button"
                       onClick={() => void onDeleteMemory(m.id)}
-                      className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                      className="shrink-0 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100"
                       style={{ color: "var(--hub-text-muted)" }}
                       title="删除记忆"
                     >
@@ -1091,4 +1103,9 @@ export function RightWorkspace({
       )}
     </aside>
   );
+
+  if (fullscreen && activeArtifact && typeof document !== "undefined") {
+    return createPortal(panelEl, document.body);
+  }
+  return panelEl;
 }

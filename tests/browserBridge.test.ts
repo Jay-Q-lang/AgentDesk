@@ -221,3 +221,39 @@ test("BrowserBridgeHub allows multiple coexisting bridge clients (e.g. 2 browser
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("WebSocket normal Close frame (0x8) fires onClose, marks bridge offline, and fails pending inspect fast", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bridge-close-"));
+  const workDir = path.join(dir, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+  const hub = createHubServer({ dataDir: path.join(dir, "data"), defaultWorkDir: workDir, port: 0 });
+  await new Promise<void>((resolve) => hub.server.listen(0, "127.0.0.1", resolve));
+  const addr = hub.server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const statusRes = (await (await fetch(`${baseUrl}/api/bridge/status`)).json()) as { bridgeToken: string };
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/bridge/ws?token=${encodeURIComponent(statusRes.bridgeToken)}&clientId=c-close-test`);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(), { once: true });
+      ws.addEventListener("error", () => reject(new Error("ws failed")), { once: true });
+    });
+    ws.send(JSON.stringify({ type: "bridge:hello", version: "1.1.4", openProviders: ["gemini"] }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hub.browserBridge.getStatus().connected, true);
+
+    const inspectPromise = hub.browserBridge.inspectProvider("gemini");
+    // Send a clean RFC 6455 Close frame (opcode 0x8)
+    ws.close(1000, "extension reloaded");
+
+    const started = Date.now();
+    const inspectResult = await inspectPromise;
+    assert.ok(Date.now() - started < 2000, "Pending inspect should fail immediately on WS close instead of waiting 5s timeout");
+    assert.equal(inspectResult.error, "disconnected");
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hub.browserBridge.getStatus().connected, false, "Bridge must immediately report disconnected after clean WS close");
+  } finally {
+    await hub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

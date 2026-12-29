@@ -235,10 +235,10 @@ export function ProjectExplorerTerminal({
 
           {lastResult && (
             <div className="mt-2 space-y-1.5">
-              <div className="flex items-center justify-between gap-2 text-[10.5px]">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
                 <span
                   className="font-semibold"
-                  style={{ color: lastResult.ok ? "#047857" : "var(--hub-danger)" }}
+                  style={{ color: lastResult.ok ? "var(--hub-emerald)" : "var(--hub-danger)" }}
                 >
                   {lastResult.ok ? `✅ PASS (exit 0 · ${lastResult.durationMs}ms)` : `❌ FAIL (exit ${lastResult.exitCode} · ${lastResult.durationMs}ms)`}
                 </span>
@@ -250,7 +250,7 @@ export function ProjectExplorerTerminal({
                         `在项目目录运行 \`${lastResult.command}\` 失败（exit ${lastResult.exitCode}），请主理人拉起独立 Git 沙箱排查并修复，跑通该命令后再验收：\n\n\`\`\`\n${combinedOutput.slice(-2500)}\n\`\`\``
                       )
                     }
-                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white"
                     style={{ background: "var(--hub-danger)" }}
                   >
                     <Wrench size={10} />

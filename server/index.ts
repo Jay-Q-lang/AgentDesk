@@ -1164,10 +1164,14 @@ export function createHubServer(options: HubServerOptions = {}) {
               return;
             }
           }
+          const prevConv = db.getConversation(id);
           const updated = db.updateConversation(id, body);
           if (!updated) {
             sendJson(res, 404, { error: "会话不存在" });
             return;
+          }
+          if (body.workDir !== undefined && prevConv && prevConv.workDir.toLowerCase() !== updated.workDir.toLowerCase()) {
+            chatEngine.resetWarmSessions(id);
           }
           events.publish({ type: "conversation.upsert", conversation: updated });
           sendJson(res, 200, { conversation: updated });
@@ -1175,8 +1179,23 @@ export function createHubServer(options: HubServerOptions = {}) {
         }
         if (method === "DELETE") {
           moderator.stop(id);
+          orchestrator.stopByConversation(id);
+          for (const r of horseRace.listRaces(id)) {
+            if (r.phase === "racing" || r.phase === "verifying" || r.phase === "judging") {
+              horseRace.stopRace(r.id);
+            }
+          }
           chatEngine.abortConversation(id);
+          chatEngine.resetWarmSessions(id);
+          const activeWts = db.listWorktrees(id).filter((w) => w.status === "active");
+          for (const wt of activeWts) {
+            await discardWorktree({ repoDir: wt.repoDir, worktreePath: wt.worktreePath, branch: wt.branch }).catch(() => {});
+          }
           db.deleteConversation(id);
+          const uploadDirForConv = path.join(uploadsDir, id);
+          if (fs.existsSync(uploadDirForConv)) {
+            fs.rmSync(uploadDirForConv, { recursive: true, force: true });
+          }
           events.publish({ type: "conversation.delete", conversationId: id });
           sendJson(res, 200, { ok: true });
           return;
@@ -1298,8 +1317,22 @@ export function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 400, { error: "缺少主理人配置" });
           return;
         }
-        // Validate facilitator upfront so errors return 403/400 synchronously
+        // Validate facilitator & unmuted participants upfront so errors return 403/400 synchronously
         powerGate.assertCallable(body.config.facilitator);
+        const modConv = db.getConversation(id);
+        if (!modConv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const modMuted = new Set(modConv.mutedAgents ?? []);
+        const modOnline = powerGate.onlineAgentIds();
+        const modCandidates = (body.config.participants?.length ? body.config.participants : modOnline).filter(
+          (aid) => modOnline.includes(aid) && !modMuted.has(aid)
+        );
+        if (modCandidates.length === 0) {
+          sendJson(res, 400, { error: "当前没有未禁言的在线 AI，请先解除禁言或在电源总闸启动成员" });
+          return;
+        }
         void moderator.start(id, body.config, body.topic).catch(() => {});
         sendJson(res, 202, { ok: true, status: moderator.getStatus(id) });
         return;
@@ -1357,6 +1390,19 @@ export function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         powerGate.assertCallable(facId);
+        const orchConv = db.getConversation(id);
+        if (!orchConv) {
+          sendJson(res, 404, { error: "会话不存在" });
+          return;
+        }
+        const orchMuted = new Set(orchConv.mutedAgents ?? []);
+        const orchParticipants = (body.participants?.length ? body.participants : online).filter(
+          (aid) => online.includes(aid) && !orchMuted.has(aid)
+        );
+        if (orchParticipants.length === 0) {
+          sendJson(res, 400, { error: "当前没有未禁言的在线 AI，请先解除禁言或在电源总闸启动成员" });
+          return;
+        }
         void orchestrator
           .start(id, {
             facilitatorId: facId,
@@ -1676,7 +1722,7 @@ export function createHubServer(options: HubServerOptions = {}) {
             name: path.basename(safePath),
             mime: guessMime(safePath),
             size: st.size,
-            kind: "output",
+            kind: "preview",
           });
         if (!existing) {
           events.publish({ type: "artifact.created", artifact });

@@ -146,7 +146,7 @@ export function PowerPopover({
   const openTabsSet = new Set(bridgeInfo?.openProviders ?? []);
 
   const panelBody = (
-    <div className="space-y-3 p-3.5">
+    <div className="space-y-2.5 p-3 pb-5">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 text-[13px] font-semibold">
           <Zap size={14} style={{ color: "var(--hub-emerald)" }} />
@@ -503,7 +503,7 @@ export function PowerPopover({
                     egressIp.riskLevel === "danger"
                       ? "var(--hub-danger)"
                       : egressIp.riskLevel === "caution"
-                        ? "#B45309"
+                        ? "var(--hub-warn)"
                         : "var(--hub-emerald)",
                 }}
               >
@@ -520,27 +520,42 @@ export function PowerPopover({
             </div>
             <div className="flex flex-wrap gap-1">
               {egressIp.asnType === "isp" && (
-                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-emerald-700">
+                <span
+                  className="rounded px-1.5 py-0.5 text-[9.5px] font-medium"
+                  style={{ background: "var(--hub-surface)", color: "var(--hub-emerald)" }}
+                >
                   住宅家宽 ISP
                 </span>
               )}
               {(egressIp.isDatacenter || egressIp.asnType === "hosting") && (
-                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-700">
+                <span
+                  className="rounded px-1.5 py-0.5 text-[9.5px] font-medium"
+                  style={{ background: "var(--hub-surface)", color: "var(--hub-warn)" }}
+                >
                   机房 IP
                 </span>
               )}
               {(egressIp.isProxy || egressIp.isVpn) && (
-                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-700">
+                <span
+                  className="rounded px-1.5 py-0.5 text-[9.5px] font-medium"
+                  style={{ background: "var(--hub-surface)", color: "var(--hub-warn)" }}
+                >
                   代理/VPN
                 </span>
               )}
               {egressIp.ipChangedFromPrev && (
-                <span className="rounded bg-white/75 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-700">
+                <span
+                  className="rounded px-1.5 py-0.5 text-[9.5px] font-medium"
+                  style={{ background: "var(--hub-surface)", color: "var(--hub-warn)" }}
+                >
                   IP 刚变更
                 </span>
               )}
               {egressIp.source && (
-                <span className="rounded bg-white/55 px-1.5 py-0.2 text-[9.5px]" style={{ color: "var(--hub-text-muted)" }}>
+                <span
+                  className="rounded px-1.5 py-0.5 text-[9.5px]"
+                  style={{ background: "var(--hub-surface)", color: "var(--hub-text-muted)" }}
+                >
                   源: {egressIp.source}
                 </span>
               )}
@@ -583,7 +598,7 @@ export function PowerPopover({
       <div
         ref={ref}
         data-hub-popover="power-panel"
-        className="fixed right-3 top-14 z-[60] max-h-[calc(100vh-4.5rem)] w-[356px] overflow-y-auto rounded-2xl border"
+        className="fixed right-3 top-14 z-[60] max-h-[calc(100vh-4.25rem)] w-[356px] overflow-y-auto overscroll-contain rounded-2xl border"
         style={{
           borderColor: "var(--hub-border)",
           background: "var(--hub-surface)",

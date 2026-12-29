@@ -236,9 +236,17 @@ export class ChatEngine {
       }
     }
     const existingSession = this.db.getAgentSession(conv.id, targetAgentId);
+    const targetAdapter = this.adapterResolver(targetAgentId);
+    const liveCfg = this.powerGate.getAgent(targetAgentId);
+    const normCwd = capability === "chat_only" ? "" : path.resolve(conv.workDir).toLowerCase();
+    const warmPrefix = `${conv.id}:${targetAgentId}:${capability}:${liveCfg.model || "default"}:${liveCfg.effort || "default"}:${normCwd}`;
+    const adapterHasWarm =
+      typeof targetAdapter?.hasWarmSession === "function"
+        ? targetAdapter.hasWarmSession(warmPrefix)
+        : true;
     let contextMsgs = allMsgs;
     let isIncremental = false;
-    if (existingSession?.sessionId && existingSession.lastMessageId) {
+    if (existingSession?.sessionId && existingSession.lastMessageId && adapterHasWarm) {
       const seenIdx = allMsgs.findIndex((m) => m.id === existingSession.lastMessageId);
       if (seenIdx >= 0 && seenIdx < allMsgs.length) {
         contextMsgs = allMsgs.slice(seenIdx + 1);
@@ -807,9 +815,10 @@ export class ChatEngine {
   triggerPeerReview(conversationId: string, anchorMessageId?: string): { done: Promise<Message[]> } {
     const conv = this.db.getConversation(conversationId);
     if (!conv) throw new Error("会话不存在");
-    const online = this.powerGate.onlineAgentIds();
+    const mutedSet = new Set(conv.mutedAgents ?? []);
+    const online = this.powerGate.onlineAgentIds().filter((id) => !mutedSet.has(id));
     if (online.length === 0) {
-      throw new Error("当前没有在线 AI，请先在右上角电源中启动至少一位成员");
+      throw new Error("当前没有未禁言的在线 AI，请先解除禁言或在右上角电源中启动至少一位成员");
     }
     const msgs = this.db.listMessages(conversationId);
     const anchor = anchorMessageId
@@ -848,6 +857,13 @@ export class ChatEngine {
       if (run.conversationId === conversationId) {
         run.controller.abort();
       }
+    }
+  }
+
+  resetWarmSessions(conversationId: string): void {
+    this.db.clearAgentSessions(conversationId);
+    for (const agent of this.powerGate.listAgents()) {
+      this.adapterResolver(agent.id)?.closeByPrefix?.(`${conversationId}:`);
     }
   }
 
@@ -918,14 +934,28 @@ export class ChatEngine {
       msgIdMap.set(m.id, copied.id);
     }
 
-    // Copy associated artifacts
+    // Copy associated artifacts (physically copy upload files into uploads/<topic.id> so content endpoint allows access!)
     const hallArts = this.db.listArtifacts(HALL_ID);
+    const topicUploadDir = path.join(this.uploadsRoot, topic.id);
     for (const art of hallArts) {
       if (art.messageId && msgIdMap.has(art.messageId)) {
+        let nextPath = art.path;
+        if (art.kind === "upload" && fs.existsSync(art.path)) {
+          try {
+            fs.mkdirSync(topicUploadDir, { recursive: true });
+            const copiedPath = path.join(topicUploadDir, path.basename(art.path));
+            if (path.resolve(copiedPath).toLowerCase() !== path.resolve(art.path).toLowerCase()) {
+              fs.copyFileSync(art.path, copiedPath);
+            }
+            nextPath = copiedPath;
+          } catch {
+            // Keep original path as fallback if copy fails
+          }
+        }
         this.db.insertArtifact({
           conversationId: topic.id,
           messageId: msgIdMap.get(art.messageId)!,
-          path: art.path,
+          path: nextPath,
           name: art.name,
           mime: art.mime,
           size: art.size,

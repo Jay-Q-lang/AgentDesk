@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentId } from "./types.ts";
+import { killProcessTree } from "./adapters/windowsLaunch.ts";
 
 export interface GitRepoInfo {
   isGitRepo: boolean;
@@ -390,25 +391,46 @@ export function runShellCommand(cwd: string, command: string, timeoutMs = 60_000
     const args = isWin
       ? ["-NoProfile", "-Command", `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${cleanCmd}`]
       : ["-lc", cleanCmd];
-    execFile(
-      bin,
-      args,
-      { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
-      (err, stdout, stderr) => {
-        const durationMs = Date.now() - started;
-        const e = err as (NodeJS.ErrnoException & { code?: number | string; killed?: boolean }) | null;
-        const timedOut = Boolean(e?.killed);
-        const exitCode = !e ? 0 : typeof e.code === "number" ? e.code : 1;
-        resolve({
-          ok: !e && exitCode === 0,
-          exitCode,
-          command: cleanCmd,
-          stdout: String(stdout ?? "").slice(-MAX_SHELL_OUTPUT),
-          stderr: String(stderr ?? "").slice(-MAX_SHELL_OUTPUT),
-          durationMs,
-          timedOut,
-        });
-      }
-    );
+    const child = spawn(bin, args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const durationMs = Date.now() - started;
+      const code = timedOut ? 124 : (exitCode ?? 1);
+      resolve({
+        ok: !timedOut && code === 0,
+        exitCode: code,
+        command: cleanCmd,
+        stdout: stdout.slice(-MAX_SHELL_OUTPUT),
+        stderr: stderr.slice(-MAX_SHELL_OUTPUT),
+        durationMs,
+        timedOut,
+      });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+      finish(124);
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = (stdout + chunk.toString("utf8")).slice(-(MAX_SHELL_OUTPUT * 2));
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString("utf8")).slice(-(MAX_SHELL_OUTPUT * 2));
+    });
+    child.on("error", (err) => {
+      stderr += `\n${err.message}`;
+      finish(1);
+    });
+    child.on("close", (code) => finish(code));
   });
 }

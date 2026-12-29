@@ -63,6 +63,14 @@ export function acceptWebSocketUpgrade(
   let fragChunks: Buffer[] = [];
   let fragOpcode: number | null = null;
 
+  let closedNotified = false;
+  const notifyClosed = () => {
+    if (closedNotified) return;
+    closedNotified = true;
+    open = false;
+    handlers.onClose();
+  };
+
   const api: SimpleWsSocket = {
     get isOpen() {
       return open && !socket.destroyed;
@@ -76,25 +84,25 @@ export function acceptWebSocketUpgrade(
       }
     },
     close(code = 1000, reason = "") {
-      if (!open) return;
-      open = false;
-      try {
-        const reasonBuf = Buffer.from(reason, "utf8");
-        const payload = Buffer.alloc(2 + reasonBuf.length);
-        payload.writeUInt16BE(code, 0);
-        reasonBuf.copy(payload, 2);
-        socket.write(encodeFrame(0x8, payload));
-      } catch {
-        /* ignore */
+      if (open) {
+        open = false;
+        try {
+          const reasonBuf = Buffer.from(reason, "utf8");
+          const payload = Buffer.alloc(2 + reasonBuf.length);
+          payload.writeUInt16BE(code, 0);
+          reasonBuf.copy(payload, 2);
+          socket.write(encodeFrame(0x8, payload));
+        } catch {
+          /* ignore */
+        }
+        socket.end();
       }
-      socket.end();
+      notifyClosed();
     },
   };
 
   const finish = () => {
-    if (!open) return;
-    open = false;
-    handlers.onClose();
+    notifyClosed();
   };
 
   const parseFrames = () => {

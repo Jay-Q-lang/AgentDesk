@@ -297,9 +297,31 @@ export class WorkbuddyAdapter implements CliAdapter {
     return false;
   }
 
+  closeByPrefix(prefix: string): void {
+    const match = prefix.endsWith(":") ? prefix : `${prefix}:`;
+    for (const [key, wp] of [...this.warmPool.entries()]) {
+      if (key.startsWith(match) || key === prefix) {
+        this.warmPool.delete(key);
+        wp.close("会话目录或配置已变更");
+      }
+    }
+  }
+
+  private buildPoolKey(opts: {
+    sessionKey: string;
+    capability: AgentCapability;
+    cwd?: string;
+    model?: string;
+    effort?: string;
+    uploadDir?: string;
+  }): string {
+    const normCwd = opts.capability === "chat_only" ? "" : (opts.cwd ? path.resolve(opts.cwd).toLowerCase() : "");
+    return `${opts.sessionKey}:${opts.capability}:${opts.model || "default"}:${opts.effort || "default"}:${normCwd}:${opts.uploadDir || ""}`;
+  }
+
   async warmUp(options: WarmUpOptions): Promise<void> {
     fs.mkdirSync(this.sandboxDir, { recursive: true });
-    const poolKey = `${options.sessionKey}:${options.capability}:${options.model || "default"}:${options.effort || "default"}:`;
+    const poolKey = this.buildPoolKey(options);
     const existing = this.warmPool.get(poolKey);
     if (existing && existing.alive) return;
     const wp = this.spawnWarmProcess(poolKey, {
@@ -349,7 +371,7 @@ export class WorkbuddyAdapter implements CliAdapter {
     fs.mkdirSync(this.sandboxDir, { recursive: true });
     // Use persistent warm stream-json process when caller supplies a sessionKey!
     if (options.sessionKey) {
-      const poolKey = `${options.sessionKey}:${options.capability}:${options.model || "default"}:${options.effort || "default"}:${options.uploadDir || ""}`;
+      const poolKey = this.buildPoolKey({ ...options, sessionKey: options.sessionKey });
       const existing = this.warmPool.get(poolKey);
       if (existing && existing.alive && !existing.busy) {
         return this.runOnWarmProcess(existing, options);
@@ -451,6 +473,7 @@ export class WorkbuddyAdapter implements CliAdapter {
           wp.busy = false;
           turn.options.signal.removeEventListener("abort", turn.onAbort);
           wp.idleTimer = setTimeout(() => wp.close(), WARM_IDLE_TTL_MS);
+          wp.idleTimer.unref?.();
           turn.options.onEvent({
             type: "done",
             finalText: finalClean || (/<tool_calls?:/i.test(turn.accRaw) ? "（已完成只读审阅，当前无需修改文件。）" : null),
@@ -463,6 +486,7 @@ export class WorkbuddyAdapter implements CliAdapter {
           wp.busy = false;
           turn.options.signal.removeEventListener("abort", turn.onAbort);
           wp.idleTimer = setTimeout(() => wp.close(), WARM_IDLE_TTL_MS);
+          wp.idleTimer.unref?.();
           turn.options.onEvent(ev);
           turn.resolve();
           return;

@@ -251,6 +251,7 @@ export function useVoiceInput({ currentText, onChangeText, onAutoSend, onSpeechD
     rec.onend = () => {
       if (recRef.current === rec) {
         recRef.current = null;
+        clearAutoSendTimer();
         const shouldPolish = Boolean(hadSpeechRef.current && autoPolishRef.current);
         const captured = latestMergedRef.current.trim();
         hadSpeechRef.current = false;

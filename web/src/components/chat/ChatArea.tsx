@@ -99,7 +99,10 @@ export function ChatArea({
   onPickSuggestion?: (prompt: string) => void;
   onOpenReview?: (worktreeId?: string) => void;
 }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const prevCountRef = useRef(0);
   const onlineCount = agents.filter((a) => !a.locked && a.power === "on").length;
   const typingAgents = useMemo(() => {
     const ids = new Set(
@@ -110,8 +113,19 @@ export function ChatArea({
     return agents.filter((a) => ids.has(a.id));
   }, [messages, agents]);
 
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+  };
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    const totalCount = messages.length + orchestrations.length + races.length;
+    const added = totalCount > prevCountRef.current;
+    prevCountRef.current = totalCount;
+    if (isNearBottomRef.current || (added && messages[messages.length - 1]?.role === "user")) {
+      bottomRef.current?.scrollIntoView({ behavior: added ? "smooth" : "auto", block: "end" });
+    }
   }, [messages.length, orchestrations.length, races.length, messages[messages.length - 1]?.content.length]);
 
   const msgMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
@@ -131,7 +145,7 @@ export function ChatArea({
   }, [messages, orchestrations, races]);
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-6">
+    <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-6">
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
         {(conversation?.isHall || (briefing && briefing.stalledCount > 0)) && (
           <BriefingCard

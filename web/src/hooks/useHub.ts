@@ -50,9 +50,22 @@ export function useHub() {
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [activeId, setActiveId] = useState<string>("hall");
+  const [activeId, setActiveId] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem("hub_active_conv_id") || "hall";
+    } catch {
+      return "hall";
+    }
+  });
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("hub_active_conv_id", activeId);
+    } catch {
+      /* ignore */
+    }
+  }, [activeId]);
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);

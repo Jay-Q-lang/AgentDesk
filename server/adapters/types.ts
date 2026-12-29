@@ -39,5 +39,6 @@ export interface CliAdapter {
   run(options: AdapterRunOptions): Promise<void>;
   warmUp?(options: WarmUpOptions): Promise<void>;
   hasWarmSession?(prefix: string): boolean;
+  closeByPrefix?(prefix: string): void;
   closeAll?(): void;
 }

@@ -568,7 +568,11 @@ export class HeartbeatService {
       const clean = res.content.trim();
       if (res.status !== "done" || !clean || /^NO_NEED$/i.test(clean)) {
         const now = new Date().toISOString();
-        const updatedConv = this.db.updateConversation(conversationId, { lastHeartbeatAt: now, updatedAt: conv.updatedAt });
+        const freshConv = this.db.getConversation(conversationId);
+        const updatedConv = this.db.updateConversation(conversationId, {
+          lastHeartbeatAt: now,
+          updatedAt: freshConv?.updatedAt ?? conv.updatedAt,
+        });
         if (updatedConv) this.events.publish({ type: "conversation.upsert", conversation: updatedConv });
         return { posted: false, message: "巡检完成：目前一切井然有序，无需打扰" };
       }

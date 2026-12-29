@@ -127,6 +127,7 @@ export function Composer({
 
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const submitRef = useRef<(forceInterject?: boolean, overrideText?: string) => Promise<void>>(async () => {});
 
   const voice = useVoiceInput({
@@ -160,10 +161,13 @@ export function Composer({
   }, [text, expandedEditor]);
 
   const slashMatch = useMemo(() => {
-    if (slashForced) return text.startsWith("/") ? text : "/";
+    if (slashForced) {
+      if (text.startsWith("/") && filterSlashItems(text, skills).length > 0) return text;
+      return "/";
+    }
     if (/^\/[^\s]*$/.test(text)) return text;
     return null;
-  }, [text, slashForced]);
+  }, [text, slashForced, skills]);
 
   const mentionMatch = useMemo(() => {
     if (slashMatch !== null) return null;
@@ -221,17 +225,39 @@ export function Composer({
   const polishRef = useRef(handlePolish);
   polishRef.current = handlePolish;
 
-  // Global Alt+P shortcut to polish current draft
+  // Global Alt+P shortcut + Escape / click-outside dismissal for composer popovers
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         void polishRef.current();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (polishMenuOpen || slashForced || mentionForced || modelPickerOpen) {
+          setPolishMenuOpen(false);
+          setSlashForced(false);
+          setMentionForced(false);
+          setModelPickerOpen(false);
+        }
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-hub-popover]")) return;
+      if (wrapRef.current && target && !wrapRef.current.contains(target)) {
+        setPolishMenuOpen(false);
+        setSlashForced(false);
+        setMentionForced(false);
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+    window.addEventListener("mousedown", onMouseDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [polishMenuOpen, slashForced, mentionForced, modelPickerOpen]);
 
   const handlePickSlash = (item: SlashItem) => {
     setSlashForced(false);
@@ -479,7 +505,12 @@ export function Composer({
         />
         <button
           type="button"
-          onClick={() => setExpandedEditor((v) => !v)}
+          onClick={() => {
+            setSlashForced(false);
+            setMentionForced(false);
+            setPolishMenuOpen(false);
+            setExpandedEditor((v) => !v);
+          }}
           title={expandedEditor ? "收起编辑器" : "放大长文编辑"}
           className="absolute right-2 top-1.5 inline-flex items-center gap-1 rounded-lg border px-1.5 py-1 text-[11px] transition-colors hover:bg-[var(--hub-surface-hover)]"
           style={{ borderColor: "var(--hub-border-subtle)", color: "var(--hub-text-muted)", background: "var(--hub-surface-soft)" }}
@@ -489,9 +520,9 @@ export function Composer({
         </button>
       </div>
 
-      {/* Lower Layer: Integrated Single-Row Command Toolbar (never wraps or jumps height on mode switch) */}
+      {/* Lower Layer: Container-aware Command Toolbar (single row on >=620px box, cleanly wraps when right preview narrows chat) */}
       <div
-        className="flex flex-wrap items-center justify-between gap-1 border-t px-2 py-1.5 sm:flex-nowrap"
+        className="flex flex-wrap items-center justify-between gap-1 border-t px-2 py-1.5 @[620px]:flex-nowrap"
         style={{ borderColor: "var(--hub-border-subtle)" }}
       >
         {/* Left: Attach + Slash + Mention + Mode Switcher */}
@@ -524,6 +555,7 @@ export function Composer({
             type="button"
             onClick={() => {
               setMentionForced(false);
+              setPolishMenuOpen(false);
               setSlashForced((v) => !v);
               areaRef.current?.focus();
             }}
@@ -542,6 +574,7 @@ export function Composer({
             type="button"
             onClick={() => {
               setSlashForced(false);
+              setPolishMenuOpen(false);
               setMentionForced((v) => !v);
               areaRef.current?.focus();
             }}
@@ -835,7 +868,7 @@ export function Composer({
         className="shrink-0 px-2.5 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-6"
         style={{ background: "var(--hub-bg)" }}
       >
-        <div className="relative mx-auto w-full max-w-4xl">
+        <div ref={wrapRef} className="@container relative mx-auto w-full max-w-4xl">
           {!expandedEditor && slashItems.length > 0 && (
             <SlashMenu items={slashItems} selectedIndex={menuIdx} onSelect={handlePickSlash} />
           )}
@@ -1017,9 +1050,9 @@ export function Composer({
             <div
               className="mb-1.5 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs"
               style={{
-                borderColor: "rgba(217, 119, 6, 0.35)",
-                background: "rgba(245, 158, 11, 0.08)",
-                color: "#B45309",
+                borderColor: "var(--hub-warn)",
+                background: "var(--hub-warn-soft)",
+                color: "var(--hub-warn)",
               }}
             >
               <Loader2 size={13} className="animate-spin" />
@@ -1037,9 +1070,20 @@ export function Composer({
       {expandedEditor && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
-          onClick={() => setExpandedEditor(false)}
+          onClick={() => {
+            setSlashForced(false);
+            setMentionForced(false);
+            setPolishMenuOpen(false);
+            setExpandedEditor(false);
+          }}
         >
-          <div className="h-[75vh] w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
+          <div className="@container relative h-[75vh] w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
+            {slashItems.length > 0 && (
+              <SlashMenu items={slashItems} selectedIndex={menuIdx} onSelect={handlePickSlash} />
+            )}
+            {mentionOptions.length > 0 && (
+              <MentionMenu options={mentionOptions} selectedIndex={menuIdx} onSelect={handlePickMention} />
+            )}
             {composerCard}
           </div>
         </div>

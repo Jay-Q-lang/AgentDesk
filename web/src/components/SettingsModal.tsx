@@ -220,7 +220,7 @@ export function SettingsModal({
             </button>
           </div>
 
-          <div className="flex gap-1 overflow-x-auto px-2.5 pb-2.5 md:flex-1 md:flex-col md:overflow-y-auto md:pb-3">
+          <div className="flex flex-wrap gap-1 px-2.5 pb-2.5 md:flex-1 md:flex-col md:flex-nowrap md:overflow-y-auto md:pb-3">
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
               const active = section === id;
               return (
@@ -228,7 +228,7 @@ export function SettingsModal({
                   key={id}
                   type="button"
                   onClick={() => setSection(id)}
-                  className="flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-all"
+                  className="flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-[12px] font-medium transition-all md:gap-2.5 md:px-3 md:py-2 md:text-[13px]"
                   style={
                     active
                       ? { background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
@@ -381,24 +381,34 @@ export function SettingsModal({
                         {activeAgent.power === "on" ? "已接入" : "已断电"}
                       </button>
 
-                      {/* Capability segmented toggle */}
-                      <div className="inline-flex rounded-xl p-0.5" style={{ background: "var(--hub-surface)", border: "1px solid var(--hub-border)" }}>
-                        {(["work_chat", "chat_only"] as const).map((cap) => (
-                          <button
-                            key={cap}
-                            type="button"
-                            onClick={() => onChangeCapability(activeAgent.id, cap)}
-                            className="rounded-lg px-2.5 py-1 text-[11px] font-medium transition-all"
-                            style={
-                              activeAgent.capability === cap
-                                ? { background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
-                                : { color: "var(--hub-text-muted)" }
-                            }
-                          >
-                            {cap === "work_chat" ? "Work+Chat" : "纯 Chat"}
-                          </button>
-                        ))}
-                      </div>
+                      {/* Capability segmented toggle (foreign brains strictly pinned to chat_only!) */}
+                      {activeAgent.group === "brain" ? (
+                        <span
+                          className="inline-flex items-center rounded-xl border px-2.5 py-1 text-[11px] font-medium"
+                          style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)", color: "var(--hub-emerald)" }}
+                          title="国外网页大脑固定为纯 Chat 模式，不接触本地文件"
+                        >
+                          纯 Chat（防封锁只读）
+                        </span>
+                      ) : (
+                        <div className="inline-flex rounded-xl p-0.5" style={{ background: "var(--hub-surface)", border: "1px solid var(--hub-border)" }}>
+                          {(["work_chat", "chat_only"] as const).map((cap) => (
+                            <button
+                              key={cap}
+                              type="button"
+                              onClick={() => onChangeCapability(activeAgent.id, cap)}
+                              className="rounded-lg px-2.5 py-1 text-[11px] font-medium transition-all"
+                              style={
+                                activeAgent.capability === cap
+                                  ? { background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
+                                  : { color: "var(--hub-text-muted)" }
+                              }
+                            >
+                              {cap === "work_chat" ? "Work+Chat" : "纯 Chat"}
+                            </button>
+                          ))}
+                        </div>
+                      )}
 
                       {activeAgent.power === "on" && (
                         <button
@@ -707,7 +717,7 @@ export function SettingsModal({
                         </div>
                       </div>
                     </div>
-                    <div className="inline-flex gap-1.5">
+                    <div className="flex flex-wrap gap-1.5">
                       {agents
                         .filter((a) => !a.locked)
                         .map((a) => (
@@ -715,7 +725,7 @@ export function SettingsModal({
                             key={a.id}
                             type="button"
                             onClick={() => void patchOrch({ defaultFacilitator: a.id, facilitatorModel: "", facilitatorEffort: "" })}
-                            className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-medium"
+                            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 font-medium"
                             style={
                               settings.orchestration.defaultFacilitator === a.id
                                 ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-accent)" }
@@ -1292,8 +1302,8 @@ export function SettingsModal({
                         className="flex items-start gap-3 rounded-xl border p-3.5 text-left transition-all"
                         style={
                           settings.theme === theme
-                            ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)" }
-                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }
+                            ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-text)" }
+                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }
                         }
                       >
                         <Icon size={18} style={{ color: settings.theme === theme ? "var(--hub-accent)" : "var(--hub-text-secondary)" }} />

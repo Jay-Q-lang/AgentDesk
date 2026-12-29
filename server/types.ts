@@ -372,7 +372,7 @@ export interface Message {
   createdAt: string;
 }
 
-export type ArtifactKind = "output" | "upload";
+export type ArtifactKind = "output" | "upload" | "preview";
 
 export interface Artifact {
   id: string;

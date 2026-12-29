@@ -238,8 +238,15 @@ export class DoubaoAdapter implements CliAdapter {
     this.sleepFn = opts.sleepFn ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
-  private acpPoolKey(opts: { sessionKey: string; capability: AgentCapability; model?: string; effort?: string }): string {
-    return `${opts.sessionKey}:${opts.capability}:${opts.model || "default"}:${opts.effort || "default"}`;
+  private acpPoolKey(opts: {
+    sessionKey: string;
+    capability: AgentCapability;
+    cwd?: string;
+    model?: string;
+    effort?: string;
+  }): string {
+    const normCwd = opts.capability === "chat_only" ? "" : (opts.cwd ? path.resolve(opts.cwd).toLowerCase() : "");
+    return `${opts.sessionKey}:${opts.capability}:${opts.model || "default"}:${opts.effort || "default"}:${normCwd}`;
   }
 
   hasWarmSession(prefix: string): boolean {
@@ -248,6 +255,16 @@ export class DoubaoAdapter implements CliAdapter {
       if (sess.alive && (key.startsWith(match) || key === prefix)) return true;
     }
     return false;
+  }
+
+  closeByPrefix(prefix: string): void {
+    const match = prefix.endsWith(":") ? prefix : `${prefix}:`;
+    for (const [key, sess] of [...this.acpPool.entries()]) {
+      if (key.startsWith(match) || key === prefix) {
+        this.acpPool.delete(key);
+        sess.close("会话目录或配置已变更");
+      }
+    }
   }
 
   closeAll(): void {
@@ -626,6 +643,7 @@ export class DoubaoAdapter implements CliAdapter {
       const key = this.acpPoolKey({
         sessionKey: options.sessionKey,
         capability: options.capability,
+        cwd: options.cwd,
         model: options.model,
         effort: options.effort,
       });

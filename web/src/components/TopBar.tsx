@@ -280,7 +280,7 @@ export function TopBar({
                 className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors"
                 style={
                   conversation.heartbeatEnabled
-                    ? { borderColor: "#D97706", background: "rgba(245,158,11,0.12)", color: "#B45309" }
+                    ? { borderColor: "var(--hub-warn)", background: "var(--hub-warn-soft)", color: "var(--hub-warn)" }
                     : { borderColor: "var(--hub-border)", color: "var(--hub-text-muted)" }
                 }
               >
@@ -312,11 +312,11 @@ export function TopBar({
             </button>
           )}
 
-          {/* Overlapping online AI avatars */}
+          {/* Online AI avatars (clean side-by-side spacing, no overlapping crush) */}
           {onlineAgents.length > 0 && (
-            <div className="hidden -space-x-1.5 sm:flex">
+            <div className="hidden items-center gap-1 sm:flex">
               {onlineAgents.map((a) => (
-                <span key={a.id} className="rounded-full ring-2 ring-[var(--hub-surface)]">
+                <span key={a.id} className="inline-flex shrink-0 rounded-full ring-1 ring-[var(--hub-border)]" title={a.name}>
                   <AgentBrandIcon id={a.id} size={22} />
                 </span>
               ))}
