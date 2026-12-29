@@ -21,6 +21,7 @@ import {
   type LocalSkill,
   type NetworkInfo,
 } from "../api/client";
+import { syncThemeDom } from "../utils/appearance";
 
 const TERMINAL_RING_MAX_CHARS = 65_536;
 
@@ -241,7 +242,7 @@ export function useHub() {
     setConversations(sorted);
     setProjects(pRes.projects);
     setSettings(sRes);
-    document.documentElement.dataset.theme = sRes.theme;
+    syncThemeDom(sRes.theme);
     setNetworkInfo(nRes);
     if (nRes.lastEgressIp) setEgressIp(nRes.lastEgressIp);
     setSkills(skRes.skills);
@@ -483,7 +484,7 @@ export function useHub() {
   const refreshSettings = useCallback(async () => {
     const [s, n, b] = await Promise.all([api.getSettings(), api.networkInfo(), api.bridgeStatus()]);
     setSettings(s);
-    document.documentElement.dataset.theme = s.theme;
+    syncThemeDom(s.theme);
     setNetworkInfo(n);
     setBridgeInfo(b);
     if (s.directLoopback) {

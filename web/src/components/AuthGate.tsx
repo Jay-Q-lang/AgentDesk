@@ -23,14 +23,10 @@ export function AuthGate({ onSuccess }: { onSuccess: () => Promise<void> }) {
   };
 
   return (
-    <div
-      className="flex h-full w-full items-center justify-center p-4"
-      style={{ background: "var(--hub-bg)" }}
-    >
+    <div className="hub-app-bg flex h-full w-full items-center justify-center p-4">
       <form
         onSubmit={(e) => void submit(e)}
-        className="w-full max-w-sm rounded-2xl p-6"
-        style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+        className="hub-glass-modal w-full max-w-sm rounded-3xl p-6"
       >
         <div className="mb-4 flex items-center gap-3">
           <img src="/brands/hub-icon.svg" alt="" className="h-10 w-10 rounded-xl" />
@@ -70,8 +66,7 @@ export function AuthGate({ onSuccess }: { onSuccess: () => Promise<void> }) {
         <button
           type="submit"
           disabled={busy || !pin.trim()}
-          className="mt-4 flex w-full items-center justify-center gap-1.5 rounded-xl py-2.5 text-sm font-medium text-white transition-opacity disabled:opacity-45"
-          style={{ background: "var(--hub-accent)" }}
+          className="hub-btn-primary mt-4 flex w-full items-center justify-center gap-1.5 rounded-xl py-2.5 text-sm font-semibold disabled:opacity-45"
         >
           <ShieldCheck size={16} />
           {busy ? "验证中..." : "解锁进入"}

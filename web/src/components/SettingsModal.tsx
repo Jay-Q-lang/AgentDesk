@@ -40,6 +40,7 @@ import {
   type NetworkInfo,
 } from "../api/client";
 import { AgentBrandIcon } from "./PowerPopover";
+import { ACCENT_OPTIONS, SURFACE_OPTIONS, useAppearance } from "../utils/appearance";
 
 export type SettingsSection = "agents" | "bridge" | "rules" | "mobile" | "workspace";
 
@@ -99,6 +100,7 @@ export function SettingsModal({
   onToast: (msg: string) => void;
 }) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
+  const { surface, accent, setSurface, setAccent } = useAppearance();
 
   useEffect(() => {
     if (open) setSection(initialSection);
@@ -216,13 +218,11 @@ export function SettingsModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex h-[90vh] w-full max-w-[920px] flex-col overflow-hidden rounded-2xl md:h-[650px] md:flex-row"
-        style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+        className="hub-glass-modal flex h-[90vh] w-full max-w-[920px] flex-col overflow-hidden rounded-2xl md:h-[650px] md:flex-row"
       >
         {/* Left Navigation Rail (5 clean V2 tabs) */}
         <nav
-          className="flex shrink-0 flex-col border-b md:w-[216px] md:border-r md:border-b-0"
-          style={{ background: "var(--hub-sidebar)", borderColor: "var(--hub-border-subtle)" }}
+          className="hub-glass-sidebar flex shrink-0 flex-col border-b md:w-[216px] md:border-r md:border-b-0"
         >
           <div className="flex items-center justify-between px-4 py-3.5">
             <span className="text-[15px] font-semibold tracking-tight">工作台设置</span>
@@ -943,39 +943,97 @@ export function SettingsModal({
             {/* TAB 5: Workspace & Appearance */}
             {section === "workspace" && (
               <div className="space-y-4">
-                {/* Theme Picker */}
-                <div className="rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
-                  <div className="mb-3 font-semibold">界面主题</div>
-                  <div className="grid grid-cols-2 gap-3">
-                    {(
-                      [
-                        ["light", "极简暖白", "高对比清爽浅色，适合日间长时编码", Sun],
-                        ["dark", "暗夜护眼", "深灰沉浸低眩光，夜间柔和专注", Moon],
-                      ] as const
-                    ).map(([theme, title, desc, Icon]) => (
-                      <button
-                        key={theme}
-                        type="button"
-                        onClick={async () => {
-                          await api.patchSettings({ theme });
-                          await onRefreshSettings();
-                        }}
-                        className="flex items-start gap-3 rounded-xl border p-3.5 text-left"
-                        style={
-                          settings.theme === theme
-                            ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-text)" }
-                            : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }
-                        }
-                      >
-                        <Icon size={18} style={{ color: settings.theme === theme ? "var(--hub-accent)" : "var(--hub-text-secondary)" }} />
-                        <div>
-                          <div className="font-semibold">{title}</div>
-                          <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
-                            {desc}
+                {/* Theme + Liquid Glass Material + Accent Color */}
+                <div className="space-y-4 rounded-2xl border p-4" style={{ borderColor: "var(--hub-border)" }}>
+                  <div>
+                    <div className="mb-2.5 font-semibold">深浅模式</div>
+                    <div className="grid grid-cols-2 gap-3">
+                      {(
+                        [
+                          ["light", "冷玉通透", "通透冷白玻璃感，适合日间长时专注", Sun],
+                          ["dark", "曜石暗夜", "深邃曜石玻璃底，夜间柔和低眩光", Moon],
+                        ] as const
+                      ).map(([theme, title, desc, Icon]) => (
+                        <button
+                          key={theme}
+                          type="button"
+                          onClick={async () => {
+                            await api.patchSettings({ theme });
+                            await onRefreshSettings();
+                          }}
+                          className="flex items-start gap-3 rounded-xl border p-3.5 text-left"
+                          style={
+                            settings.theme === theme
+                              ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-text)" }
+                              : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }
+                          }
+                        >
+                          <Icon size={18} style={{ color: settings.theme === theme ? "var(--hub-accent)" : "var(--hub-text-secondary)" }} />
+                          <div>
+                            <div className="font-semibold">{title}</div>
+                            <div className="mt-0.5 text-[11px]" style={{ color: "var(--hub-text-muted)" }}>
+                              {desc}
+                            </div>
                           </div>
-                        </div>
-                      </button>
-                    ))}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                    <div className="mb-2.5 font-semibold">界面材质质感</div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      {SURFACE_OPTIONS.map((opt) => {
+                        const picked = surface === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setSurface(opt.id)}
+                            className="rounded-xl border p-3 text-left transition-colors"
+                            style={
+                              picked
+                                ? { borderColor: "var(--hub-accent)", background: "var(--hub-accent-soft)", color: "var(--hub-text)" }
+                                : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }
+                            }
+                          >
+                            <div className="text-xs font-semibold">{opt.label}</div>
+                            <div className="mt-1 text-[10.5px] leading-relaxed" style={{ color: "var(--hub-text-muted)" }}>
+                              {opt.desc}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="border-t pt-4" style={{ borderColor: "var(--hub-border-subtle)" }}>
+                    <div className="mb-2.5 font-semibold">强调色调</div>
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      {ACCENT_OPTIONS.map((opt) => {
+                        const picked = accent === opt.id;
+                        const swatch = settings.theme === "dark" ? opt.swatchDark : opt.swatchLight;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setAccent(opt.id)}
+                            className="flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors"
+                            style={
+                              picked
+                                ? { borderColor: swatch, background: "var(--hub-accent-soft)", color: "var(--hub-text)" }
+                                : { borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }
+                            }
+                          >
+                            <span
+                              className="h-4 w-4 shrink-0 rounded-full"
+                              style={{ background: swatch, boxShadow: `0 0 10px ${opt.ring}` }}
+                            />
+                            <span className="text-xs font-medium">{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
 

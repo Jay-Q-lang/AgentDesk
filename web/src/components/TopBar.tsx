@@ -74,13 +74,7 @@ export function TopBar({
 
   return (
     <div className="relative z-20 shrink-0">
-      <header
-        className="flex h-12 items-center justify-between gap-2 border-b px-3 backdrop-blur-md md:px-4"
-        style={{
-          borderColor: "var(--hub-border-subtle)",
-          background: "color-mix(in srgb, var(--hub-surface) 90%, transparent)",
-        }}
-      >
+      <header className="hub-glass-header flex h-12 items-center justify-between gap-2 border-b px-3 md:px-4">
         {/* Left: Sidebar toggle + editable task title + clickable workDir pill */}
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
@@ -212,7 +206,8 @@ export function TopBar({
                     : workerOnline
                       ? "var(--hub-border)"
                       : "var(--hub-warn)",
-                  background: workerPickerOpen ? "var(--hub-accent-soft)" : "var(--hub-surface)",
+                  background: workerPickerOpen ? "var(--hub-accent-soft)" : "var(--hub-surface-soft)",
+                  boxShadow: "inset 0 1px 0 var(--hub-glass-highlight)",
                   color: "var(--hub-text)",
                 }}
               >
@@ -259,10 +254,11 @@ export function TopBar({
             type="button"
             data-hub-power-trigger="true"
             onClick={onTogglePower}
-            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-all hover:bg-[var(--hub-surface-hover)]"
+            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
             style={{
               borderColor: powerOpen ? "var(--hub-emerald)" : "var(--hub-border)",
               background: powerOpen ? "var(--hub-emerald-soft)" : "var(--hub-surface)",
+              boxShadow: "inset 0 1px 0 var(--hub-glass-highlight)",
               color: onlineAgents.length > 0 ? "var(--hub-text)" : "var(--hub-warn)",
             }}
           >

@@ -16,12 +16,12 @@ const markedInstance = new Marked({
         : hljs.highlightAuto(text).value;
       const safeLang = (lang || "code").replace(/[<>"'&]/g, "");
       const encoded = encodeURIComponent(text);
-      return `<div class="hub-code-wrap my-2.5 overflow-hidden rounded-xl border" style="border-color:var(--hub-border);background:var(--hub-code-bg)">
-        <div class="flex items-center justify-between px-3 py-1.5 text-[11px]" style="background:var(--hub-code-header);color:var(--hub-text-secondary)">
-          <span class="font-mono font-medium">${safeLang}</span>
-          <button type="button" data-copy-code="${encoded}" class="hub-copy-btn rounded-md px-2 py-0.5 text-[11px] hover:opacity-80" style="color:var(--hub-accent)">复制</button>
+      return `<div class="hub-code-wrap my-2.5 overflow-hidden rounded-2xl border" style="border-color:var(--hub-border);background:var(--hub-code-bg);box-shadow:inset 0 1px 0 var(--hub-glass-highlight)">
+        <div class="flex items-center justify-between border-b px-3 py-1.5 text-[11px]" style="border-color:var(--hub-border-subtle);background:var(--hub-code-header);color:var(--hub-text-secondary)">
+          <span class="inline-flex items-center gap-2 font-mono font-medium"><span class="inline-flex gap-1 opacity-70"><span style="width:7px;height:7px;border-radius:999px;background:#ef4444;display:inline-block"></span><span style="width:7px;height:7px;border-radius:999px;background:#f59e0b;display:inline-block"></span><span style="width:7px;height:7px;border-radius:999px;background:#10b981;display:inline-block"></span></span>${safeLang}</span>
+          <button type="button" data-copy-code="${encoded}" class="hub-copy-btn rounded-md px-2 py-0.5 text-[11px] font-medium hover:opacity-80" style="color:var(--hub-accent)">复制</button>
         </div>
-        <pre class="overflow-x-auto p-3 text-[12.5px] leading-5"><code class="font-mono">${highlighted}</code></pre>
+        <pre class="overflow-x-auto p-3.5 text-[12.5px] leading-5"><code class="font-mono">${highlighted}</code></pre>
       </div>`;
     },
     link({ href, title, tokens }) {

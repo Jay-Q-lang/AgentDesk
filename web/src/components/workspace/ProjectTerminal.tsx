@@ -198,8 +198,7 @@ export function ProjectTerminal({
           <button
             type="submit"
             disabled={starting || !cmdInput.trim()}
-            className="inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white disabled:opacity-45"
-            style={{ background: "var(--hub-accent)" }}
+            className="hub-btn-primary inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-45"
           >
             {starting ? <Loader2 size={11} className="animate-spin" /> : <Play size={10} fill="currentColor" />}
             运行
@@ -293,13 +292,25 @@ export function ProjectTerminal({
         </div>
       )}
 
-      {/* Dark Monospace Streaming Console */}
-      <div className="relative min-h-[260px] flex-1 overflow-hidden rounded-xl border" style={{ borderColor: "var(--hub-border)" }}>
+      {/* Obsidian Frosted Streaming Console */}
+      <div className="hub-terminal-shell relative flex min-h-[260px] flex-1 flex-col overflow-hidden rounded-2xl">
+        <div
+          className="flex shrink-0 items-center justify-between border-b px-3 py-1.5 text-[10px]"
+          style={{ borderColor: "rgba(148, 168, 210, 0.14)", background: "rgba(255, 255, 255, 0.03)", color: "#8B98B3" }}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-rose-400/80" />
+            <span className="h-2 w-2 rounded-full bg-amber-400/80" />
+            <span className="h-2 w-2 rounded-full bg-emerald-400/80" />
+            <span className="ml-1 font-mono">{isRunning ? "running" : "terminal"}</span>
+          </span>
+          <span className="font-mono opacity-75">UTF-8 · SSE</span>
+        </div>
         <pre
           ref={consoleRef}
           onScroll={handleConsoleScroll}
-          className="h-full max-h-[54vh] min-h-[260px] overflow-auto whitespace-pre-wrap break-all p-3 font-mono text-[11px] leading-relaxed"
-          style={{ background: "#0F131A", color: "#DCE3F0" }}
+          className="min-h-[230px] flex-1 max-h-[54vh] overflow-auto whitespace-pre-wrap break-all p-3 font-mono text-[11px] leading-relaxed"
+          style={{ color: "#DCE3F0" }}
         >
           {output ? (
             output

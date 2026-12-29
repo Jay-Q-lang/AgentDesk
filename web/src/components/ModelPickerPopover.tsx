@@ -151,15 +151,12 @@ export function ModelPickerPopover({
     <div
       ref={ref}
       data-hub-popover="model-picker"
-      className="fixed z-[70] max-h-[75vh] overflow-y-auto rounded-2xl border p-2.5 text-xs"
+      className="hub-glass-popover fixed z-[70] max-h-[75vh] overflow-y-auto rounded-2xl p-2.5 text-xs"
       style={{
         left: coords.left,
         top: coords.top,
         bottom: coords.bottom,
         width: coords.width,
-        borderColor: "var(--hub-border)",
-        background: "var(--hub-surface)",
-        boxShadow: "var(--hub-shadow-popover)",
       }}
     >
       {headerNote && (

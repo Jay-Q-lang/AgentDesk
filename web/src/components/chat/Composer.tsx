@@ -320,7 +320,7 @@ export function Composer({
         ? `向 ${activeBrain.name} 咨询方案或分析已上传文档（纯只读不改文件）…`
         : raceMode
           ? "输入需求，让豆包与 WorkBuddy 在双沙箱同时实现并自动实测打分…"
-          : `直接交给 ${primaryWorkerName} 干活，拖入文档自动解析，输入 / 调技能…`;
+          : `交给 ${primaryWorkerName} 直接干活，可拖文档或输 / …`;
 
   const hasTopStrip =
     Boolean(activeBrain) ||
@@ -334,17 +334,15 @@ export function Composer({
 
   const composerCard = (
     <div
-      className={`flex flex-col rounded-2xl border transition-shadow focus-within:ring-2 focus-within:ring-[var(--hub-accent-soft)] ${
-        expandedEditor ? "h-full" : ""
-      }`}
+      className={`hub-composer-glass flex flex-col overflow-hidden rounded-[22px] border ${
+        steerActive ? "hub-composer-running" : ""
+      } ${expandedEditor ? "h-full" : ""}`}
       style={{
         borderColor: activeBrain
-          ? "var(--hub-emerald)"
+          ? "rgba(16, 185, 129, 0.55)"
           : raceMode || steerActive
-            ? "var(--hub-accent)"
+            ? "rgba(var(--hub-accent-rgb), 0.55)"
             : "var(--hub-border)",
-        background: "var(--hub-surface)",
-        boxShadow: "var(--hub-shadow-card)",
       }}
     >
       {/* Top context strip: Foreign Brain Consult Banner / Race Mode Banner / Quote / Pending Attachments */}
@@ -708,14 +706,14 @@ export function Composer({
               type="button"
               disabled={!canSubmit}
               onClick={() => void submit()}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-opacity disabled:opacity-40"
-              style={{
-                background: activeBrain
-                  ? "var(--hub-emerald)"
+              className={`${activeBrain || raceMode ? "text-white shadow-sm transition-all hover:brightness-105 active:scale-[0.97]" : "hub-btn-primary"} inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold disabled:opacity-40`}
+              style={
+                activeBrain
+                  ? { background: "linear-gradient(135deg, #10b981, #059669)", boxShadow: "0 6px 16px -4px rgba(16,185,129,0.45), inset 0 1px 0 rgba(255,255,255,0.28)" }
                   : raceMode
-                    ? "#059669"
-                    : "var(--hub-accent)",
-              }}
+                    ? { background: "linear-gradient(135deg, #10b981, #047857)", boxShadow: "0 6px 16px -4px rgba(5,150,105,0.45), inset 0 1px 0 rgba(255,255,255,0.28)" }
+                    : undefined
+              }
             >
               {sending ? (
                 <Loader2 size={13} className="animate-spin" />
@@ -747,12 +745,7 @@ export function Composer({
         {brainMenuOpen && !expandedEditor && (
           <div
             data-hub-popover="brain-picker"
-            className="absolute bottom-full left-0 right-0 z-40 mb-2 rounded-2xl border p-2 text-xs sm:right-auto sm:w-80"
-            style={{
-              borderColor: "var(--hub-border)",
-              background: "var(--hub-surface)",
-              boxShadow: "var(--hub-shadow-popover)",
-            }}
+            className="hub-glass-popover absolute bottom-full left-0 right-0 z-40 mb-2 rounded-2xl p-2 text-xs sm:right-auto sm:w-80"
           >
             <div className="mb-1.5 flex items-center justify-between px-1.5">
               <span className="text-[11px] font-semibold" style={{ color: "var(--hub-text)" }}>

@@ -1,20 +1,25 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BookOpen,
   ChevronDown,
   ChevronRight,
   Folder,
   FolderOpen,
+  Moon,
   MoreHorizontal,
   Pin,
   PinOff,
   Plus,
   Search,
   Settings,
+  Sparkles,
+  Sun,
   Trash2,
   X,
 } from "lucide-react";
 import type { Conversation, Project } from "../../../server/types";
+import { ACCENT_OPTIONS, SURFACE_OPTIONS, useAppearance } from "../utils/appearance";
 
 function relativeTime(iso: string): string {
   const diff = Math.max(0, Date.now() - Date.parse(iso));
@@ -33,6 +38,8 @@ export function Sidebar({
   activeId,
   hasTailscale,
   directLoopback,
+  theme = "light",
+  onToggleTheme,
   onSelect,
   onCreate,
   onCreateInProject,
@@ -53,6 +60,8 @@ export function Sidebar({
   activeId: string;
   hasTailscale: boolean;
   directLoopback: boolean;
+  theme?: "light" | "dark";
+  onToggleTheme?: (theme: "light" | "dark") => void;
   onSelect: (id: string) => void;
   onCreate: () => void;
   onCreateInProject: (projectId: string) => void;
@@ -77,6 +86,27 @@ export function Sidebar({
   const [projNameDraft, setProjNameDraft] = useState("");
   const [pickingFolder, setPickingFolder] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const appearanceRef = useRef<HTMLDivElement>(null);
+  const { surface, accent, setSurface, setAccent } = useAppearance();
+
+  useEffect(() => {
+    if (!appearanceOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAppearanceOpen(false);
+    };
+    const onDown = (e: MouseEvent) => {
+      if (appearanceRef.current && !appearanceRef.current.contains(e.target as Node)) {
+        setAppearanceOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onDown);
+    };
+  }, [appearanceOpen]);
 
   const projectIdSet = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
 
@@ -262,14 +292,19 @@ export function Sidebar({
   };
 
   const inner = (
-    <aside
-      className="flex h-full w-[232px] shrink-0 flex-col border-r"
-      style={{ background: "var(--hub-sidebar)", borderColor: "var(--hub-border-subtle)" }}
-    >
+    <aside className="hub-glass-sidebar flex h-full w-[236px] shrink-0 flex-col border-r">
       {/* Brand header */}
       <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2.5">
-        <div className="flex items-center gap-2">
-          <img src="/brands/hub-icon.svg" alt="" className="h-7 w-7 rounded-lg" />
+        <div className="flex items-center gap-2.5">
+          <div
+            className="flex h-7 w-7 items-center justify-center rounded-xl p-0.5"
+            style={{
+              background: "var(--hub-accent-soft)",
+              boxShadow: "0 4px 12px -2px rgba(var(--hub-accent-rgb), 0.25), inset 0 1px 0 var(--hub-glass-highlight)",
+            }}
+          >
+            <img src="/brands/hub-icon.svg" alt="" className="h-6 w-6 rounded-lg" />
+          </div>
           <span className="text-[15px] font-semibold tracking-tight">AgentDesk</span>
         </div>
         <button
@@ -291,15 +326,15 @@ export function Sidebar({
             onCreate();
             onCloseMobile();
           }}
-          className="flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-[13px] font-medium transition-all hover:brightness-95"
-          style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-card)", color: "var(--hub-text)" }}
+          className="hub-glass-card-interactive flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-[13px] font-semibold"
+          style={{ color: "var(--hub-text)" }}
         >
           <Plus size={15} style={{ color: "var(--hub-accent)" }} />
           新任务
         </button>
         <div
-          className="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5"
-          style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface)" }}
+          className="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 transition-colors focus-within:border-[var(--hub-accent)]"
+          style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)" }}
         >
           <Search size={13} style={{ color: "var(--hub-text-muted)" }} />
           <input
@@ -578,27 +613,119 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Footer: Status dot + Settings ONLY */}
+      {/* Footer: Status dot + Quick Liquid Glass Popover (✦) + Settings */}
       <div
-        className="flex items-center justify-between border-t px-3 py-2.5 text-xs"
+        ref={appearanceRef}
+        className="relative flex items-center justify-between gap-1 border-t px-3 py-2.5 text-xs"
         style={{ borderColor: "var(--hub-border-subtle)" }}
       >
-        <span className="inline-flex items-center gap-1.5 truncate text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
-          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: "var(--hub-emerald)" }} />
+        {appearanceOpen && (
+          <div
+            data-hub-popover="quick-appearance"
+            className="hub-glass-popover absolute bottom-full left-2 right-2 z-50 mb-2 space-y-3 rounded-2xl p-3 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold">
+                <Sparkles size={12} style={{ color: "var(--hub-accent)" }} />
+                界面质感与主题
+              </span>
+              <button
+                type="button"
+                onClick={() => onToggleTheme?.(theme === "dark" ? "light" : "dark")}
+                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors hover:bg-[var(--hub-surface-hover)]"
+                style={{ borderColor: "var(--hub-border)", background: "var(--hub-surface-soft)", color: "var(--hub-text)" }}
+                title="切换浅色 / 暗夜模式"
+              >
+                {theme === "dark" ? <Sun size={11} style={{ color: "var(--hub-warn)" }} /> : <Moon size={11} style={{ color: "var(--hub-accent)" }} />}
+                <span>{theme === "dark" ? "浅色" : "暗夜"}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1 rounded-xl p-1" style={{ background: "var(--hub-surface-soft)" }}>
+              {SURFACE_OPTIONS.map((opt) => {
+                const active = surface === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSurface(opt.id)}
+                    className="rounded-lg py-1 text-[10.5px] font-medium transition-colors"
+                    style={
+                      active
+                        ? { background: "var(--hub-surface)", color: "var(--hub-accent)", boxShadow: "var(--hub-shadow-card)" }
+                        : { color: "var(--hub-text-secondary)" }
+                    }
+                  >
+                    {opt.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px]" style={{ color: "var(--hub-text-muted)" }}>
+                强调色
+              </span>
+              <div className="flex items-center gap-2">
+                {ACCENT_OPTIONS.map((opt) => {
+                  const picked = accent === opt.id;
+                  const swatch = theme === "dark" ? opt.swatchDark : opt.swatchLight;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAccent(opt.id)}
+                      title={opt.label}
+                      aria-label={opt.label}
+                      className="h-5 w-5 rounded-full transition-transform hover:scale-110"
+                      style={{
+                        background: swatch,
+                        boxShadow: picked ? `0 0 0 2px var(--hub-surface-solid), 0 0 0 4px ${swatch}` : "inset 0 1px 0 rgba(255,255,255,0.4)",
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[11px]" style={{ color: "var(--hub-text-secondary)" }}>
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{ background: "var(--hub-emerald)", boxShadow: "0 0 8px rgba(16,185,129,0.55)" }}
+          />
           <span className="truncate">{hasTailscale ? "本地 · Tailscale" : "本地运行"}</span>
         </span>
-        <button
-          type="button"
-          onClick={() => {
-            onOpenSettings();
-            onCloseMobile();
-          }}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hub-surface-hover)]"
-          style={{ color: "var(--hub-text-secondary)" }}
-        >
-          <Settings size={14} />
-          设置
-        </button>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setAppearanceOpen((v) => !v)}
+            title="快速切换液态玻璃、深浅色与强调色"
+            aria-label="外观质感快捷切换"
+            className="inline-flex items-center justify-center rounded-lg p-1.5 transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={{
+              color: appearanceOpen ? "var(--hub-accent)" : "var(--hub-text-secondary)",
+              background: appearanceOpen ? "var(--hub-accent-soft)" : "transparent",
+            }}
+          >
+            <Sparkles size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAppearanceOpen(false);
+              onOpenSettings();
+              onCloseMobile();
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hub-surface-hover)]"
+            style={{ color: "var(--hub-text-secondary)" }}
+          >
+            <Settings size={14} />
+            设置
+          </button>
+        </div>
       </div>
     </aside>
   );
@@ -606,12 +733,20 @@ export function Sidebar({
   return (
     <>
       {desktopOpen && <div className="hidden h-full md:block">{inner}</div>}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 flex md:hidden">
-          <div className="h-full shadow-2xl">{inner}</div>
-          <div className="flex-1 bg-black/30 backdrop-blur-[1px]" onClick={onCloseMobile} />
-        </div>
-      )}
+      {mobileOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="fixed inset-0 z-[55] flex md:hidden">
+            <div
+              className="hub-mobile-drawer h-full shadow-2xl"
+              style={{ background: "var(--hub-drawer-mobile)" }}
+            >
+              {inner}
+            </div>
+            <div className="flex-1 bg-black/50 backdrop-blur-[4px]" onClick={onCloseMobile} />
+          </div>,
+          document.body
+        )}
     </>
   );
 }

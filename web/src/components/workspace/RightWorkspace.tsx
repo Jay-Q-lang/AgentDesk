@@ -83,6 +83,17 @@ export function RightWorkspace({
   onToast: (msg: string) => void;
 }) {
   const [fullscreen, setFullscreen] = useState(false);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 767px)").matches : false
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 767px)");
+    const onChange = () => setIsMobile(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const [subTab, setSubTab] = useState<WorkspaceSubTab>("files");
   const [activeWorktreeCount, setActiveWorktreeCount] = useState(0);
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
@@ -143,17 +154,20 @@ export function RightWorkspace({
   };
 
   const widthClass = activeArtifact
-    ? "fixed inset-0 z-40 w-full md:static md:w-[46%] md:min-w-[380px] md:max-w-[700px] md:shrink-0"
-    : "fixed inset-0 z-40 w-full md:static md:w-[340px] md:shrink-0";
+    ? "fixed inset-0 z-[55] w-full md:static md:w-[46%] md:min-w-[380px] md:max-w-[700px] md:shrink-0"
+    : "fixed inset-0 z-[55] w-full md:static md:w-[340px] md:shrink-0";
 
   const panelEl = (
     <aside
       className={
         fullscreen && activeArtifact
-          ? "fixed inset-0 z-[70] flex h-screen w-screen flex-col overflow-hidden"
-          : `${widthClass} flex h-full flex-col overflow-x-hidden border-l`
+          ? "hub-glass-modal fixed inset-0 z-[70] flex h-screen w-screen flex-col overflow-hidden"
+          : `${widthClass} ${isMobile ? "hub-mobile-drawer" : "hub-glass-panel"} flex h-full flex-col overflow-x-hidden border-l`
       }
-      style={{ background: "var(--hub-surface)", borderColor: "var(--hub-border-subtle)" }}
+      style={{
+        borderColor: "var(--hub-border-subtle)",
+        ...(isMobile && !fullscreen ? { background: "var(--hub-drawer-mobile)" } : {}),
+      }}
     >
       {/* Multi-tab preview strip + Fullscreen Portal + Close */}
       <div
@@ -244,10 +258,8 @@ export function RightWorkspace({
       ) : (
         /* Mode B: 3 Focused Workbench Tabs */
         <div className="flex min-h-0 flex-1 flex-col">
-          <div
-            className="grid shrink-0 grid-cols-3 gap-1 border-b px-2 py-2"
-            style={{ borderColor: "var(--hub-border-subtle)", background: "var(--hub-surface-soft)" }}
-          >
+          <div className="shrink-0 border-b px-2.5 py-2" style={{ borderColor: "var(--hub-border-subtle)" }}>
+            <div className="hub-segmented grid grid-cols-3 gap-1 rounded-xl p-1">
             {(
               [
                 {
@@ -280,13 +292,13 @@ export function RightWorkspace({
                   key={tab.id}
                   type="button"
                   onClick={() => setSubTab(tab.id)}
-                  className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[11.5px] font-medium transition-all"
+                  className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[11.5px] font-medium transition-colors"
                   style={
                     active
                       ? {
                           background: "var(--hub-surface)",
                           color: "var(--hub-accent)",
-                          boxShadow: "0 1px 3px rgba(0,0,0,0.08)",
+                          boxShadow: "var(--hub-shadow-card)",
                         }
                       : { color: "var(--hub-text-secondary)" }
                   }
@@ -314,6 +326,7 @@ export function RightWorkspace({
                 </button>
               );
             })}
+            </div>
           </div>
 
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-hidden px-3.5 py-3.5 text-xs">
@@ -469,7 +482,7 @@ export function RightWorkspace({
     </aside>
   );
 
-  if (fullscreen && activeArtifact && typeof document !== "undefined") {
+  if ((isMobile || (fullscreen && activeArtifact)) && typeof document !== "undefined") {
     return createPortal(panelEl, document.body);
   }
   return panelEl;

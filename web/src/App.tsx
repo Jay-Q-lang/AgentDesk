@@ -444,14 +444,25 @@ export function App() {
     }
   };
 
+  const handleToggleTheme = async (theme: "light" | "dark") => {
+    try {
+      await api.patchSettings({ theme });
+      await hub.refreshSettings();
+    } catch (err) {
+      hub.showToast(err instanceof Error ? err.message : "切换深浅主题失败");
+    }
+  };
+
   return (
-    <div className="flex h-full w-full overflow-hidden" style={{ background: "var(--hub-bg)", color: "var(--hub-text)" }}>
+    <div className="hub-app-bg flex h-full w-full overflow-hidden" style={{ color: "var(--hub-text)" }}>
       <Sidebar
         conversations={hub.conversations}
         projects={hub.projects}
         activeId={hub.activeId}
         hasTailscale={Boolean(hub.networkInfo?.tailscaleUrls.length)}
         directLoopback={hub.directLoopback}
+        theme={hub.settings?.theme ?? "light"}
+        onToggleTheme={(t) => void handleToggleTheme(t)}
         onSelect={(id) => void hub.selectConversation(id)}
         onCreate={() => void handleCreateTask()}
         onCreateInProject={(projectId) => {
@@ -778,14 +789,14 @@ export function App() {
 
       {hub.toast && (
         <div
-          className="fixed top-14 left-1/2 z-[65] flex max-w-[min(92vw,520px)] -translate-x-1/2 items-center gap-3 rounded-2xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur-md"
+          className="hub-glass-popover fixed top-14 left-1/2 z-[65] flex max-w-[min(92vw,520px)] -translate-x-1/2 items-center gap-3 rounded-2xl px-4 py-2.5 text-xs font-medium"
           style={{
-            background: "var(--hub-surface)",
-            borderColor: "var(--hub-accent)",
-            borderLeftWidth: "4px",
+            borderLeftWidth: "3px",
+            borderLeftColor: "var(--hub-accent)",
             color: "var(--hub-text)",
           }}
         >
+          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: "var(--hub-accent)" }} />
           <span className="min-w-0 flex-1 leading-relaxed">{hub.toast.text}</span>
           <button
             type="button"

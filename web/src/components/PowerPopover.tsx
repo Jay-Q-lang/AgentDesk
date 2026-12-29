@@ -584,23 +584,17 @@ export function PowerPopover({
       <div
         ref={ref}
         data-hub-popover="power-panel"
-        className="fixed right-3 top-14 z-[60] max-h-[calc(100vh-4.25rem)] w-[356px] overflow-y-auto overscroll-contain rounded-2xl border"
-        style={{
-          borderColor: "var(--hub-border)",
-          background: "var(--hub-surface)",
-          boxShadow: "var(--hub-shadow-popover)",
-        }}
+        className="hub-glass-popover fixed right-3 top-14 z-[60] max-h-[calc(100vh-4.25rem)] w-[356px] overflow-y-auto overscroll-contain rounded-2xl"
       >
         {panelBody}
       </div>
     ) : (
       <div className="fixed inset-0 z-[60] flex flex-col justify-end">
-        <div className="flex-1 bg-black/35 backdrop-blur-[1px]" onClick={onClose} />
+        <div className="flex-1 bg-black/35 backdrop-blur-[2px]" onClick={onClose} />
         <div
           ref={ref}
           data-hub-popover="power-panel"
-          className="max-h-[85vh] overflow-y-auto rounded-t-3xl pb-[env(safe-area-inset-bottom)]"
-          style={{ background: "var(--hub-surface)", boxShadow: "var(--hub-shadow-popover)" }}
+          className="hub-glass-popover max-h-[85vh] overflow-y-auto rounded-t-3xl pb-[env(safe-area-inset-bottom)]"
         >
           <div className="mx-auto mt-2.5 h-1 w-10 rounded-full" style={{ background: "var(--hub-border)" }} />
           {panelBody}

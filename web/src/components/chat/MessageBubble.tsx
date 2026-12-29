@@ -111,10 +111,7 @@ export function MessageBubble({
             ⚡ 插话微调
           </span>
         )}
-        <div
-          className="w-fit max-w-[82%] rounded-[18px] rounded-br-[6px] px-4 py-2.5 text-[14px] leading-relaxed text-white shadow-sm md:max-w-[72%]"
-          style={{ background: "var(--hub-accent)" }}
-        >
+        <div className="hub-user-bubble w-fit max-w-[82%] rounded-[20px] rounded-br-[6px] px-4 py-2.5 text-[14px] leading-relaxed text-white md:max-w-[72%]">
           {quotedMessage && (
             <div className="mb-2 rounded-lg bg-white/15 px-2.5 py-1.5 text-xs text-white/90">
               <div className="font-medium opacity-80">
@@ -207,13 +204,9 @@ export function MessageBubble({
           )}
         </div>
 
-        {/* Main Card Bubble */}
+        {/* Main Card Bubble (Foreign Brain gets distinct emerald-rimmed glass) */}
         <div
-          className="w-fit max-w-full rounded-[18px] rounded-tl-[6px] px-4 py-3"
-          style={{
-            background: "var(--hub-surface)",
-            boxShadow: "var(--hub-shadow-card)",
-          }}
+          className={`${isForeignBrain ? "hub-glass-foreign" : "hub-glass-card"} w-fit max-w-full rounded-[20px] rounded-tl-[6px] px-4 py-3`}
         >
           {/* Quoted snippet */}
           {quotedMessage && (

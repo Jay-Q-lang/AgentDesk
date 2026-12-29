@@ -90,12 +90,7 @@ export function ProjectRulesModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex h-[84vh] max-h-[680px] w-full max-w-[700px] flex-col overflow-hidden rounded-2xl border"
-        style={{
-          borderColor: "var(--hub-border)",
-          background: "var(--hub-surface)",
-          boxShadow: "var(--hub-shadow-popover)",
-        }}
+        className="hub-glass-modal flex h-[84vh] max-h-[680px] w-full max-w-[700px] flex-col overflow-hidden rounded-2xl"
       >
         {/* Header */}
         <div
