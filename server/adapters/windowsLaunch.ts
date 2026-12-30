@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const SANDBOX_CODEX_HOME = "D:\\work\\openclaw-hub\\state\\sandbox-home\\.codex";
@@ -65,7 +66,7 @@ export function resolveLaunchSpec(binPath: string, args: string[]): { cmd: strin
  */
 export function buildChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
-  const profile = env.USERPROFILE || "C:\\Users\\Jay";
+  const profile = env.USERPROFILE || os.homedir();
   env.USERPROFILE = profile;
   if (!env.HOME) {
     env.HOME = profile;

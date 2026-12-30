@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { AgentConfig, AgentId, DomesticAgentId, ForeignAgentId, HubConfig, SendShortcut } from "./types.ts";
 
@@ -9,7 +10,7 @@ export const ALL_AGENT_IDS: readonly AgentId[] = ["doubao", "workbuddy", "chatgp
 
 export const DEFAULT_WORK_DIR = "D:\\work\\openclaw-hub\\workspace";
 export const DEFAULT_SAFE_SKILL_DIRS = [
-  "C:\\Users\\Jay\\.agents\\skills",
+  path.join(os.homedir(), ".agents", "skills"),
   "D:\\work\\openclaw-hub\\state\\dev\\workspace\\skills",
 ];
 

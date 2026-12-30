@@ -23,6 +23,9 @@
 - **统一项目规则与 WorkBuddy 直连签到**：
   - 每个项目维护一份统一项目规则记忆（安全存储于 Hub 内部数据目录，不污染用户 Git 仓库），支持桌面端、移动端与 MCP 读写追加，自动注入每轮对话。
   - 内置 WorkBuddy 每日积分直连 API 查询与一键领取（免启动桌面客户端、幂等防重复）。
+- **液态玻璃极简界面 & 生产级稳定性**：
+  - 支持「冷玉通透」浅色 /「曜石暗夜」深色双主题、3 种表面材质（液态玻璃 / 轻柔磨砂 / 纯净实体）与 4 套强调色一键秒切，适配桌面端与移动端抽屉布局。
+  - 内置重启孤儿任务自动回收、会话级纠偏互斥锁、按本轮真实改动触发验证门禁、前端 64KB 终端环形缓冲与 40ms 批量合并渲染、大 Diff 渐进加载与防双击重发保护。
 - **手机远程访问 & 8 工具 Streamable HTTP MCP**：
   - 支持局域网 / Tailscale 手机响应式访问（Brotli/Gzip 压缩 + PIN 口令 + Cookie + CSRF 校验）。
   - 提供精简实用的 8 工具远程 MCP 端点（`/mcp`，Bearer Token 鉴权）：`hub_status`、`hub_read_messages`、`hub_send_message`、`hub_list_files`、`hub_project_rules`、`hub_checkin`、`hub_worktrees`、`hub_worktree_diff`，以及本地 stdio 桥（`bin/mcp-stdio.mjs`）。
@@ -87,7 +90,8 @@ npm start
 - [x] V2：聊天附件零额度自动解析、关键词优先项目切片、扩展桥断连缓存捞回
 - [x] V2：右侧 Office（含 `.docx` 内嵌图片）在线预览、SSE 实时流式终端、主工作区 Diff + Git Worktree 沙箱 + 免费双人赛马
 - [x] V2：统一项目规则记忆、WorkBuddy 直连签到、8 工具 Streamable HTTP MCP
-- [ ] V3（规划中）：同平台多账号独立隔离席位（如 `豆包 1/2 号`、`WorkBuddy 1/2 号`）与额度状态面板
+- [x] V2：液态玻璃 / 轻柔磨砂视觉重构、生产级并发/抗崩/流式性能加固（102 项自动化测试通过）
+- [ ] V3（归档规划）：同平台多账号独立隔离席位（如 `豆包 1/2 号`、`WorkBuddy 1/2 号`）与额度状态面板
 
 ---
 
